@@ -450,6 +450,28 @@ const decodeSession = (file) => file.endsWith('.zst')
  * and claude `type:user|assistant` rows both map to {role, text}. Messages whose
  * whole body is a `<…>` snapshot (desktop env-context/app-event injections) are
  * noise for reading — dropped. */
+/** One-line tool-call summary — "Bash git status" / "Read /path" — so a
+ * tool_use row renders as a single scannable line. Codex passes arguments
+ * as a JSON string; claude blocks carry an input object. */
+const toolSummary = (name, input) => {
+  let detail = '';
+  try {
+    const parsed = typeof input === 'string' ? JSON.parse(input) : input;
+    if (parsed && typeof parsed === 'object') {
+      detail = parsed.file_path ?? parsed.command ?? parsed.cmd ?? parsed.pattern
+          ?? parsed.path ?? parsed.url ?? parsed.query ?? JSON.stringify(parsed);
+    }
+  } catch { detail = typeof input === 'string' ? input : ''; }
+  detail = String(detail ?? '').replace(/\s+/g, ' ').trim();
+  return String(name ?? 'tool') + (detail ? ' ' + detail.slice(0, 160) : '');
+};
+
+const toolResultText = (block) => {
+  const c = block?.content;
+  return typeof c === 'string' ? c
+    : Array.isArray(c) ? c.map(x => typeof x?.text === 'string' ? x.text : '').join('\n') : '';
+};
+
 const transcriptMessages = (file, data = decodeSession(file)) => {
   if (file.endsWith('.json')) {
     const chat = JSON.parse(data);
@@ -462,6 +484,17 @@ const transcriptMessages = (file, data = decodeSession(file)) => {
     });
   }
   const out = [];
+  // kind: 'message' (default) | 'tool_use' | 'tool_result' | 'thinking' —
+  // block-level items are what makes a long-poll feed feel live instead of
+  // one message blob per API row.
+  const push = (role, text, kind, extra) => {
+    const t = text.trim();
+    if (!t) return;
+    // Whole-body <…> snapshots (desktop env-context/app-event injections)
+    // are noise for reading — dropped from user/assistant text only.
+    if ((!kind || kind === 'message') && t.startsWith('<')) return;
+    out.push({ role, text: t, ...(kind && kind !== 'message' ? { kind } : {}), ...extra });
+  };
   for (const line of data.split('\n')) {
     if (!line.trim()) continue;
     let row; try { row = JSON.parse(line); } catch { continue; }
@@ -469,14 +502,24 @@ const transcriptMessages = (file, data = decodeSession(file)) => {
     if (p?.type === 'message' && (p.role === 'user' || p.role === 'assistant')) {
       const texts = (p.content ?? [])
         .filter(c => typeof c?.text === 'string').map(c => c.text);
-      const text = texts.join('\n').trim();
-      if (text && !text.startsWith('<')) out.push({ role: p.role, text });
+      push(p.role, texts.join('\n'), 'message');
+    } else if (p && (p.type === 'function_call' || p.type === 'custom_tool_call')) {
+      push('assistant', toolSummary(p.name, p.arguments ?? p.input), 'tool_use', { tool: p.name });
+    } else if (p && (p.type === 'function_call_output' || p.type === 'custom_tool_call_output')) {
+      push('tool', typeof p.output === 'string' ? p.output : JSON.stringify(p.output ?? ''), 'tool_result');
+    } else if (p?.type === 'reasoning') {
+      push('thinking', (p.summary ?? []).map(s => typeof s?.text === 'string' ? s.text : '').join('\n'), 'thinking');
     } else if ((row.type === 'user' || row.type === 'assistant') && !row.isSidechain) {
       const c = row.message?.content;
-      const text = (typeof c === 'string' ? [c] : (c ?? [])
-        .filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text))
-        .join('\n').trim();
-      if (text && !text.startsWith('<')) out.push({ role: row.type, text });
+      const blocks = typeof c === 'string' ? [{ type: 'text', text: c }] : (Array.isArray(c) ? c : []);
+      for (const b of blocks) {
+        if (b?.type === 'text' && typeof b.text === 'string') push(row.type, b.text, 'message');
+        else if (b?.type === 'thinking' && typeof b.thinking === 'string') push('thinking', b.thinking, 'thinking');
+        else if (b?.type === 'tool_use') push('assistant', toolSummary(b.name, b.input), 'tool_use', { tool: b.name });
+        else if (b?.type === 'tool_result') {
+          push('tool', toolResultText(b), 'tool_result', b.is_error ? { error: true } : undefined);
+        }
+      }
     }
   }
   return out;
@@ -1737,13 +1780,24 @@ const routes = async (method, seg, taskId, body, query, req) => {
     }
     const end = Math.min(messages.length, after !== undefined ? after + limit : before === undefined ? messages.length : before - 1);
     const start = after === undefined ? Math.max(0, end - limit) : Math.min(after, end);
+    // Presence hint: the session file was touched recently — clients show a
+    // "still writing" indicator without needing a second endpoint.
+    let live = false;
+    try { live = !!file && Date.now() - statSync(file).mtimeMs < 15000; } catch { /* keep false */ }
     return {
       schemaVersion: 'worker-vendor-transcript/1', sessionId: id, engine,
       ...(projectId !== null ? { projectId } : {}),
-      items: messages.slice(start, end).map((m, index) => ({
-        id: String(start + index + 1), role: m.role, text: m.text.slice(0, 4000),
-        truncated: m.text.length > 4000,
-      })),
+      ...(live ? { live: true } : {}),
+      items: messages.slice(start, end).map((m, index) => {
+        const cap = m.kind === 'thinking' ? 1200 : 4000;
+        return {
+          id: String(start + index + 1), role: m.role, text: m.text.slice(0, cap),
+          truncated: m.text.length > cap,
+          ...(m.kind ? { kind: m.kind } : {}),
+          ...(m.tool ? { tool: m.tool } : {}),
+          ...(m.error ? { error: true } : {}),
+        };
+      }),
       ...(start > 0 && after === undefined ? { before: String(start + 1) } : {}),
     };
   }
@@ -2093,7 +2147,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
       if (!file) fail('ADOPT_SESSION_NOT_FOUND', 404);
       if (sharedSession && !inRegisteredProject(sessionCwd(file))) fail('ADOPT_SESSION_NOT_FOUND', 404);
       adoptId = body.adoptSessionId;
-      const imported = sharedSession ? [] : transcriptMessages(file).slice(-300);
+      const imported = sharedSession ? [] : transcriptMessages(file).filter(m => !m.kind).slice(-300);
       const at = new Date(lstatSync(file).mtimeMs).toISOString();
       adoptedMessages = imported.map((m, i) => ({
         messageId: 'adopted-' + (i + 1), sequence: String(i + 1), revision: '0',
