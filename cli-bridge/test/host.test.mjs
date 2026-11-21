@@ -394,19 +394,21 @@ test('transcript serves the spawned session live tail and wakes on deltas', asyn
     const sid = randomUUID();
     const sessionDir = join(h.home, '.claude', 'projects', 'p1');
     h.setConf({ sessionId: sid, cwd: h.project, sessionDir,
+      thinkDeltas: ['Let me ', 'reason ', 'about ', 'this ', 'carefully ', 'first.'],
       deltas: ['Hello ', 'stream ', 'of ', 'tokens ', 'right ', 'now!'],
       deltaMs: 200, reply: 'Hello stream of tokens right now!' });
     const r = await h.launch('go');
     assert.equal(r.status, 200, r.text);
     const id = r.body.taskId;
     const path = `/local/v1/history/sessions/${sid}?engine=claude&projectId=workspace&limit=20`;
-    // The tail appears as soon as the first delta lands — well before the
-    // sealed row or the wait window would expire.
+    // The tail appears as soon as the first delta lands — thinking blocks
+    // stream first, so the opening tail is the thinking buffer.
     const first = await wait(async () => {
       const t = await h.call(`${path}&after=1&wait=5&liveSeq=0`);
       return t.body.items?.find(i => i.id === 'live');
     });
-    assert.equal(first.kind, 'live');
+    assert.equal(first.kind, 'thinking');
+    assert.equal(first.role, 'thinking');
     assert.equal(first.done, false);
     assert.ok(first.seq > 0);
     assert.ok(first.text.length > 0);

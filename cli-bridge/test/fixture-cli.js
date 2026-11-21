@@ -52,10 +52,19 @@ if (Array.isArray(conf.deltas) && conf.deltas.length) {
     writeFileSync(file, line('user', 'fixture prompt'));
   }
   let i = 0;
+  const events = [];
+  if (Array.isArray(conf.thinkDeltas) && conf.thinkDeltas.length) {
+    events.push({ type: 'stream_event', event: { type: 'content_block_start', index: 0,
+      content_block: { type: 'thinking', thinking: '' } } });
+    for (const d of conf.thinkDeltas) events.push({ type: 'stream_event',
+      event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: d } } });
+    events.push({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } });
+  }
+  for (const d of conf.deltas) events.push({ type: 'stream_event',
+    event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: d } } });
   const tick = setInterval(() => {
-    if (i < conf.deltas.length) {
-      emit({ type: 'stream_event', event: { type: 'content_block_delta', index: 0,
-        delta: { type: 'text_delta', text: conf.deltas[i++] } } });
+    if (i < events.length) {
+      emit(events[i++]);
     } else {
       clearInterval(tick);
       if (file) appendFileSync(file, line('assistant', conf.reply ?? 'fixture reply'));

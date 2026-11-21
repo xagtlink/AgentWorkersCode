@@ -241,10 +241,20 @@ const ENGINES = {
         if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta'
             && typeof ev.delta.text === 'string' && ev.delta.text) {
           growLive(task, ev.delta.text);
+        } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'thinking') {
+          task._liveThinking = '';
+          task._liveThinkingDone = false;
+        } else if (ev.type === 'content_block_delta' && ev.delta?.type === 'thinking_delta'
+            && typeof ev.delta.thinking === 'string' && ev.delta.thinking) {
+          growLiveThinking(task, ev.delta.thinking);
+        } else if (ev.type === 'content_block_stop' && task._liveThinking !== undefined) {
+          task._liveThinkingDone = true;
+          task.liveSeq = ++liveSeqCounter;
         }
         return null;
       }
       if (row.type === 'assistant' && row.message && Array.isArray(row.message.content)) {
+        task._liveThinking = undefined; // message complete — file row owns it now
         const text = row.message.content
           .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
           .map((b) => b.text).join('\n');
@@ -912,6 +922,14 @@ const task = (id) => ledger.tasks[id] ?? fail('REQUEST_NOT_FOUND', 404);
 
 /** Append a token delta to the trailing in-progress assistant row — one row,
  * same messageId, growing text; the phone renders it as streaming output. */
+/** Thinking deltas ride a private buffer — thinking is not a publicMessage
+ * role, so it streams through the transcript tail only. */
+const growLiveThinking = (t, delta) => {
+  t.liveSeq = ++liveSeqCounter;
+  t._liveThinking = (t._liveThinking ?? '') + delta;
+  t._liveThinkingDone = false;
+};
+
 const growLive = (t, delta) => {
   t.liveSeq = ++liveSeqCounter;
   const m = t.publicMessages[t.publicMessages.length - 1];
@@ -958,7 +976,10 @@ const liveTail = (sessionId) => {
   const t = liveTaskForSession(sessionId);
   const m = t?.publicMessages[t.publicMessages.length - 1];
   if (m?.role === 'assistant' && m.text) {
-    return { seq: t.liveSeq ?? 0, text: m.text, done: m.textComplete === true };
+    return { seq: t.liveSeq ?? 0, text: m.text, done: m.textComplete === true, kind: 'live' };
+  }
+  if (typeof t?._liveThinking === 'string' && t._liveThinking) {
+    return { seq: t.liveSeq ?? 0, text: t._liveThinking, done: t._liveThinkingDone === true, kind: 'thinking' };
   }
   return null;
 };
@@ -1843,9 +1864,9 @@ const routes = async (method, seg, taskId, body, query, req) => {
           ...(m.error ? { error: true } : {}),
         };
       }),
-      ...(tail ? [{ id: 'live', role: 'assistant', text: tail.text.slice(0, 4000),
-                    truncated: tail.text.length > 4000, kind: 'live',
-                    seq: tail.seq, done: tail.done }] : [])],
+      ...(tail ? [{ id: 'live', role: tail.kind === 'thinking' ? 'thinking' : 'assistant',
+                    text: tail.text.slice(0, 4000), truncated: tail.text.length > 4000,
+                    kind: tail.kind ?? 'live', seq: tail.seq, done: tail.done }] : [])],
       ...(start > 0 && after === undefined ? { before: String(start + 1) } : {}),
     };
   }
