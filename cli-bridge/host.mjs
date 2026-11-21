@@ -904,6 +904,7 @@ for (const rows of Object.values(ledger.sessionQuestions)) {
 save();
 
 const live = new Map(); // taskId -> ChildProcess
+let liveSeqCounter = 0; // bumped on every live-tail mutation; transcript polls echo it
 const now = () => new Date().toISOString();
 const msgId = () => 'msg-' + randomUUID();
 
@@ -912,6 +913,7 @@ const task = (id) => ledger.tasks[id] ?? fail('REQUEST_NOT_FOUND', 404);
 /** Append a token delta to the trailing in-progress assistant row — one row,
  * same messageId, growing text; the phone renders it as streaming output. */
 const growLive = (t, delta) => {
+  t.liveSeq = ++liveSeqCounter;
   const m = t.publicMessages[t.publicMessages.length - 1];
   if (m && m.role === 'assistant' && m.textComplete === false) {
     m.text += delta;
@@ -930,11 +932,27 @@ const growLive = (t, delta) => {
 const sealLive = (t, finalText) => {
   const m = t.publicMessages[t.publicMessages.length - 1];
   if (!m || m.role !== 'assistant' || m.textComplete !== false) return false;
+  t.liveSeq = ++liveSeqCounter;
   if (typeof finalText === 'string' && finalText.trim()) m.text = finalText;
   m.textComplete = true;
   m.status = 'COMPLETED';
   m.updatedAt = now();
   return true;
+};
+
+/** The delta-grown assistant row a running spawned task is streaming into
+ * publicMessages — surfaced on the transcript as a `live` tail item so file
+ * paging gets token-level freshness for sessions this bridge launched. */
+const liveTail = (sessionId) => {
+  for (const taskId of live.keys()) {
+    const t = ledger.tasks[taskId];
+    if (t?.nativeSessionId !== sessionId) continue;
+    const m = t.publicMessages[t.publicMessages.length - 1];
+    if (m?.role === 'assistant' && m.text) {
+      return { seq: t.liveSeq ?? 0, text: m.text, done: m.textComplete === true };
+    }
+  }
+  return null;
 };
 
 const addMessage = (t, role, text, requestKey, status) => {
@@ -1749,46 +1767,66 @@ const routes = async (method, seg, taskId, body, query, req) => {
     const limit = Number(query.get('limit') ?? 15);
     const before = query.has('before') ? Number(query.get('before')) : undefined;
     const wait = query.has('wait') ? Number(query.get('wait')) : undefined;
+    const liveSeq = query.has('liveSeq') ? Number(query.get('liveSeq')) : undefined;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 20
         || before !== undefined && (!Number.isSafeInteger(before) || before < 1)
         || after !== undefined && (projectId === null || before !== undefined || !Number.isSafeInteger(after) || after < 0)
-        || wait !== undefined && (after === undefined || !Number.isSafeInteger(wait) || wait < 1 || wait > 8)) fail('INVALID_REQUEST', 400);
+        || wait !== undefined && (after === undefined || !Number.isSafeInteger(wait) || wait < 1 || wait > 8)
+        || liveSeq !== undefined && (!Number.isSafeInteger(liveSeq) || liveSeq < 0)) fail('INVALID_REQUEST', 400);
     const file = !STORES[engine] ? vendorFile(engine, id) : undefined;
     const stored = STORES[engine]?.row(id);
     if (!file && !stored) fail('SESSION_NOT_FOUND', 404);
     if (projectId !== null && !inRegisteredProject(sessionCwd(file))) fail('SESSION_NOT_FOUND', 404);
     let messages = file ? transcriptMessages(file) : STORES[engine].transcript(id);
     if (!messages) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
+    // A spawned session's delta-grown tail rides outside the numeric file
+    // ids — the client echoes its `seq` as liveSeq so it polls only for
+    // change, and the sealed text is dropped once the file catches up.
+    let tail = liveTail(id);
+    const dedupeTail = () => {
+      if (tail && messages.length && messages[messages.length - 1].text === tail.text) tail = null;
+    };
+    dedupeTail();
     // Long-poll: `after=N&wait=S` holds the reply until the vendor file grows
-    // past N or S seconds elapse. Stat-poll at 200ms rather than fs.watch —
-    // watch misses the atomic rewrites some CLIs do. Clients re-issue on
-    // return, so idle cost is one request per S seconds, not fixed polling.
-    if (wait !== undefined && file && messages.length <= after) {
+    // past N, the live tail advances past liveSeq, or S seconds elapse.
+    // Stat-poll at 200ms rather than fs.watch — watch misses the atomic
+    // rewrites some CLIs do. Clients re-issue on return, so idle cost is one
+    // request per S seconds, not fixed polling.
+    const tailStale = () => !tail || tail.seq <= (liveSeq ?? 0);
+    if (wait !== undefined && file && messages.length <= after && tailStale()) {
       const until = Date.now() + wait * 1000;
       let stamp; try { stamp = statSync(file); } catch { stamp = undefined; }
-      while (stamp && Date.now() < until && !req.destroyed) {
+      while (Date.now() < until && !req.destroyed) {
         await new Promise((resolve) => setTimeout(resolve, 200));
-        try {
-          const now = statSync(file);
-          if (now.mtimeMs !== stamp.mtimeMs || now.size !== stamp.size) {
-            stamp = now;
-            const fresh = transcriptMessages(file);
-            if (fresh.length > messages.length) { messages = fresh; break; }
-          }
-        } catch { break; }
+        if (stamp) {
+          try {
+            const now = statSync(file);
+            if (now.mtimeMs !== stamp.mtimeMs || now.size !== stamp.size) {
+              stamp = now;
+              const fresh = transcriptMessages(file);
+              if (fresh.length > messages.length) messages = fresh;
+            }
+          } catch { stamp = undefined; }
+        }
+        tail = liveTail(id);
+        dedupeTail();
+        if (messages.length > after || !tailStale()) break;
+        if (!stamp && !tail) break;
       }
     }
     const end = Math.min(messages.length, after !== undefined ? after + limit : before === undefined ? messages.length : before - 1);
     const start = after === undefined ? Math.max(0, end - limit) : Math.min(after, end);
     // Presence hint: the session file was touched recently — clients show a
-    // "still writing" indicator without needing a second endpoint.
-    let live = false;
-    try { live = !!file && Date.now() - statSync(file).mtimeMs < 15000; } catch { /* keep false */ }
+    // "still writing" indicator without needing a second endpoint. An open
+    // live tail counts too: spawned turns stream for seconds between file
+    // writes while the model thinks.
+    let live = tail?.done === false;
+    try { live = live || !!file && Date.now() - statSync(file).mtimeMs < 15000; } catch { /* keep tail verdict */ }
     return {
       schemaVersion: 'worker-vendor-transcript/1', sessionId: id, engine,
       ...(projectId !== null ? { projectId } : {}),
       ...(live ? { live: true } : {}),
-      items: messages.slice(start, end).map((m, index) => {
+      items: [...messages.slice(start, end).map((m, index) => {
         const cap = m.kind === 'thinking' ? 1200 : 4000;
         return {
           id: String(start + index + 1), role: m.role, text: m.text.slice(0, cap),
@@ -1798,6 +1836,9 @@ const routes = async (method, seg, taskId, body, query, req) => {
           ...(m.error ? { error: true } : {}),
         };
       }),
+      ...(tail ? [{ id: 'live', role: 'assistant', text: tail.text.slice(0, 4000),
+                    truncated: tail.text.length > 4000, kind: 'live',
+                    seq: tail.seq, done: tail.done }] : [])],
       ...(start > 0 && after === undefined ? { before: String(start + 1) } : {}),
     };
   }

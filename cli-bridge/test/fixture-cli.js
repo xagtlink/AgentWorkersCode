@@ -10,7 +10,12 @@
 //   sessionId   — session_id to report (default: fresh uuid)
 //   argvLog     — append our argv (one JSON line) to this file
 //   reply       — assistant text to emit (default 'fixture reply')
-const { appendFileSync, existsSync, readFileSync } = require('node:fs');
+//   deltas      — emit stream_event text_delta rows, deltaMs apart, before
+//                 the sealed assistant row (mimics --include-partial-messages)
+//   sessionDir  — when set, the transcript file <sessionDir>/<sid>.jsonl gets
+//                 a user row at start and the assistant row just before result
+const { appendFileSync, writeFileSync, mkdirSync, existsSync, readFileSync } = require('node:fs');
+const { join } = require('node:path');
 const { spawn } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 
@@ -36,7 +41,28 @@ const done = () => {
   process.exit(0);
 };
 emit({ type: 'system', subtype: 'init', session_id: sid });
-if (conf.hold) {
+if (Array.isArray(conf.deltas) && conf.deltas.length) {
+  // A transcript file with the user row exists from the start (as a real CLI
+  // writes); the sealed assistant row lands just before the result emit.
+  const file = conf.sessionDir && sid ? join(conf.sessionDir, sid + '.jsonl') : null;
+  const line = (type, text) => JSON.stringify({ type, cwd: conf.cwd ?? '',
+    message: { role: type, content: [{ type: 'text', text }] } }) + '\n';
+  if (file) {
+    mkdirSync(conf.sessionDir, { recursive: true });
+    writeFileSync(file, line('user', 'fixture prompt'));
+  }
+  let i = 0;
+  const tick = setInterval(() => {
+    if (i < conf.deltas.length) {
+      emit({ type: 'stream_event', event: { type: 'content_block_delta', index: 0,
+        delta: { type: 'text_delta', text: conf.deltas[i++] } } });
+    } else {
+      clearInterval(tick);
+      if (file) appendFileSync(file, line('assistant', conf.reply ?? 'fixture reply'));
+      done();
+    }
+  }, conf.deltaMs ?? 80);
+} else if (conf.hold) {
   setInterval(() => { if (!existsSync(conf.hold)) done(); }, 25);
 } else if (conf.delayMs) {
   setTimeout(done, Number(conf.delayMs));

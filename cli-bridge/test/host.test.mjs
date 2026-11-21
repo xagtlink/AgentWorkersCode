@@ -385,3 +385,46 @@ test('§3 resume re-injects the adoption pack when no native session exists', as
     assert.match(resumed, /Continue from where you were interrupted/);
   } finally { rmSync(hold, { force: true }); h.close(); }
 });
+
+// Live tail — a spawned turn's stream_event deltas ride the transcript as a
+// `live` item so long-poll clients see text grow between file writes.
+test('transcript serves the spawned session live tail and wakes on deltas', async () => {
+  const h = await serve();
+  try {
+    const sid = randomUUID();
+    const sessionDir = join(h.home, '.claude', 'projects', 'p1');
+    h.setConf({ sessionId: sid, cwd: h.project, sessionDir,
+      deltas: ['Hello ', 'stream ', 'of ', 'tokens ', 'right ', 'now!'],
+      deltaMs: 200, reply: 'Hello stream of tokens right now!' });
+    const r = await h.launch('go');
+    assert.equal(r.status, 200, r.text);
+    const id = r.body.taskId;
+    const path = `/local/v1/history/sessions/${sid}?engine=claude&projectId=workspace&limit=20`;
+    // The tail appears as soon as the first delta lands — well before the
+    // sealed row or the wait window would expire.
+    const first = await wait(async () => {
+      const t = await h.call(`${path}&after=1&wait=5&liveSeq=0`);
+      return t.body.items?.find(i => i.id === 'live');
+    });
+    assert.equal(first.kind, 'live');
+    assert.equal(first.done, false);
+    assert.ok(first.seq > 0);
+    assert.ok(first.text.length > 0);
+    // Echoing its seq makes the next poll hold until the tail actually grows.
+    const grown = await wait(async () => {
+      const t = await h.call(`${path}&after=1&wait=5&liveSeq=${first.seq}`);
+      const tail = t.body.items?.find(i => i.id === 'live');
+      return tail && (tail.seq > first.seq || tail.done) ? tail : null;
+    });
+    await h.terminal(id);
+    // Once the file carries the sealed row the tail dedupes away — the same
+    // text now lives under its numeric id.
+    const settled = await wait(async () => {
+      const t = await h.call(`${path}&after=1&wait=1&liveSeq=${grown.seq}`);
+      const items = t.body.items ?? [];
+      if (items.some(i => i.id === 'live')) return null;
+      return items.find(i => i.text === 'Hello stream of tokens right now!');
+    });
+    assert.ok(settled);
+  } finally { h.close(); }
+});
