@@ -940,17 +940,25 @@ const sealLive = (t, finalText) => {
   return true;
 };
 
+/** The bridge-spawned task currently bound to a vendor session, if any —
+ * its existence is the real "still working" signal: file mtimes go quiet
+ * while the model thinks between writes. */
+const liveTaskForSession = (sessionId) => {
+  for (const taskId of live.keys()) {
+    const t = ledger.tasks[taskId];
+    if (t?.nativeSessionId === sessionId) return t;
+  }
+  return null;
+};
+
 /** The delta-grown assistant row a running spawned task is streaming into
  * publicMessages — surfaced on the transcript as a `live` tail item so file
  * paging gets token-level freshness for sessions this bridge launched. */
 const liveTail = (sessionId) => {
-  for (const taskId of live.keys()) {
-    const t = ledger.tasks[taskId];
-    if (t?.nativeSessionId !== sessionId) continue;
-    const m = t.publicMessages[t.publicMessages.length - 1];
-    if (m?.role === 'assistant' && m.text) {
-      return { seq: t.liveSeq ?? 0, text: m.text, done: m.textComplete === true };
-    }
+  const t = liveTaskForSession(sessionId);
+  const m = t?.publicMessages[t.publicMessages.length - 1];
+  if (m?.role === 'assistant' && m.text) {
+    return { seq: t.liveSeq ?? 0, text: m.text, done: m.textComplete === true };
   }
   return null;
 };
@@ -1816,12 +1824,11 @@ const routes = async (method, seg, taskId, body, query, req) => {
     }
     const end = Math.min(messages.length, after !== undefined ? after + limit : before === undefined ? messages.length : before - 1);
     const start = after === undefined ? Math.max(0, end - limit) : Math.min(after, end);
-    // Presence hint: the session file was touched recently — clients show a
-    // "still writing" indicator without needing a second endpoint. An open
-    // live tail counts too: spawned turns stream for seconds between file
-    // writes while the model thinks.
-    let live = tail?.done === false;
-    try { live = live || !!file && Date.now() - statSync(file).mtimeMs < 15000; } catch { /* keep tail verdict */ }
+    // Presence hint: a running spawned turn or a recently-touched file —
+    // either way the session is still producing, so clients keep the "live"
+    // affordance lit through silent thinking gaps.
+    let live = liveTaskForSession(id) !== null || tail?.done === false;
+    try { live = live || !!file && Date.now() - statSync(file).mtimeMs < 15000; } catch { /* keep prior verdict */ }
     return {
       schemaVersion: 'worker-vendor-transcript/1', sessionId: id, engine,
       ...(projectId !== null ? { projectId } : {}),
