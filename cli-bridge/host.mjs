@@ -55,8 +55,8 @@ const CODEX_DEFAULT_MODEL = 'gpt-5.6-sol';
 const PI_DEFAULT_MODEL = 'deepseek-v4.1-flash';
 // Model menu this bridge advertises: a per-engine default list plus
 // operator extras via CLI_BRIDGE_MODELS (JSON array of names). Entries are
-// names the wrapped CLI accepts verbatim; codex also declares effort levels
-// mapped to `-c model_reasoning_effort=`.
+// names the wrapped CLI accepts verbatim; codex and claude also declare effort
+// levels mapped to `-c model_reasoning_effort=` and `--effort` respectively.
 const MODEL_CATALOG = (() => {
   const defaults = { claude: ['sonnet', 'opus', 'haiku'], codex: [CODEX_DEFAULT_MODEL], pi: [MODEL || PI_DEFAULT_MODEL],
     gemini: ['gemini-3-pro-preview', 'gemini-3-flash-preview', 'gemini-2.5-flash'] };
@@ -64,7 +64,10 @@ const MODEL_CATALOG = (() => {
   try { const parsed = JSON.parse(process.env.CLI_BRIDGE_MODELS ?? '[]'); if (Array.isArray(parsed)) extra = parsed; } catch { /* malformed catalog ignored */ }
   const names = [...(defaults[ENGINE] ?? []), ...extra.filter(n => typeof n === 'string' && !(defaults[ENGINE] ?? []).includes(n))];
   if (MODEL && !names.includes(MODEL)) names.unshift(MODEL);
-  const efforts = ENGINE === 'codex' ? ['minimal', 'low', 'medium', 'high'] : undefined;
+  // codex maps effort to `-c model_reasoning_effort=`; claude takes `--effort`
+  // (low/medium/high/xhigh/max). Engines without a flag advertise none.
+  const efforts = { codex: ['minimal', 'low', 'medium', 'high'],
+    claude: ['low', 'medium', 'high', 'xhigh', 'max'] }[ENGINE];
   return names.map(name => ({ modelRef: name, displayName: name, imageInput: false, ...(efforts ? { efforts } : {}) }));
 })();
 
@@ -213,6 +216,7 @@ const ENGINES = {
         '--include-partial-messages',
         ...(SKIP === 'off' ? [] : ['--dangerously-skip-permissions']),
         ...(task?.model ?? MODEL ? ['--model', task?.model ?? MODEL] : []),
+        ...(task?.effort ? ['--effort', task.effort] : []),
         ...(sessionId ? ['--resume', sessionId] : []),
         ...filesMcpArgv(task),
       ];
