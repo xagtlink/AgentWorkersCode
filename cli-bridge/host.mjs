@@ -67,19 +67,7 @@ const MODEL_CATALOG = (() => {
   const efforts = ENGINE === 'codex' ? ['minimal', 'low', 'medium', 'high'] : undefined;
   return names.map(name => ({ modelRef: name, displayName: name, imageInput: false, ...(efforts ? { efforts } : {}) }));
 })();
-// ~/.agent-gateway/agent-modes.json — owner-picked permission posture per
-// engine, written from the Agent Link popover. "phone" (default): spawn with
-// no OS sandbox so our PreToolUse hook is the permission layer — every risky
-// call asks the phone. "workspace": workspace-write sandbox, silent (inside
-// auto, outside denied — no card can lift an OS sandbox). "open": full
-// access and the hook abstains — nothing asks, anything runs.
-const agentMode = (engine) => {
-  try {
-    const modes = JSON.parse(readFileSync(join(homedir(), '.agent-gateway', 'agent-modes.json'), 'utf8'));
-    const m = modes?.[engine];
-    return m === 'workspace' || m === 'open' ? m : 'phone';
-  } catch { return 'phone'; }
-};
+
 
 // ~/.agent-gateway/agent-hooks.json records what WE registered. A codex
 // reinstall wipes ~/.codex/hooks.json; without this heal every spawn until
@@ -277,25 +265,24 @@ const ENGINES = {
   },
   codex: {
     argv: (instruction, sessionId, task) => {
-      // Owner-selected posture (see agentMode). "phone" → danger-full-access:
-      // the phone IS the sandbox — every tool call reaches the PreToolUse
-      // hook which asks through the gateway, and allow/deny is the real
-      // decision (a workspace sandbox denies OS-level before any ask could
-      // happen, and a hook answer cannot lift it). "workspace" →
-      // workspace-write: inside auto, outside fails closed, no asks.
-      // "open" → danger-full-access with the hook abstaining: nothing asks.
-      // 接管关 → stock-ish confinement: the mode picker only matters while
-      // OUR hook is the one deciding. A hook that is off + full-access argv
-      // would be silent full access — the worst combination, so off always
-      // means workspace-write here. "On" = intent says enabled (written by
-      // install.py) OR our entry is actually present (pre-intent installs).
-      // --skip-permissions is an explicit CLI override: 'on' pins the 'open'
-      // posture, 'off' pins 'workspace', unset defers to agent-modes.json.
+      // Phone posture → danger-full-access: the phone IS the sandbox — every
+      // tool call reaches the PreToolUse hook which asks through the gateway,
+      // and allow/deny is the real decision (a workspace sandbox denies
+      // OS-level before any ask could happen, and a hook answer cannot lift
+      // it). Hook not taken over → stock-ish confinement: a hook that is off
+      // + full-access argv would be silent full access — the worst
+      // combination, so off always means workspace-write here. "On" = intent
+      // says enabled (written by install.py) OR our entry is actually present
+      // (pre-intent installs). --skip-permissions is an explicit CLI override:
+      // 'on' pins 'open', 'off' pins 'workspace'.
       const codexHooks = join(homedir(), '.codex', 'hooks.json');
       const takenOver = hookIntent('codex')?.enabled === true || ourEntryPresent(codexHooks);
+      // Spawned sessions are the phone channel: when our hook is the gate,
+      // always run sandbox-free under it (phone posture). CLI 会话权限 modes
+      // govern owner-run sessions only — they no longer reach this spawn.
       const mode = SKIP === 'on' ? 'open'
         : SKIP === 'off' ? 'workspace'
-        : takenOver ? agentMode('codex') : 'workspace';
+        : takenOver ? 'phone' : 'workspace';
       healAgentHooks('codex', codexHooks);
       const sandbox = mode === 'workspace' ? 'workspace-write' : 'danger-full-access';
       return [
@@ -1002,6 +989,11 @@ const addMessage = (t, role, text, requestKey, status) => {
 // user's normal environment minus worker credentials.
 const CHILD_ENV = { ...process.env };
 delete CHILD_ENV.WORKER_LOCAL_TOKEN;
+// Mark every spawned CLI as a phone session — the PreToolUse hook sees the
+// marker and takes the phone-approval channel unconditionally. Sessions the
+// owner runs themselves (terminal/desktop) carry no marker and fall to the
+// CLI 会话权限 modes file instead. The two channels never mix.
+CHILD_ENV.AGENT_LINK_TASK = '1';
 // A task/adopted session's recorded cwd may have been deleted since — spawn
 // with a missing cwd fails ENOENT and looks like "engine unavailable".
 const spawnCwd = (t) => t.cwd && existsSync(t.cwd) ? t.cwd
