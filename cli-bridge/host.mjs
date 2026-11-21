@@ -18,7 +18,7 @@
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, readdirSync, lstatSync, realpathSync, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, readdirSync, lstatSync, realpathSync, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync, statSync } from 'node:fs';
 import { join, resolve, relative, isAbsolute, sep, dirname, basename } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
@@ -1656,7 +1656,7 @@ function reserveUpdate(path, body) {
 
 // ---- HTTP ---------------------------------------------------------------------
 
-const routes = (method, seg, taskId, body, query) => {
+const routes = async (method, seg, taskId, body, query, req) => {
   // /local/v1/* and /worker-host/v1/* both arrive with the full path segments.
   if (seg[0] === 'worker-host' && seg[1] === 'v1') {
     if (method === 'GET' && seg[2] === 'manifest') return identity();
@@ -1705,15 +1705,36 @@ const routes = (method, seg, taskId, body, query) => {
     }
     const limit = Number(query.get('limit') ?? 15);
     const before = query.has('before') ? Number(query.get('before')) : undefined;
+    const wait = query.has('wait') ? Number(query.get('wait')) : undefined;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 20
         || before !== undefined && (!Number.isSafeInteger(before) || before < 1)
-        || after !== undefined && (projectId === null || before !== undefined || !Number.isSafeInteger(after) || after < 0)) fail('INVALID_REQUEST', 400);
+        || after !== undefined && (projectId === null || before !== undefined || !Number.isSafeInteger(after) || after < 0)
+        || wait !== undefined && (after === undefined || !Number.isSafeInteger(wait) || wait < 1 || wait > 8)) fail('INVALID_REQUEST', 400);
     const file = !STORES[engine] ? vendorFile(engine, id) : undefined;
     const stored = STORES[engine]?.row(id);
     if (!file && !stored) fail('SESSION_NOT_FOUND', 404);
     if (projectId !== null && !inRegisteredProject(sessionCwd(file))) fail('SESSION_NOT_FOUND', 404);
-    const messages = file ? transcriptMessages(file) : STORES[engine].transcript(id);
+    let messages = file ? transcriptMessages(file) : STORES[engine].transcript(id);
     if (!messages) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
+    // Long-poll: `after=N&wait=S` holds the reply until the vendor file grows
+    // past N or S seconds elapse. Stat-poll at 200ms rather than fs.watch —
+    // watch misses the atomic rewrites some CLIs do. Clients re-issue on
+    // return, so idle cost is one request per S seconds, not fixed polling.
+    if (wait !== undefined && file && messages.length <= after) {
+      const until = Date.now() + wait * 1000;
+      let stamp; try { stamp = statSync(file); } catch { stamp = undefined; }
+      while (stamp && Date.now() < until && !req.destroyed) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        try {
+          const now = statSync(file);
+          if (now.mtimeMs !== stamp.mtimeMs || now.size !== stamp.size) {
+            stamp = now;
+            const fresh = transcriptMessages(file);
+            if (fresh.length > messages.length) { messages = fresh; break; }
+          }
+        } catch { break; }
+      }
+    }
     const end = Math.min(messages.length, after !== undefined ? after + limit : before === undefined ? messages.length : before - 1);
     const start = after === undefined ? Math.max(0, end - limit) : Math.min(after, end);
     return {
@@ -2489,7 +2510,7 @@ http.createServer((req, res) => {
         return send(400, { code: 'IDEMPOTENCY_KEY_MISMATCH' });
       }
     }
-    const result = routes(req.method, seg, null, body, url.searchParams);
+    const result = await routes(req.method, seg, null, body, url.searchParams, req);
     send(200, result);
   })().catch((e) => {
     if (!e.status) console.error('route error:', e);
