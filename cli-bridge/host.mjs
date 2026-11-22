@@ -1082,6 +1082,19 @@ const spawnCwd = (t) => t.cwd && existsSync(t.cwd) ? t.cwd
  * visible message stays what the user typed. Re-applied whenever the
  * adoption has no live native session yet (a first turn that died before
  * init left nothing to resume — retrying bare would drop the context). */
+// One-time capability note appended to a task's first spawn instruction.
+// Headless models happily "ask" the user in plain chat text — the card
+// channel never fires — unless the instruction names the MCP tool. The flag
+// rides the ledger so a bridge restart doesn't re-announce mid-session.
+const mcpToolsNote = () => (ENGINE === 'codex'
+  ? '\n\n[Phone tools] To ask the user anything — a choice, a confirmation, a value — call the files.ask_user tool: it raises a card on their phone and the answer comes back as the tool result. Do NOT call request_user_input — it is disabled in this mode. To hand the user a file, call files.files_stage. Never just type questions or options in chat when the card fits.'
+  : '\n\n[Phone tools] To ask the user anything — a choice, a confirmation, a value — call the mcp__files__ask_user tool: it raises a card on their phone and the answer comes back as the tool result. To hand the user a file, call mcp__files__files_stage. Never just type questions or options in chat when the card fits.');
+const withToolNote = (t, instruction) => {
+  if (t.mcpToolsAnnounced || !['codex', 'claude'].includes(ENGINE)) return instruction;
+  t.mcpToolsAnnounced = true;
+  return instruction + mcpToolsNote();
+};
+
 const adoptContext = (t, content) => {
   if (!t.adoption || (t.adoption.injected && t.nativeSessionId)) return content;
   t.adoption.injected = true;
@@ -1432,21 +1445,115 @@ const toolText = (id, text, isError) => reply(id, {
   content: [{ type: 'text', text }], ...(isError ? { isError: true } : {}),
 });
 
-const stage = async (args) => {
+const bridge = async (http, path, body) => {
   const key = readFileSync(KEYFILE, 'utf8').trim();
-  const res = await fetch('http://127.0.0.1:' + PORT + '/local/v1/tasks/' + TASK + '/files', {
-    method: 'POST',
+  const res = await fetch('http://127.0.0.1:' + PORT + '/local/v1/tasks/' + TASK + path, {
+    method: http,
     headers: {
       'content-type': 'application/json',
       authorization: 'Bearer ' + key,
       'x-worker-local-store': STORE,
     },
-    body: JSON.stringify({ path: args?.path, name: args?.name }),
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.code ?? ('HTTP_' + res.status));
   return data;
 };
+const stage = (args) => bridge('POST', '/files', { path: args?.path, name: args?.name });
+
+const ASK_WAIT_MS = 50000;
+const ASK_POLL_MS = 2000;
+const answerOf = (q) => {
+  const a = q?.answer;
+  if (!a) return null;
+  if (typeof a.confirmed === 'boolean') return a.confirmed ? 'confirmed' : 'rejected';
+  return a.decision ?? a.value ?? null;
+};
+const findRequest = async (rid) => {
+  const list = await bridge('GET', '/input-requests');
+  return (list.items ?? []).find((q) => q.inputRequestId === rid) ?? null;
+};
+const askUser = async (args) => {
+  const question = String(args?.question ?? '').trim().slice(0, 512);
+  if (!question) throw new Error('question is required');
+  let options = Array.isArray(args?.options)
+    ? args.options.map((o) => String(o).trim()).filter(Boolean).slice(0, 8) : [];
+  const kind = args?.kind;
+  const method = kind === 'confirm' ? 'confirm'
+    : kind === 'text' ? 'input'
+    : options.length ? 'item/requestApproval' : 'input';
+  if (method === 'confirm') options = [];
+  const requestId = 'ir-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  await bridge('POST', '/input-requests', {
+    inputRequestId: requestId, method, title: question,
+    ...(options.length ? { options } : {}),
+  });
+  const deadline = Date.now() + ASK_WAIT_MS;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, ASK_POLL_MS));
+    const q = await findRequest(requestId).catch(() => null);
+    const a = answerOf(q);
+    if (a !== null) return { answered: a, requestId };
+  }
+  return { answered: null, requestId };
+};
+const askCheck = async (args) => {
+  const rid = String(args?.requestId ?? '').trim();
+  if (!rid) throw new Error('requestId is required');
+  const q = await findRequest(rid);
+  if (!q) throw new Error('unknown requestId: ' + rid);
+  return { answered: answerOf(q), requestId: rid };
+};
+
+const TOOLS = [{
+  name: 'files_stage',
+  description: 'Stage a file from this workspace for delivery to the user phone. ' +
+    'Returns a fileId immediately and posts a download card into this task - ' +
+    'the agent does not need to wait for the phone. Use after producing a ' +
+    'file the user should receive (report, export, build output). path may ' +
+    'be relative to the workspace root or absolute inside it.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      path: { type: 'string', description: 'Workspace file to deliver (relative or absolute, must stay inside the workspace).' },
+      name: { type: 'string', description: 'Optional display name on the phone card.' },
+    },
+    required: ['path'],
+    additionalProperties: false,
+  },
+}, {
+  name: 'ask_user',
+  description: 'Ask the user a question on their phone and wait for the answer. ' +
+    'Use when you need a decision, confirmation, or a value only the user knows - ' +
+    'do not guess. Pass options to show a choice card; kind=confirm for a ' +
+    'confirm/decline card; kind=text (or omit options) for a free-text reply. ' +
+    'Blocks up to ~50s: if it reports the answer is still pending, keep working ' +
+    'or wait and call ask_user_check with the returned requestId - never ' +
+    'create a second request for the same question.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      question: { type: 'string', description: 'The question shown on the phone card.' },
+      options: { type: 'array', items: { type: 'string' }, description: 'Choices for a selection card (max 8). Omit for free text.' },
+      kind: { type: 'string', enum: ['choice', 'confirm', 'text'], description: 'Card kind. confirm ignores options.' },
+    },
+    required: ['question'],
+    additionalProperties: false,
+  },
+}, {
+  name: 'ask_user_check',
+  description: 'Check whether the user answered a pending ask_user request. ' +
+    'Returns the answer when available, otherwise reports it is still pending.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      requestId: { type: 'string', description: 'The requestId returned by ask_user.' },
+    },
+    required: ['requestId'],
+    additionalProperties: false,
+  },
+}];
 
 const handle = async (msg) => {
   const id = msg.id;
@@ -1456,40 +1563,40 @@ const handle = async (msg) => {
     return reply(id, {
       protocolVersion: msg.params?.protocolVersion ?? '2024-11-05',
       capabilities: { tools: {} },
-      serverInfo: { name: 'pac-files', version: '1.0.0' },
+      serverInfo: { name: 'pac-files', version: '1.1.0' },
+      instructions: 'To ask the user anything — a choice, a confirmation, a value — '
+        + 'call the ask_user tool: it raises a card on their phone and the answer '
+        + 'comes back as the tool result. To hand the user a file, call files_stage.',
     });
   }
   if (method === 'ping') return reply(id, {});
-  if (method === 'tools/list') {
-    return reply(id, { tools: [{
-      name: 'files_stage',
-      description: 'Stage a file from this workspace for delivery to the user phone. ' +
-        'Returns a fileId immediately and posts a download card into this task - ' +
-        'the agent does not need to wait for the phone. Use after producing a ' +
-        'file the user should receive (report, export, build output). path may ' +
-        'be relative to the workspace root or absolute inside it.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          path: { type: 'string', description: 'Workspace file to deliver (relative or absolute, must stay inside the workspace).' },
-          name: { type: 'string', description: 'Optional display name on the phone card.' },
-        },
-        required: ['path'],
-        additionalProperties: false,
-      },
-    }] });
-  }
+  if (method === 'tools/list') return reply(id, { tools: TOOLS });
   if (method === 'tools/call') {
-    if (msg.params?.name !== 'files_stage') {
-      return toolText(id, 'unknown tool: ' + String(msg.params?.name), true);
-    }
+    const name = String(msg.params?.name ?? '');
     try {
-      const out = await stage(msg.params?.arguments ?? {});
-      return toolText(id, 'Staged for the user phone: ' + out.name + ' (' + out.size +
-        ' bytes, fileId ' + out.id + ', expires ' + out.expiresAt + '). ' +
-        'A download card was posted to this task - nothing else to do.');
+      if (name === 'files_stage') {
+        const out = await stage(msg.params?.arguments ?? {});
+        return toolText(id, 'Staged for the user phone: ' + out.name + ' (' + out.size +
+          ' bytes, fileId ' + out.id + ', expires ' + out.expiresAt + '). ' +
+          'A download card was posted to this task - nothing else to do.');
+      }
+      if (name === 'ask_user') {
+        const out = await askUser(msg.params?.arguments ?? {});
+        return toolText(id, out.answered !== null
+          ? 'The user answered on their phone: ' + out.answered
+          : 'The card is on the user phone but not answered yet (requestId ' + out.requestId +
+            '). Wait for the user and call ask_user_check with this requestId - ' +
+            'do not create another request for the same question.');
+      }
+      if (name === 'ask_user_check') {
+        const out = await askCheck(msg.params?.arguments ?? {});
+        return toolText(id, out.answered !== null
+          ? 'The user answered on their phone: ' + out.answered
+          : 'Still pending - the user has not answered yet. Keep waiting and check again later.');
+      }
+      return toolText(id, 'unknown tool: ' + name, true);
     } catch (e) {
-      return toolText(id, 'files_stage failed: ' + String(e?.message ?? e), true);
+      return toolText(id, name + ' failed: ' + String(e?.message ?? e), true);
     }
   }
   return failure(id, -32601, 'method not found: ' + method);
@@ -1538,6 +1645,15 @@ const filesMcpArgv = (t) => {
     return [
       '-c', `mcp_servers.files.command="${esc(process.execPath)}"`,
       '-c', `mcp_servers.files.args=["${esc(mcpFilesEntry())}"]`,
+      // Headless exec auto-cancels MCP calls that trigger the approval prompt
+      // (closed stdin reads EOF = decline). Per-tool approval_mode="approve"
+      // whitelists only OUR three tools; every other call still routes through
+      // the normal policy/hook path. tool_timeout_sec must outlive ask_user's
+      // 50s hold or the CLI kills the call before the phone can answer.
+      '-c', 'mcp_servers.files.tool_timeout_sec=90',
+      '-c', 'mcp_servers.files.tools.files_stage.approval_mode="approve"',
+      '-c', 'mcp_servers.files.tools.ask_user.approval_mode="approve"',
+      '-c', 'mcp_servers.files.tools.ask_user_check.approval_mode="approve"',
       ...Object.entries(env).flatMap(([k, v]) => ['-c', `mcp_servers.files.env.${k}="${esc(v)}"`]),
     ];
   }
@@ -1941,8 +2057,11 @@ const routes = async (method, seg, taskId, body, query, req) => {
       ...(live ? { live: true } : {}),
       items: [...messages.slice(start, end).map((m, index) => {
         const cap = m.kind === 'thinking' ? 1200 : 4000;
+        // The one-time [Phone tools] note rides inside the spawned instruction
+        // — the vendor file records it verbatim, so strip it at the edge.
+        const text = m.text.slice(0, cap).replace(/\n\n\[Phone tools\][\s\S]*$/, '');
         return {
-          id: String(start + index + 1), role: m.role, text: m.text.slice(0, cap),
+          id: String(start + index + 1), role: m.role, text,
           truncated: m.text.length > cap,
           ...(m.kind ? { kind: m.kind } : {}),
           ...(m.tool ? { tool: m.tool } : {}),
@@ -2015,7 +2134,12 @@ const routes = async (method, seg, taskId, body, query, req) => {
         }).sort((a, b) => b.at - a.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
         const seen = new Set();
         for (const { file, id, at } of files) {
-          if (!validSessionID(id) || seen.has(id) || !shared && own.has(id)) continue;
+          // Non-shared listing = the computer's own session surface: hide
+          // every phone-spawned session (this bridge's `own` ∪ sibling
+          // workers' ledgers) — they already render in the phone's work
+          // panel, listing them here duplicates rows. Shared mode keeps them:
+          // the project surface intentionally shows all sessions in a dir.
+          if (!validSessionID(id) || seen.has(id) || !shared && phoneIds.has(id)) continue;
           seen.add(id);
           if (before && (at > before.at || (at === before.at && id <= before.id))) continue;
           try {
@@ -2399,10 +2523,10 @@ const routes = async (method, seg, taskId, body, query, req) => {
     const launched = adoptContext(t, body.instruction);
     // Same injection as /messages: staged files hand the CLI their host
     // paths inside the spawn instruction.
-    const spawned = mats.length
+    const spawned = withToolNote(t, mats.length
       ? `The user attached ${mats.length} file(s) to this message, staged locally — `
         + `open them with your file tools:\n${mats.map((u) => `- ${u.name} (${u.mediaType}, ${u.sizeBytes} bytes): ${u.path}`).join('\n')}\n\n${launched}`
-      : launched;
+      : launched);
     dispatch(t, spawned, body.requestKey, spawned !== body.instruction ? body.instruction : undefined);
     return { ...receipt(ledger.requests[body.requestKey]), taskId: t.taskId, engineId: ENGINE, engineVersion, state: 'ACCEPTED' };
   }
@@ -2635,6 +2759,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
         spawned = `The user attached ${mats.length} file(s) to this message, staged locally — `
           + `open them with your file tools:\n${lines}\n\n${spawned}`;
       }
+      spawned = withToolNote(t, spawned);
       save();
       dispatch(t, spawned, body.requestKey, spawned !== body.content ? body.content : undefined);
       return receipt(ledger.requests[body.requestKey]);
@@ -2718,8 +2843,81 @@ const routes = async (method, seg, taskId, body, query, req) => {
       }
       return receipt(ledger.requests[body.requestKey]);
     }
+    // Question cards raised by the task's own MCP helper (ask_user). The
+    // files.key bearer is scoped to this route family at the outer gate, so a
+    // spawned CLI can raise cards but never answer them — responses keep
+    // requiring the full token (gateway -> phone).
+    if (sub === 'input-requests' && method === 'POST' && rest.length === 3) {
+      const m = body?.method;
+      if (!body || typeof body.inputRequestId !== 'string' || body.inputRequestId.length > 80
+          || !['item/requestApproval', 'confirm', 'input'].includes(m)
+          || typeof body.title !== 'string' || !body.title.trim()) fail('INVALID_REQUEST', 400);
+      const options = Array.isArray(body.options)
+        ? body.options.filter((o) => typeof o === 'string' && o.trim()).map((o) => o.trim()).slice(0, 8) : [];
+      if (m === 'item/requestApproval' && options.length === 0) fail('INVALID_REQUEST', 400);
+      t.inputRequests = t.inputRequests ?? {};
+      if (t.inputRequests[body.inputRequestId]) fail('IDEMPOTENCY_CONFLICT', 409);
+      const rows = Object.values(t.inputRequests);
+      if (rows.length >= 16) {
+        const drop = rows.filter((q) => q.state !== 'PENDING').sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0]
+          ?? rows.sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
+        delete t.inputRequests[drop.inputRequestId];
+      }
+      t.inputRequests[body.inputRequestId] = {
+        inputRequestId: body.inputRequestId, method: m,
+        title: body.title.slice(0, 512),
+        ...(options.length ? { options } : {}),
+        // Target pins mirror facts() at raise time — the phone refuses to
+        // answer a card pinned to a command/turn that has since rotated.
+        generation: t.generation ?? null, nativeSessionId: t.nativeSessionId ?? null,
+        nativeTurnId: t.nativeTurnId ?? null, targetCommandId: t.currentCommandId ?? null,
+        state: 'PENDING', createdAt: now(),
+      };
+      save();
+      return { state: 'PENDING', inputRequestId: body.inputRequestId };
+    }
     if (method === 'POST' && rest.length === 5 && sub === 'input-requests' && rest[4] === 'responses') {
-      fail('REQUEST_NOT_FOUND', 404);
+      const q = (t.inputRequests ?? {})[rest[3]];
+      if (!q) fail('REQUEST_NOT_FOUND', 404);
+      const prior = body?.requestKey ? ledger.requests[body.requestKey] : null;
+      if (prior) {
+        if (prior.taskId !== t.taskId || prior.hash !== digest({ q: rest[3], r: body.response ?? null })) {
+          fail('IDEMPOTENCY_PAYLOAD_MISMATCH', 409);
+        }
+        return {
+          requestKey: prior.requestKey, taskId: prior.taskId,
+          operation: 'INPUT_RESPONSE', inputRequestId: rest[3],
+          state: 'ACKNOWLEDGED',
+          result: { inputRequestId: rest[3], state: 'RESPONDED' },
+        };
+      }
+      if (q.state !== 'PENDING') fail('NATIVE_INPUT_EXPIRED', 409);
+      const r = body?.response;
+      if (!r || typeof r !== 'object'
+          || (typeof r.confirmed !== 'boolean' && typeof r.value !== 'string' && typeof r.decision !== 'string')) {
+        fail('INVALID_REQUEST', 400);
+      }
+      q.state = 'RESPONDED';
+      q.answer = typeof r.confirmed === 'boolean' ? { confirmed: r.confirmed }
+        : typeof r.decision === 'string' ? { decision: r.decision } : { value: r.value };
+      q.respondedAt = now();
+      if (typeof body.requestKey === 'string') {
+        ledger.requests[body.requestKey] = {
+          requestKey: body.requestKey, taskId: t.taskId, operation: 'INPUT_RESPONSE',
+          state: 'SUCCEEDED', result: { inputRequestId: rest[3], state: 'RESPONDED' },
+          hash: digest({ q: rest[3], r: body.response ?? null }),
+        };
+      }
+      save();
+      // The phone's observe contract for /responses: source.inputRequestId at
+      // top level and source.state ACKNOWLEDGED — a plain op receipt would
+      // read as SOURCE_IDENTITY_CHANGED and strand the pending operation.
+      return {
+        requestKey: body.requestKey ?? null, taskId: t.taskId,
+        operation: 'INPUT_RESPONSE', inputRequestId: rest[3],
+        state: 'ACKNOWLEDGED',
+        result: { inputRequestId: rest[3], state: 'RESPONDED' },
+      };
     }
   }
   fail('NOT_FOUND', 404);
@@ -2735,12 +2933,18 @@ http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     const seg = url.pathname.split('/').filter(Boolean);
     // files.key — a bridge-scoped staging credential the spawned CLIs' MCP
-    // children can read from disk — opens exactly one route: POST files into
-    // a task's staged pool. Everything else keeps requiring the full token.
+    // children can read from disk — opens two narrow routes: POST files into
+    // a task's staged pool, and the input-requests surface the ask_user tool
+    // needs (GET to poll, POST to raise a card — the 5-segment shape excludes
+    // the /responses sub-route so only the full token may answer a card).
     const filesStageOnly = req.method === 'POST' && seg.length === 5
       && seg[0] === 'local' && seg[1] === 'v1' && seg[2] === 'tasks' && seg[4] === 'files';
+    const inputRequestScoped = seg.length === 5 && seg[0] === 'local' && seg[1] === 'v1'
+      && seg[2] === 'tasks' && seg[4] === 'input-requests'
+      && (req.method === 'GET' || req.method === 'POST');
+    const filesKeyRoute = filesStageOnly || inputRequestScoped;
     const bearer = String(req.headers.authorization ?? '').replace(/^Bearer /, '');
-    if (bearer !== TOKEN && !(filesStageOnly && bearer === ledger.filesKey)) {
+    if (bearer !== TOKEN && !(filesKeyRoute && bearer === ledger.filesKey)) {
       return send(401, { code: 'LOCAL_AUTH_REQUIRED' });
     }
     const isIdentity = seg.join('/') === 'local/v1/identity';
