@@ -1,10 +1,12 @@
-// worker-adapter/1 — devin store adapter (reference implementation).
-// Devin's sessions live in one SQLite store the CLI owns; this adapter
-// reads it with no CLI dependency — kind 'store' means the bridge never
-// spawns a binary for this engine.
+// worker-adapter/1 — devin adapter: the Devin.app session store plus
+// ACP-spawned turns. Sessions live in one SQLite store the CLI owns (read
+// side); each spawned turn runs `devin acp` through acp-turn.mjs —
+// initialize → session/load|new → prompt — so adoption of a desktop
+// session continues it natively when the desktop is not holding the lock.
 import { homedir } from 'node:os';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 /** Devin CLI's sessions.db lives under the platform user-data dir: Windows
@@ -65,12 +67,47 @@ const transcript = (id) => {
   finally { try { handle.close(); } catch {} }
 };
 
+// growLive/sealLive mirror the host's streaming-row convention so ACP
+// message chunks render as one in-progress assistant row on the phone.
+const msgId = () => 'msg-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+const growLive = (task, delta) => {
+  const m = task.publicMessages?.[task.publicMessages.length - 1];
+  if (m && m.role === 'assistant' && m.textComplete === false) {
+    m.text += delta; m.updatedAt = new Date().toISOString(); return;
+  }
+  const at = new Date().toISOString();
+  task.publicMessages.push({
+    messageId: msgId(), sequence: String(task.publicMessages.length + 1), revision: '0',
+    role: 'assistant', text: delta, textTruncated: false,
+    status: 'IN_PROGRESS', occurredAt: at, updatedAt: at, textComplete: false,
+  });
+};
+const sealLive = (task) => {
+  const m = task.publicMessages?.[task.publicMessages.length - 1];
+  if (!m || m.role !== 'assistant' || m.textComplete !== false) return false;
+  m.textComplete = true; m.status = 'COMPLETED'; m.updatedAt = new Date().toISOString();
+  return true;
+};
+
+const WRAPPER = join(dirname(fileURLToPath(import.meta.url)), 'acp-turn.mjs');
+const DEVIN_BIN = existsSync('/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin')
+  ? '/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin' : 'devin';
+
 export default {
   manifest: {
     id: 'devin',
-    kind: 'store',
-    displayName: 'Devin',
-    detect: { configDirs: DBS },
+    kind: 'both',
+    displayName: 'Devin Desktop',
+    detect: {
+      // The app holds the ACP session lock while a session is open — the
+      // live badge reflects it; spawned acp-turn children stay excluded.
+      process: {
+        exe: 'Devin|Windsurf',
+        posix: 'Devin\\.app|devin\\s+acp',
+        excludeArgv: 'acp-turn',
+      },
+      configDirs: DBS,
+    },
   },
   /** devin-db/1: sessions + message_nodes are the two tables we read. An
    * absent store means Devin is not installed (store reports empty); a
@@ -88,6 +125,46 @@ export default {
       } catch { return 'sessions.db 打开失败'; }
     }
     return true;
+  },
+  // ACP turns run through the bundled wrapper under this same node — the
+  // devin binary itself speaks JSON-RPC on stdin, which the host's
+  // spawn model (argv in, JSONL out, stdin ignored) cannot drive.
+  spawn: {
+    bin: process.execPath,
+    argv: (instruction, sessionId) => [
+      WRAPPER, '--devin', DEVIN_BIN,
+      ...(sessionId ? ['--session', sessionId] : []),
+      '--prompt', instruction,
+    ],
+    /** acp-turn rows: init carries session_id; deltas grow one live row;
+     * result carries the terminal verdict. */
+    onEvent: (row, task, addMessage) => {
+      if (row.type === 'init' && typeof row.session_id === 'string') {
+        task.nativeSessionId = row.session_id;
+      }
+      if (row.type === 'delta' && typeof row.text === 'string' && row.text) {
+        growLive(task, row.text);
+        return null;
+      }
+      if (row.type === 'result') {
+        sealLive(task);
+        if (typeof row.session_id === 'string') task.nativeSessionId = row.session_id;
+        if (typeof row.result === 'string' && row.result.trim()) task.output = row.result;
+        if (row.subtype !== 'success') {
+          const raw = String(row.result ?? '');
+          addMessage('assistant', raw || 'Devin 会话执行失败', 'FAILED');
+          return 'FAILED';
+        }
+        // No live row arrived (empty reply) — still record the verdict text.
+        if (!task.publicMessages.some(m => m.role === 'assistant' && m.textComplete === false)
+            && typeof row.result === 'string' && row.result.trim()
+            && !task.publicMessages.some(m => m.role === 'assistant' && m.text === row.result)) {
+          addMessage('assistant', row.result);
+        }
+        return 'SUCCEEDED';
+      }
+      return null;
+    },
   },
   store: {
     sessions,

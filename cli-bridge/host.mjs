@@ -131,7 +131,6 @@ const modelCatalog = () => {
   return entries;
 };
 
-
 // ~/.agent-gateway/agent-hooks.json records what WE registered. A codex
 // reinstall wipes ~/.codex/hooks.json; without this heal every spawn until
 // the app's next refresh would run with the hook silently gone — and in
@@ -149,32 +148,67 @@ const ourEntryPresent = (settingsPath) => {
   catch { return false; }
 };
 
-const healAgentHooks = (engine, settingsPath) => {
-  try {
-    const rec = hookIntent(engine);
-    if (!rec?.enabled || typeof rec.command !== 'string') return;
-    let settings = {};
-    try { settings = JSON.parse(readFileSync(settingsPath, 'utf8')) ?? {}; } catch {}
-    const hooks = (settings.hooks && typeof settings.hooks === 'object') ? settings.hooks : {};
-    let dirty = false;
-    for (const name of Array.isArray(rec.events) ? rec.events : ['PreToolUse']) {
-      const event = Array.isArray(hooks[name]) ? hooks[name] : [];
-      const present = event.some(g => Array.isArray(g?.hooks)
-        && g.hooks.some(h => String(h?.command ?? '').includes('agent_pre_tool.py')));
-      if (!present) {
-        event.push({ matcher: '*',
-          hooks: [{ type: 'command', command: rec.command, timeout: rec.timeout ?? 360 }] });
-        hooks[name] = event;
-        dirty = true;
-      }
-    }
-    if (dirty) {
-      settings.hooks = hooks;
-      mkdirSync(dirname(settingsPath), { recursive: true });
-      writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n');
-    }
-  } catch { /* heal is best-effort — never break the spawn */ }
+// ---- session hook injection (方案一) ------------------------------------------
+// Bridge-spawned turns carry our hook in their own argv — the engine's global
+// config is never written from here. Inject only when the owner enabled
+// takeover AND the staged script exists AND the global config does not still
+// carry our entry (a legacy global registration already covers this session —
+// injecting a second copy would ask the phone twice per call).
+const HOOK_DIR = join(homedir(), '.agent-gateway', 'hooks');
+const STAGED_HOOK = join(HOOK_DIR, 'agent_pre_tool.py');
+const GLOBAL_HOOK_FILE = {
+  claude: join(homedir(), '.claude', 'settings.json'),
+  codex: join(homedir(), '.codex', 'hooks.json'),
+  gemini: join(homedir(), '.gemini', 'settings.json'),
 };
+const DEFAULT_HOOK_EVENTS = {
+  claude: ['PreToolUse'], codex: ['PreToolUse', 'PermissionRequest'], gemini: ['BeforeTool'],
+};
+const DEFAULT_HOOK_TIMEOUT = { gemini: 360_000 };
+
+const sessionHook = (engine) => {
+  const rec = hookIntent(engine);
+  if (rec?.enabled !== true || !existsSync(STAGED_HOOK)) return null;
+  const globalFile = GLOBAL_HOOK_FILE[engine];
+  if (globalFile && ourEntryPresent(globalFile)) return null;
+  return {
+    command: typeof rec.command === 'string' && rec.command
+      ? rec.command : `python3 ${STAGED_HOOK} ${engine}`,
+    events: Array.isArray(rec.events) && rec.events.length
+      ? rec.events : DEFAULT_HOOK_EVENTS[engine] ?? ['PreToolUse'],
+    timeout: typeof rec.timeout === 'number' && rec.timeout > 0
+      ? rec.timeout : DEFAULT_HOOK_TIMEOUT[engine] ?? 360,
+  };
+};
+
+/** Write the injected settings payload under our own dir (rewrite-if-changed)
+ * and return its path — visible in ~/.agent-gateway/hooks/ for inspection. */
+const hookPayloadFile = (engine, inj) => {
+  const hooks = {};
+  for (const ev of inj.events) {
+    hooks[ev] = [{ matcher: '*',
+      hooks: [{ type: 'command', command: inj.command, timeout: inj.timeout }] }];
+  }
+  const body = JSON.stringify({ hooks }, null, 2) + '\n';
+  const file = join(HOOK_DIR, `session-${engine}.json`);
+  try {
+    if (!existsSync(file) || readFileSync(file, 'utf8') !== body) {
+      const tmp = file + '.tmp';
+      writeFileSync(tmp, body);
+      renameSync(tmp, file);
+    }
+  } catch { return null; }
+  return file;
+};
+
+/** TOML basic-string escape for -c inline overrides. */
+const tomlStr = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+
+/** codex inline TOML: hooks={PreToolUse=[{matcher="*",hooks=[{...}]}],...} —
+ * verified against codex 0.146: fires without touching ~/.codex/hooks.json. */
+const codexHooksToml = (inj) => 'hooks={' + inj.events.map(ev =>
+  `${ev}=[{matcher="*",hooks=[{type="command",command="${tomlStr(inj.command)}",timeout=${inj.timeout}}]}]`
+).join(',') + '}';
 
 const MAX_BODY = 1 << 20;
 const TERMINAL = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED']);
@@ -266,14 +300,17 @@ const friendlyCliError = (text) => {
 const ENGINES = {
   claude: {
     argv: (instruction, sessionId, task) => {
-      // Same reinstall self-heal as codex: a wiped ~/.claude/settings.json
-      // gets our recorded entries back before the spawn.
-      healAgentHooks('claude', join(homedir(), '.claude', 'settings.json'));
+      // Session injection: our settings payload rides --settings; nothing is
+      // written to ~/.claude/settings.json from here (it is also the file
+      // Devin imports — a global entry there leaks into Devin sessions).
+      const inj = sessionHook('claude');
+      const injFile = inj && hookPayloadFile('claude', inj);
       return [
         '-p', instruction, '--output-format', 'stream-json', '--verbose',
         // Token-level deltas: stream_event rows grow one live assistant row
         // in place so the phone sees text arriving between polls.
         '--include-partial-messages',
+        ...(injFile ? ['--settings', injFile] : []),
         ...(SKIP === 'off' ? [] : ['--dangerously-skip-permissions']),
         ...(task?.model ?? MODEL ? ['--model', task?.model ?? MODEL] : []),
         ...(task?.effort ? ['--effort', task.effort] : []),
@@ -540,12 +577,14 @@ const ENGINES = {
   },
   gemini: {
     argv: (instruction, sessionId, task) => {
-      // Same reinstall self-heal. Approval-wise every mode spawns yolo:
-      // headless cannot answer the CLI's own prompts, and our BeforeTool
-      // hook is the decision layer for all three postures (phone asks,
-      // workspace denies in-hook, open abstains) — identical in shape to
-      // claude's skip-permissions + hook pairing.
-      healAgentHooks('gemini', join(homedir(), '.gemini', 'settings.json'));
+      // Approval-wise every mode spawns yolo: headless cannot answer the
+      // CLI's own prompts, and our BeforeTool hook is the decision layer for
+      // all three postures (phone asks, workspace denies in-hook, open
+      // abstains) — identical in shape to claude's skip-permissions + hook
+      // pairing. No session injection exists for gemini (system settings
+      // layers require root-owned dirs; a workspace .gemini/settings.json
+      // would leak to every session in that dir): a legacy global entry in
+      // ~/.gemini/settings.json still applies if the owner installed one.
       return [
         '-p', instruction, '-o', 'stream-json', '--approval-mode', 'yolo',
         '--skip-trust',
@@ -803,6 +842,9 @@ const vendorFile = (engine, id) => {
   const root = SESSION_ROOTS[engine]?.();
   return root ? historyFiles(engine, root).find(file =>
     sessionID(file) === id && lstatSync(file, { throwIfNoEntry: false })?.isFile()
+    // A file claimed by another adapter's surface is not ours to read or
+    // resume — route the request to the claiming engine's bridge.
+    && !fileClaimedBy(engine, decodeSession(file))
   ) : undefined;
 };
 /** SQLite-backed session stores — one row per vendor. sessions() pages and
@@ -823,6 +865,12 @@ const STORES = {};
 //                          binCandidates?: () => string[], configDirs? } }
 //   spawn?:  { bin, argv(instruction, sessionId, task, ctx), onEvent(row, task, add) }
 //   store?:  { sessions({id?,limit?,before?}), transcript(id), row(id) }
+//   claims?: { engine, test(head) } — two engines can share one vendor file
+//     store (Codex.app writes into ~/.codex/sessions beside the CLI). A claim
+//     says "in <engine>'s SESSION_ROOTS, files matching test() are mine": the
+//     sharer engine's history/transcript/adopt paths drop them so each file
+//     appears on exactly one engine surface — the claiming adapter's own
+//     store is responsible for listing them.
 // The host owns no vendor knowledge — an engine exists here only because an
 // adapter module said so. shape checks only; adapter failures never take the
 // bridge down (they surface as "engine absent").
@@ -878,6 +926,10 @@ const loadAdapters = async () => {
           && typeof ad.spawn.bin === 'string' && ad.spawn.bin) {
         ENGINES[id] = ad.spawn;
       }
+      if (typeof ad?.claims?.test === 'function'
+          && typeof ad.claims.engine === 'string' && ADAPTER_ID.test(ad.claims.engine)) {
+        FILE_CLAIMS.push({ owner: id, engine: ad.claims.engine, test: ad.claims.test });
+      }
       const det = ad?.manifest?.detect?.process;
       if (det?.exe) {
         try {
@@ -909,6 +961,20 @@ const LIVE_PROCS = [
     posix: /(?:^|[/\s])gemini(?:\s|$)/, exclude: /\s-p(\s|$)/ },
 ];
 
+/** Adapter claims over shared file stores — {owner, engine, test}. See the
+ * worker-adapter/1 header: a file claimed in <engine>'s roots belongs to the
+ * claiming adapter's surface, not to <engine>'s. */
+const FILE_CLAIMS = [];
+/** Which adapter claims this file, if any — tested on the decoded head so a
+ * .zst rollout still partitions correctly. */
+const fileClaimedBy = (engine, data) => {
+  for (const c of FILE_CLAIMS) {
+    if (c.engine !== engine || c.owner === engine) continue;
+    try { if (c.test(String(data ?? '').slice(0, 262144))) return c.owner; } catch { /* claim checks never break listing */ }
+  }
+  return null;
+};
+
 /** Working directory a session file belongs to. Claude transcripts stamp cwd
  * on user/attachment rows; codex rollouts put it in session_meta. Filenames
  * and dir slugs are unreliable (dashes collide), so always read the content. */
@@ -926,7 +992,12 @@ const sessionCwd = (file, data) => {
   return '';
 };
 
-const sharedSessionsSupported = ENGINE === 'codex' || ENGINE === 'claude';
+// File-backed engines only — the sharedSession path resolves a vendor file,
+// tails it, and resumes it natively. codex-desktop/claude-desktop share the
+// same ~/.codex/sessions and ~/.claude/projects stores as their CLI twins so
+// the mechanism applies verbatim; devin's store is sqlite (no file to tail).
+const sharedSessionsSupported = ENGINE === 'codex' || ENGINE === 'claude'
+  || ENGINE === 'codex-desktop' || ENGINE === 'claude-desktop';
 
 function inRegisteredProject(cwd) {
   if (!cwd || !PROJECT_DIR || !isAbsolute(cwd)) return false;
@@ -1073,16 +1144,18 @@ if (cmd === 'history') {
       const files = historyFiles(engineName, root)
         .map(f => { try { return { f, at: lstatSync(f).mtimeMs }; } catch { return null; } })
         .filter(Boolean).sort((a, b) => b.at - a.at).slice(0, limit);
-      const sessions = files.map(({ f, at }) => {
+      const sessions = files.flatMap(({ f, at }) => {
         let title = '';
         try {
-          title = transcriptMessages(f)
+          const data = decodeSession(f);
+          if (fileClaimedBy(engineName, data)) return [];
+          title = transcriptMessages(f, data)
             .find(m => m.role === 'user' && !m.text.startsWith('# AGENTS.md'))?.text.slice(0, 80) ?? '';
         }
         catch { }
         const id = (basename(f).match(/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/i) ?? [])[1]
           ?? basename(f);
-        return { id, file: f, at: new Date(at).toISOString(), title };
+        return [{ id, file: f, at: new Date(at).toISOString(), title }];
       });
       console.log(JSON.stringify({ ok: true, sessions }));
     }
@@ -2492,6 +2565,9 @@ const routes = async (method, seg, taskId, body, query, req) => {
             const data = decodeSession(file);
             const cwd = sessionCwd(file, data);
             if (shared && !inRegisteredProject(cwd)) continue;
+            // Claimed by another adapter sharing this store (e.g. a desktop
+            // app session) — it lists on that engine's surface, not ours.
+            if (fileClaimedBy(engine, data)) continue;
             const first = transcriptMessages(file, data).find(m => m.role === 'user' && !m.text.startsWith('# AGENTS.md'));
             if (first?.text.startsWith(SIDE_QUESTION_MARK)) continue;
             let title = first?.text.slice(0, 80) ?? '';

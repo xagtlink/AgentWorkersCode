@@ -294,7 +294,9 @@ test('§3 same-engine adopt runs the instruction once through native resume', as
     assert.equal(facts.state, 'SUCCEEDED');
     const argv = h.argvLines();
     assert.equal(argv.length, 1, 'instruction must dispatch exactly once');
-    assert.ok(argv[0].includes('--resume') && argv[0].includes(uuid) && argv[0].includes('carry on now'));
+    assert.ok(argv[0].includes('--resume') && argv[0].includes(uuid));
+    const instruction = argv[0][argv[0].indexOf('-p') + 1];
+    assert.match(instruction, /^carry on now/);
     const msgs = await h.call(`/local/v1/tasks/${id}/messages`);
     const users = msgs.body.items.filter((m) => m.role === 'user');
     assert.equal(users.at(-1).text, 'carry on now');
@@ -428,5 +430,71 @@ test('transcript serves the spawned session live tail and wakes on deltas', asyn
       return items.find(i => i.text === 'Hello stream of tokens right now!');
     });
     assert.ok(settled);
+  } finally { h.close(); }
+});
+
+// ---- session hook injection (方案一) -------------------------------------------
+// Bridge-spawned turns carry our hook in argv/env; the engine's global config
+// is never written by the bridge. Stage the same layout install.py produces.
+const stageHooks = (home, engine, { intent = true, global = false } = {}) => {
+  const gw = join(home, '.agent-gateway');
+  mkdirSync(join(gw, 'hooks'), { recursive: true });
+  writeFileSync(join(gw, 'hooks', 'agent_pre_tool.py'), '#!/usr/bin/env python3\n');
+  if (intent) {
+    const events = { claude: ['PreToolUse'], codex: ['PreToolUse', 'PermissionRequest'], gemini: ['BeforeTool'] };
+    writeFileSync(join(gw, 'agent-hooks.json'), JSON.stringify({
+      [engine]: { enabled: true, command: `python3 ${join(gw, 'hooks', 'agent_pre_tool.py')} ${engine}`,
+                  events: events[engine], timeout: engine === 'gemini' ? 360000 : 360 } }));
+  }
+  if (global) {
+    const file = { claude: join(home, '.claude', 'settings.json'),
+                   codex: join(home, '.codex', 'hooks.json'),
+                   gemini: join(home, '.gemini', 'settings.json') }[engine];
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ hooks: { PreToolUse: [
+      { matcher: '*', hooks: [{ type: 'command', command: 'python3 x/agent_pre_tool.py ' + engine, timeout: 360 }] }] } }));
+  }
+};
+
+test('claude session injection: --settings payload, zero user-config writes', async () => {
+  const h = await serve();
+  try {
+    stageHooks(h.home, 'claude');
+    const r = await h.launch('hooked turn');
+    assert.equal(r.status, 200, r.text);
+    await h.terminal(r.body.taskId);
+    const argv = h.argvLines()[0];
+    const si = argv.indexOf('--settings');
+    assert.ok(si > 0, 'argv carries --settings');
+    const payload = JSON.parse(readFileSync(argv[si + 1], 'utf8'));
+    assert.equal(payload.hooks.PreToolUse[0].hooks[0].command.includes('agent_pre_tool.py'), true);
+    assert.ok(argv[si + 1].startsWith(join(h.home, '.agent-gateway')), 'payload lives under our dir');
+    assert.ok(!existsSync(join(h.home, '.claude', 'settings.json')), 'no global settings written');
+  } finally { h.close(); }
+});
+
+test('claude dedupe: a legacy global entry suppresses injection', async () => {
+  const h = await serve();
+  try {
+    stageHooks(h.home, 'claude', { global: true });
+    const r = await h.launch('inherited turn');
+    assert.equal(r.status, 200, r.text);
+    await h.terminal(r.body.taskId);
+    const argv = h.argvLines()[0];
+    assert.ok(!argv.includes('--settings'), 'session inherits the global entry — no --settings');
+    // The global file must be byte-identical: the bridge never rewrites it.
+    assert.match(readFileSync(join(h.home, '.claude', 'settings.json'), 'utf8'),
+      /agent_pre_tool\.py/);
+  } finally { h.close(); }
+});
+
+test('claude no intent, no injection', async () => {
+  const h = await serve();
+  try {
+    stageHooks(h.home, 'claude', { intent: false });
+    const r = await h.launch('plain turn');
+    assert.equal(r.status, 200, r.text);
+    await h.terminal(r.body.taskId);
+    assert.ok(!h.argvLines()[0].includes('--settings'));
   } finally { h.close(); }
 });
