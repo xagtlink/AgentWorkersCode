@@ -1109,8 +1109,11 @@ if (cmd === 'history') {
         try {
           const data = decodeSession(f);
           if (fileClaimedBy(engineName, data)) return [];
-          title = transcriptMessages(f, data)
-            .find(m => m.role === 'user' && !m.text.startsWith('# AGENTS.md'))?.text.slice(0, 80) ?? '';
+          {
+            const first = transcriptMessages(f, data)
+              .find(m => m.role === 'user' && !m.text.startsWith('# AGENTS.md'));
+            title = first ? stripPhoneTools(first.text).slice(0, 80) : '';
+          }
         }
         catch { }
         const id = (basename(f).match(/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/i) ?? [])[1]
@@ -1412,6 +1415,11 @@ const spawnCwd = (t) => t.cwd && existsSync(t.cwd) ? t.cwd
 // Headless models happily "ask" the user in plain chat text — the card
 // channel never fires — unless the instruction names the MCP tool. The flag
 // rides the ledger so a bridge restart doesn't re-announce mid-session.
+// The one-time [Phone tools] note rides inside the spawned instruction —
+// the vendor file records it verbatim, so strip it anywhere the raw text
+// is surfaced (transcript rows AND derived titles).
+const stripPhoneTools = (text) => text.replace(/\n\n\[Phone tools\][\s\S]*$/, '');
+
 const mcpToolsNote = () => (ENGINE === 'codex'
   ? '\n\n[Phone tools] To ask the user anything — a choice, a confirmation, a value — call the files.ask_user tool: it raises a card on their phone and the answer comes back as the tool result. Do NOT call request_user_input — it is disabled in this mode. To hand the user a file, call files.files_stage. Never just type questions or options in chat when the card fits.'
   : '\n\n[Phone tools] To ask the user anything — a choice, a confirmation, a value — call the mcp__files__ask_user tool: it raises a card on their phone and the answer comes back as the tool result. To hand the user a file, call mcp__files__files_stage. Never just type questions or options in chat when the card fits.');
@@ -2401,7 +2409,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
         const cap = m.kind === 'thinking' ? 1200 : 4000;
         // The one-time [Phone tools] note rides inside the spawned instruction
         // — the vendor file records it verbatim, so strip it at the edge.
-        const text = m.text.slice(0, cap).replace(/\n\n\[Phone tools\][\s\S]*$/, '');
+        const text = stripPhoneTools(m.text.slice(0, cap));
         return {
           id: String(start + index + 1), role: m.role, text,
           truncated: m.text.length > cap,
@@ -2530,7 +2538,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
             if (fileClaimedBy(engine, data)) continue;
             const first = transcriptMessages(file, data).find(m => m.role === 'user' && !m.text.startsWith('# AGENTS.md'));
             if (first?.text.startsWith(SIDE_QUESTION_MARK)) continue;
-            let title = first?.text.slice(0, 80) ?? '';
+            let title = first ? stripPhoneTools(first.text).slice(0, 80) : '';
             try {
               const custom = JSON.parse(readFileSync(join(dirname(file), basename(file, '.jsonl'), 'custom-title.json'), 'utf8'));
               if (typeof custom?.customTitle === 'string' && custom.customTitle) title = custom.customTitle.slice(0, 512);
