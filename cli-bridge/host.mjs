@@ -196,7 +196,7 @@ const sessionHook = (engine) => {
   // corrupt file or a dead hand-edited command must not suppress injection
   // (a second live copy double-asks; a dead channel is worse).
   const command = typeof rec.command === 'string' && rec.command
-    ? rec.command : `python3 ${STAGED_HOOK} ${engine}`;
+    ? rec.command : `${process.env.AGENT_LINK_PYTHON || 'python3'} ${STAGED_HOOK} ${engine}`;
   const globalFile = GLOBAL_HOOK_FILE[engine];
   if (engine !== 'codex' && globalFile
         && ourLiveEntryPresent(globalFile, command)) return null;
