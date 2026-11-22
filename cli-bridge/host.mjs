@@ -1173,6 +1173,10 @@ const externalSessionOwner = (id, cwd) => {
   const mine = ownDescendants();
   return claimFor(id, cwd, liveCliProcesses(true).filter(p => p.engine === ENGINE && !mine.has(p.pid)));
 };
+// Engines whose session storage rejects concurrent writers — codex keeps a
+// per-thread writer lock (~/.codex/thread-writer-locks) and a second resume
+// dies at thread/resume. Claude's JSONL transcript is append-only.
+const EXCLUSIVE_WRITER_ENGINES = new Set(['codex', 'codex-desktop']);
 
 // Adapters register into ENGINES/STORES/LIVE_PROCS before any command path
 // consults them — a directory scan with no side effects beyond registration.
@@ -2994,10 +2998,13 @@ const routes = async (method, seg, taskId, body, query, req) => {
     }
     if (adoptId && (Object.values(ledger.tasks).some(t => t.nativeSessionId === adoptId
         && (live.has(t.taskId) || t.quiescent !== true))
-        // An external CLI process mid-turn on this session file is the same
-        // hazard as a live worker task — vendor rollout files are single-
-        // writer, and the spawned resume would race or die (codex exits 1).
-        || externalSessionOwner(adoptId, adoption?.cwd ?? null) !== null)) {
+        // Single-writer engines (codex thread-store lock) hard-fail a second
+        // writer — reject up front so the phone queues instead of losing the
+        // turn to a dead spawn. Append-only engines (claude JSONL) tolerate
+        // concurrent turns: rows interleave and each spawned context is
+        // frozen at launch, so an open CLI must NOT block the phone.
+        || (EXCLUSIVE_WRITER_ENGINES.has(ENGINE)
+            && externalSessionOwner(adoptId, adoption?.cwd ?? null) !== null))) {
       fail('SHARED_SESSION_BUSY', 409);
     }
     // Spawn-bound materials: a launch turn may carry attachments — the
