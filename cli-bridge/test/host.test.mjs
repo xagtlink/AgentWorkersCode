@@ -433,9 +433,10 @@ test('transcript serves the spawned session live tail and wakes on deltas', asyn
   } finally { h.close(); }
 });
 
-// ---- session hook injection (方案一) -------------------------------------------
-// Bridge-spawned turns carry our hook in argv/env; the engine's global config
-// is never written by the bridge. Stage the same layout install.py produces.
+// ---- global hook self-heal ----------------------------------------------------
+// Spawn-time heal re-adds our recorded entry to the engine's global config —
+// a reinstall wiping ~/.claude/settings.json must not leave spawns hookless.
+// Stage the same layout install.py produces.
 const stageHooks = (home, engine, { intent = true, global = false } = {}) => {
   const gw = join(home, '.agent-gateway');
   mkdirSync(join(gw, 'hooks'), { recursive: true });
@@ -456,45 +457,40 @@ const stageHooks = (home, engine, { intent = true, global = false } = {}) => {
   }
 };
 
-test('claude session injection: --settings payload, zero user-config writes', async () => {
+test('claude heal: intent re-adds our entry to wiped global settings', async () => {
   const h = await serve();
   try {
     stageHooks(h.home, 'claude');
     const r = await h.launch('hooked turn');
     assert.equal(r.status, 200, r.text);
     await h.terminal(r.body.taskId);
-    const argv = h.argvLines()[0];
-    const si = argv.indexOf('--settings');
-    assert.ok(si > 0, 'argv carries --settings');
-    const payload = JSON.parse(readFileSync(argv[si + 1], 'utf8'));
-    assert.equal(payload.hooks.PreToolUse[0].hooks[0].command.includes('agent_pre_tool.py'), true);
-    assert.ok(argv[si + 1].startsWith(join(h.home, '.agent-gateway')), 'payload lives under our dir');
-    assert.ok(!existsSync(join(h.home, '.claude', 'settings.json')), 'no global settings written');
+    const settings = JSON.parse(readFileSync(join(h.home, '.claude', 'settings.json'), 'utf8'));
+    assert.equal(settings.hooks.PreToolUse[0].hooks[0].command.includes('agent_pre_tool.py'), true);
   } finally { h.close(); }
 });
 
-test('claude dedupe: a legacy global entry suppresses injection', async () => {
+test('claude heal: an existing entry is left byte-identical', async () => {
   const h = await serve();
   try {
     stageHooks(h.home, 'claude', { global: true });
     const r = await h.launch('inherited turn');
     assert.equal(r.status, 200, r.text);
     await h.terminal(r.body.taskId);
-    const argv = h.argvLines()[0];
-    assert.ok(!argv.includes('--settings'), 'session inherits the global entry — no --settings');
-    // The global file must be byte-identical: the bridge never rewrites it.
-    assert.match(readFileSync(join(h.home, '.claude', 'settings.json'), 'utf8'),
-      /agent_pre_tool\.py/);
+    // The global file must be byte-identical: heal never rewrites a file
+    // that already carries our entry (no duplicate hooks block appended).
+    assert.equal(readFileSync(join(h.home, '.claude', 'settings.json'), 'utf8'),
+      JSON.stringify({ hooks: { PreToolUse: [
+        { matcher: '*', hooks: [{ type: 'command', command: 'python3 x/agent_pre_tool.py claude', timeout: 360 }] }] } }));
   } finally { h.close(); }
 });
 
-test('claude no intent, no injection', async () => {
+test('claude no intent, no global writes', async () => {
   const h = await serve();
   try {
     stageHooks(h.home, 'claude', { intent: false });
     const r = await h.launch('plain turn');
     assert.equal(r.status, 200, r.text);
     await h.terminal(r.body.taskId);
-    assert.ok(!h.argvLines()[0].includes('--settings'));
+    assert.ok(!existsSync(join(h.home, '.claude', 'settings.json')));
   } finally { h.close(); }
 });

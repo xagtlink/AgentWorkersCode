@@ -148,67 +148,32 @@ const ourEntryPresent = (settingsPath) => {
   catch { return false; }
 };
 
-// ---- session hook injection (方案一) ------------------------------------------
-// Bridge-spawned turns carry our hook in their own argv — the engine's global
-// config is never written from here. Inject only when the owner enabled
-// takeover AND the staged script exists AND the global config does not still
-// carry our entry (a legacy global registration already covers this session —
-// injecting a second copy would ask the phone twice per call).
-const HOOK_DIR = join(homedir(), '.agent-gateway', 'hooks');
-const STAGED_HOOK = join(HOOK_DIR, 'agent_pre_tool.py');
-const GLOBAL_HOOK_FILE = {
-  claude: join(homedir(), '.claude', 'settings.json'),
-  codex: join(homedir(), '.codex', 'hooks.json'),
-  gemini: join(homedir(), '.gemini', 'settings.json'),
-};
-const DEFAULT_HOOK_EVENTS = {
-  claude: ['PreToolUse'], codex: ['PreToolUse', 'PermissionRequest'], gemini: ['BeforeTool'],
-};
-const DEFAULT_HOOK_TIMEOUT = { gemini: 360_000 };
-
-const sessionHook = (engine) => {
-  const rec = hookIntent(engine);
-  if (rec?.enabled !== true || !existsSync(STAGED_HOOK)) return null;
-  const globalFile = GLOBAL_HOOK_FILE[engine];
-  if (globalFile && ourEntryPresent(globalFile)) return null;
-  return {
-    command: typeof rec.command === 'string' && rec.command
-      ? rec.command : `python3 ${STAGED_HOOK} ${engine}`,
-    events: Array.isArray(rec.events) && rec.events.length
-      ? rec.events : DEFAULT_HOOK_EVENTS[engine] ?? ['PreToolUse'],
-    timeout: typeof rec.timeout === 'number' && rec.timeout > 0
-      ? rec.timeout : DEFAULT_HOOK_TIMEOUT[engine] ?? 360,
-  };
-};
-
-/** Write the injected settings payload under our own dir (rewrite-if-changed)
- * and return its path — visible in ~/.agent-gateway/hooks/ for inspection. */
-const hookPayloadFile = (engine, inj) => {
-  const hooks = {};
-  for (const ev of inj.events) {
-    hooks[ev] = [{ matcher: '*',
-      hooks: [{ type: 'command', command: inj.command, timeout: inj.timeout }] }];
-  }
-  const body = JSON.stringify({ hooks }, null, 2) + '\n';
-  const file = join(HOOK_DIR, `session-${engine}.json`);
+const healAgentHooks = (engine, settingsPath) => {
   try {
-    if (!existsSync(file) || readFileSync(file, 'utf8') !== body) {
-      const tmp = file + '.tmp';
-      writeFileSync(tmp, body);
-      renameSync(tmp, file);
+    const rec = hookIntent(engine);
+    if (!rec?.enabled || typeof rec.command !== 'string') return;
+    let settings = {};
+    try { settings = JSON.parse(readFileSync(settingsPath, 'utf8')) ?? {}; } catch {}
+    const hooks = (settings.hooks && typeof settings.hooks === 'object') ? settings.hooks : {};
+    let dirty = false;
+    for (const name of Array.isArray(rec.events) ? rec.events : ['PreToolUse']) {
+      const event = Array.isArray(hooks[name]) ? hooks[name] : [];
+      const present = event.some(g => Array.isArray(g?.hooks)
+        && g.hooks.some(h => String(h?.command ?? '').includes('agent_pre_tool.py')));
+      if (!present) {
+        event.push({ matcher: '*',
+          hooks: [{ type: 'command', command: rec.command, timeout: rec.timeout ?? 360 }] });
+        hooks[name] = event;
+        dirty = true;
+      }
     }
-  } catch { return null; }
-  return file;
+    if (dirty) {
+      settings.hooks = hooks;
+      mkdirSync(dirname(settingsPath), { recursive: true });
+      writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n');
+    }
+  } catch { /* heal is best-effort — never break the spawn */ }
 };
-
-/** TOML basic-string escape for -c inline overrides. */
-const tomlStr = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-
-/** codex inline TOML: hooks={PreToolUse=[{matcher="*",hooks=[{...}]}],...} —
- * verified against codex 0.146: fires without touching ~/.codex/hooks.json. */
-const codexHooksToml = (inj) => 'hooks={' + inj.events.map(ev =>
-  `${ev}=[{matcher="*",hooks=[{type="command",command="${tomlStr(inj.command)}",timeout=${inj.timeout}}]}]`
-).join(',') + '}';
 
 const MAX_BODY = 1 << 20;
 const TERMINAL = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED']);
@@ -300,17 +265,14 @@ const friendlyCliError = (text) => {
 const ENGINES = {
   claude: {
     argv: (instruction, sessionId, task) => {
-      // Session injection: our settings payload rides --settings; nothing is
-      // written to ~/.claude/settings.json from here (it is also the file
-      // Devin imports — a global entry there leaks into Devin sessions).
-      const inj = sessionHook('claude');
-      const injFile = inj && hookPayloadFile('claude', inj);
+      // Same reinstall self-heal as codex: a wiped ~/.claude/settings.json
+      // gets our recorded entries back before the spawn.
+      healAgentHooks('claude', join(homedir(), '.claude', 'settings.json'));
       return [
         '-p', instruction, '--output-format', 'stream-json', '--verbose',
         // Token-level deltas: stream_event rows grow one live assistant row
         // in place so the phone sees text arriving between polls.
         '--include-partial-messages',
-        ...(injFile ? ['--settings', injFile] : []),
         ...(SKIP === 'off' ? [] : ['--dangerously-skip-permissions']),
         ...(task?.model ?? MODEL ? ['--model', task?.model ?? MODEL] : []),
         ...(task?.effort ? ['--effort', task.effort] : []),
@@ -581,10 +543,8 @@ const ENGINES = {
       // CLI's own prompts, and our BeforeTool hook is the decision layer for
       // all three postures (phone asks, workspace denies in-hook, open
       // abstains) — identical in shape to claude's skip-permissions + hook
-      // pairing. No session injection exists for gemini (system settings
-      // layers require root-owned dirs; a workspace .gemini/settings.json
-      // would leak to every session in that dir): a legacy global entry in
-      // ~/.gemini/settings.json still applies if the owner installed one.
+      // pairing. Same reinstall self-heal restores a wiped global entry.
+      healAgentHooks('gemini', join(homedir(), '.gemini', 'settings.json'));
       return [
         '-p', instruction, '-o', 'stream-json', '--approval-mode', 'yolo',
         '--skip-trust',
