@@ -2425,7 +2425,10 @@ const routes = async (method, seg, taskId, body, query, req) => {
     const file = !STORES[engine] ? vendorFile(engine, id) : undefined;
     const stored = STORES[engine]?.row(id);
     if (!file && !stored) fail('SESSION_NOT_FOUND', 404);
-    if (projectId !== null && !inRegisteredProject(sessionCwd(file))) fail('SESSION_NOT_FOUND', 404);
+    // Store adapters carry cwd on the session row itself; file engines read
+    // it out of the transcript. A missing cwd fails the project check.
+    if (projectId !== null
+        && !inRegisteredProject(file ? sessionCwd(file) : (stored?.cwd ?? ''))) fail('SESSION_NOT_FOUND', 404);
     let messages = file ? transcriptMessages(file) : STORES[engine].transcript(id);
     if (!messages) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
     // A spawned session's delta-grown tail rides outside the numeric file
@@ -2554,6 +2557,8 @@ const routes = async (method, seg, taskId, body, query, req) => {
       if (STORES[engine]) {
         const found = STORES[engine].sessions({ before, limit: needle ? undefined : pageLimit + 1 });
         for (const { rawAt, ...item } of found) {
+          // Same project gate as the file branch — store rows carry cwd.
+          if (shared && !inRegisteredProject(item.cwd)) continue;
           if (matches(item)) records.push({ item: { ...item, engine, source: engine }, at: rawAt });
           if (records.length > pageLimit) break;
         }
