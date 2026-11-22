@@ -1,0 +1,80 @@
+#!/usr/bin/env node
+// Deterministic stand-in for a stream-json vendor CLI (claude shape), used by
+// host.test.mjs — no model, no network, no real agent.
+// Behaviour is read per invocation from FIXTURE_CONF (JSON file, rewritten by
+// the test between turns):
+//   hold        — keep running silently while this file exists
+//   delayMs     — wait this long before the terminal result row
+//   pipeHoldMs  — spawn a detached survivor that inherits our stdout/stderr,
+//                 delaying the host's 'close' after we are killed
+//   sessionId   — session_id to report (default: fresh uuid)
+//   argvLog     — append our argv (one JSON line) to this file
+//   reply       — assistant text to emit (default 'fixture reply')
+//   deltas      — emit stream_event text_delta rows, deltaMs apart, before
+//                 the sealed assistant row (mimics --include-partial-messages)
+//   sessionDir  — when set, the transcript file <sessionDir>/<sid>.jsonl gets
+//                 a user row at start and the assistant row just before result
+const { appendFileSync, writeFileSync, mkdirSync, existsSync, readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { spawn } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
+
+let conf = {};
+try { conf = JSON.parse(readFileSync(process.env.FIXTURE_CONF ?? '', 'utf8')); } catch {}
+const argv = process.argv.slice(2);
+// The bridge's startup engineVersion probe also runs us — keep the log to
+// real turn invocations so tests can count dispatches.
+if (conf.argvLog && !argv.includes('--version')) appendFileSync(conf.argvLog, JSON.stringify(argv) + '\n');
+if (argv.includes('--version')) { console.log('fixture-cli 0.0.0'); process.exit(0); }
+if (conf.pipeHoldMs) {
+  spawn(process.execPath, ['-e', `setTimeout(() => {}, ${Number(conf.pipeHoldMs)})`],
+    { stdio: ['ignore', 1, 2], detached: true, windowsHide: true }).unref();
+}
+const session = conf.sessionId || randomUUID();
+// noSession — emit init/result rows without session_id so the bridge never
+// gains a resumable native id (engine emitted none).
+const sid = conf.noSession ? undefined : session;
+const emit = (row) => process.stdout.write(JSON.stringify(row) + '\n');
+const done = () => {
+  emit({ type: 'assistant', message: { content: [{ type: 'text', text: conf.reply ?? 'fixture reply' }] } });
+  emit({ type: 'result', subtype: 'success', is_error: false, session_id: sid, result: 'fixture done' });
+  process.exit(0);
+};
+emit({ type: 'system', subtype: 'init', session_id: sid });
+if (Array.isArray(conf.deltas) && conf.deltas.length) {
+  // A transcript file with the user row exists from the start (as a real CLI
+  // writes); the sealed assistant row lands just before the result emit.
+  const file = conf.sessionDir && sid ? join(conf.sessionDir, sid + '.jsonl') : null;
+  const line = (type, text) => JSON.stringify({ type, cwd: conf.cwd ?? '',
+    message: { role: type, content: [{ type: 'text', text }] } }) + '\n';
+  if (file) {
+    mkdirSync(conf.sessionDir, { recursive: true });
+    writeFileSync(file, line('user', 'fixture prompt'));
+  }
+  let i = 0;
+  const events = [];
+  if (Array.isArray(conf.thinkDeltas) && conf.thinkDeltas.length) {
+    events.push({ type: 'stream_event', event: { type: 'content_block_start', index: 0,
+      content_block: { type: 'thinking', thinking: '' } } });
+    for (const d of conf.thinkDeltas) events.push({ type: 'stream_event',
+      event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: d } } });
+    events.push({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } });
+  }
+  for (const d of conf.deltas) events.push({ type: 'stream_event',
+    event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: d } } });
+  const tick = setInterval(() => {
+    if (i < events.length) {
+      emit(events[i++]);
+    } else {
+      clearInterval(tick);
+      if (file) appendFileSync(file, line('assistant', conf.reply ?? 'fixture reply'));
+      done();
+    }
+  }, conf.deltaMs ?? 80);
+} else if (conf.hold) {
+  setInterval(() => { if (!existsSync(conf.hold)) done(); }, 25);
+} else if (conf.delayMs) {
+  setTimeout(done, Number(conf.delayMs));
+} else {
+  done();
+}
