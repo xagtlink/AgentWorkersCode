@@ -75,7 +75,7 @@ const firstUserText = (data) => {
   return '';
 };
 
-const sessions = ({ id, limit, before } = {}) => {
+const sessions = ({ id, limit, before, mine } = {}) => {
   const rows = new Map(); // cliSessionId -> record
   for (const file of metaFiles()) {
     let m;
@@ -103,7 +103,8 @@ const sessions = ({ id, limit, before } = {}) => {
       const stat = lstatSync(file);
       if (!stat.isFile()) continue;
       const data = readFileSync(file, 'utf8');
-      if (!isDesktop(data)) continue;
+      // Ours write entrypoint:"cli" — `mine` carries the ledger ids.
+      if (!isDesktop(data) && !mine?.has(sid)) continue;
       let cwd = '';
       for (const line of data.split('\n')) {
         try { const r = JSON.parse(line); if (typeof r?.cwd === 'string' && r.cwd) { cwd = r.cwd; break; } } catch { /* partial row */ }
@@ -126,14 +127,16 @@ const sessions = ({ id, limit, before } = {}) => {
   return out;
 };
 
-const transcript = (id) => {
+const transcript = (id, mine) => {
   const file = transcriptFile(id);
   if (!file) return null;
   try {
     const body = readFileSync(file, 'utf8');
     // Not ours: the claude CLI engine owns unmarked transcripts — answering
     // here would shadow it on a bridge that only claims desktop files.
-    if (!isDesktop(body)) return null;
+    // Ledger-spawned ids (`mine`) are the exception: they carry the same
+    // unmarked entrypoint but belong on this surface.
+    if (!isDesktop(body) && !mine?.has(id)) return null;
     const out = [];
     for (const line of body.split('\n')) {
       if (!line.trim()) continue;
@@ -286,6 +289,6 @@ export default {
   store: {
     sessions,
     transcript,
-    row: (id) => sessions({ id, limit: 1 })[0],
+    row: (id, mine) => sessions({ id, limit: 1, mine })[0],
   },
 };

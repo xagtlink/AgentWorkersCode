@@ -882,6 +882,12 @@ const vendorFile = (engine, id) => {
  * keyed under a spawn engine name reports that engine's own sessions
  * (opencode). */
 const STORES = {};
+// Sessions this worker spawned carry CLI markers (codex_exec / sdk-cli), never
+// the desktop app's — a store that filters by desktop marker alone disowns its
+// own children and the session the phone just launched 404s. `mine` hands the
+// adapter this worker's ledger session ids so it keeps ours on its surface.
+const ownSpawnedIds = () => new Set(Object.values(ledger?.tasks ?? {})
+  .map(t => t.nativeSessionId).filter(s => typeof s === 'string' && s));
 
 // ---- worker-adapter/1 loader ------------------------------------------------
 // Adapters are self-contained ES modules — bundled ones ship under
@@ -892,7 +898,9 @@ const STORES = {};
 //               detect?: { process?: { exe, posix?, excludeArgv? },
 //                          binCandidates?: () => string[], configDirs? } }
 //   spawn?:  { bin, argv(instruction, sessionId, task, ctx), onEvent(row, task, add) }
-//   store?:  { sessions({id?,limit?,before?}), transcript(id), row(id) }
+//   store?:  { sessions({id?,limit?,before?,mine?}), transcript(id,mine?), row(id,mine?) }
+//     mine = Set of session ids this worker spawned — the store serves them
+//     even when their files lack the adapter's ownership marker.
 //   claims?: { engine, test(head) } — two engines can share one vendor file
 //     store (Codex.app writes into ~/.codex/sessions beside the CLI). A claim
 //     says "in <engine>'s SESSION_ROOTS, files matching test() are mine": the
@@ -948,7 +956,12 @@ const loadAdapters = async () => {
       }
       if (ad?.store && typeof ad.store.sessions === 'function'
           && typeof ad.store.transcript === 'function' && typeof ad.store.row === 'function') {
-        STORES[id] = ad.store;
+        const raw = ad.store;
+        STORES[id] = {
+          sessions: (o) => raw.sessions({ ...o, mine: ownSpawnedIds() }),
+          transcript: (sessionId) => raw.transcript(sessionId, ownSpawnedIds()),
+          row: (sessionId) => raw.row(sessionId, ownSpawnedIds()),
+        };
       }
       if (ad?.spawn && typeof ad.spawn.argv === 'function' && typeof ad.spawn.onEvent === 'function'
           && typeof ad.spawn.bin === 'string' && ad.spawn.bin) {

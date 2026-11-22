@@ -76,7 +76,7 @@ const titleOf = (file, data) => {
   return firstUserText(data).slice(0, 80);
 };
 
-const sessions = ({ id, limit, before } = {}) => {
+const sessions = ({ id, limit, before, mine } = {}) => {
   const out = [];
   for (const file of files()) {
     let stat, data;
@@ -85,11 +85,12 @@ const sessions = ({ id, limit, before } = {}) => {
       if (!stat.isFile()) continue;
       data = decode(file);
     } catch { continue; }
-    if (!isDesktop(data)) continue;
     const m = meta(data);
     const sid = typeof m.id === 'string' && m.id ? m.id
       : (basename(file).match(/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/i) ?? [])[1];
     if (!sid || (id !== undefined && sid !== id)) continue;
+    // Ours come back codex_exec-marked — `mine` carries the ledger ids.
+    if (!isDesktop(data) && !mine?.has(sid)) continue;
     const at = stat.mtimeMs;
     if (before && (at > before.at || (at === before.at && sid <= before.id))) continue;
     out.push({
@@ -103,14 +104,14 @@ const sessions = ({ id, limit, before } = {}) => {
   return limit !== undefined ? out.slice(0, limit) : out;
 };
 
-const transcript = (id) => {
+const transcript = (id, mine) => {
   const file = files().find(f => {
     try {
       const data = decode(f);
-      if (!isDesktop(data)) return false;
       const m = meta(data);
-      return (typeof m.id === 'string' && m.id === id)
+      const hit = (typeof m.id === 'string' && m.id === id)
         || (basename(f).match(/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/i) ?? [])[1] === id;
+      return hit && (isDesktop(data) || mine?.has(id) === true);
     } catch { return false; }
   });
   if (!file) return null;
@@ -240,6 +241,6 @@ export default {
   store: {
     sessions,
     transcript,
-    row: (id) => sessions({ id, limit: 1 })[0],
+    row: (id, mine) => sessions({ id, limit: 1, mine })[0],
   },
 };
