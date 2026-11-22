@@ -788,6 +788,13 @@ const liveCliProcesses = () => {
   let rows = '';
   try { rows = execFileSync('ps', ['-axo', 'pid=,args='], { encoding: 'utf8' }); }
   catch { return []; }
+  const stats = new Map();
+  try {
+    for (const line of execFileSync('ps', ['-axo', 'pid=,stat='], { encoding: 'utf8' }).split('\n')) {
+      const m = line.trim().match(/^(\d+)\s+(\S+)/);
+      if (m) stats.set(Number(m[1]), m[2]);
+    }
+  } catch { /* stat probe is best-effort */ }
   const out = [];
   for (const line of rows.split('\n')) {
     const m = line.trim().match(/^(\d+)\s+(.+)$/);
@@ -796,14 +803,42 @@ const liveCliProcesses = () => {
     const proc = LIVE_PROCS.find(e => e.posix.test(args) && !(e.exclude?.test(args)));
     if (!proc) continue;
     const engine = proc.engine;
+    // Resumed sessions carry their id on the command line (--resume=, claude's
+    // --session-id, codex's `resume <id>`) — an exact handle the cwd fallback
+    // can't provide. Fresh interactive sessions expose no id; callers treat
+    // sessionId:null as "newest session file in this cwd".
+    const sessionId = (args.match(/(?:--resume|--session-id|\bresume)[=\s]+([0-9a-fA-F-]{16,64})/) ?? [])[1] ?? null;
     let cwd = '';
     try {
       const lsof = execFileSync('lsof', ['-a', '-p', m[1], '-d', 'cwd', '-Fn'], { encoding: 'utf8' });
       cwd = (lsof.match(/^n(.+)$/m) ?? [])[1] ?? '';
     } catch { /* process may exit mid-scan */ }
-    out.push({ pid: Number(m[1]), engine, cwd });
+    out.push({ pid: Number(m[1]), engine, cwd, sessionId,
+      stopped: (stats.get(Number(m[1])) ?? '').includes('T') });
   }
   return out;
+};
+
+/** Which live process owns a discovered session — the same rule the history
+ * live badge uses: an exact --resume/--session-id match wins; an id-less
+ * process claims only the newest session file in its cwd. Session commands
+ * signal only through this mapping so a button can never hit a stranger's
+ * process. */
+const sessionOwner = (id, cwd) => {
+  const owners = liveCliProcesses().filter(p => p.engine === ENGINE);
+  const exact = owners.find(o => o.sessionId === id);
+  if (exact) return exact;
+  if (!cwd) return null;
+  const anon = owners.find(o => !o.sessionId && o.cwd === cwd);
+  if (!anon) return null;
+  const files = historyFiles(ENGINE, SESSION_ROOTS[ENGINE]())
+    .map(f => ({ f, at: lstatSync(f, { throwIfNoEntry: false })?.mtimeMs ?? -1 }))
+    .filter(x => x.at >= 0).sort((a, b) => b.at - a.at);
+  for (const { f } of files) {
+    try { if (sessionCwd(f) === cwd) return sessionID(f) === id ? anon : null; }
+    catch { /* unreadable during scan */ }
+  }
+  return null;
 };
 
 // Adapters register into ENGINES/STORES/LIVE_PROCS before any command path
@@ -1363,7 +1398,15 @@ const receipt = (r) => ({
   // Pi op replies carry the request kind; the phone's admission check reads
   // source.kind to confirm a message-shaped request was the one observed.
   kind: r.operation ?? 'LAUNCH',
-  state: r.state, result: r.result ?? null, code: r.code ?? null,
+  // INPUT_RESPONSE lookups are reconciled against the card id — the phone's
+  // observe contract requires source.state ACKNOWLEDGED plus
+  // source.inputRequestId at top level. Ledger entries written before this
+  // shape was the norm stored SUCCEEDED with the id inside result; normalize
+  // them so durable claims still reconcile.
+  state: r.operation === 'INPUT_RESPONSE' && r.state === 'SUCCEEDED' ? 'ACKNOWLEDGED' : r.state,
+  result: r.result ?? null, code: r.code ?? null,
+  ...(r.inputRequestId ?? r.result?.inputRequestId) != null
+    ? { inputRequestId: r.inputRequestId ?? r.result?.inputRequestId } : {},
 });
 
 const digest = (v) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
@@ -1468,7 +1511,9 @@ const answerOf = (q) => {
   const a = q?.answer;
   if (!a) return null;
   if (typeof a.confirmed === 'boolean') return a.confirmed ? 'confirmed' : 'rejected';
-  return a.decision ?? a.value ?? null;
+  // decision=choice card, value=select, text=free-text card — the phone's
+  // hosted-input contract posts exactly one of these keys per method.
+  return a.decision ?? a.value ?? a.text ?? null;
 };
 const findRequest = async (rid) => {
   const list = await bridge('GET', '/input-requests');
@@ -1909,7 +1954,7 @@ const identity = () => ({
   engine: { id: ENGINE, version: engineVersion },
   skipPermissions: ENGINE === 'codex' ? SKIP === 'on' : SKIP !== 'off',
   ...(adapterProblems.length ? { adapterProblems } : {}),
-  contracts: ['worker-host/1', 'worker-local/1'],
+  contracts: ['worker-host/1', 'worker-local/1', 'mac-native-input/1'],
   supportedPaths: ['/local/v1', '/worker-host/v1/manifest'],
   capabilities: { items: [] },
 });
@@ -2075,6 +2120,33 @@ const routes = async (method, seg, taskId, body, query, req) => {
     };
   }
 
+  // Operator control over a discovered session's live process — pause/resume
+  // are real signals (SIGSTOP/SIGCONT), stop is SIGTERM with a SIGKILL tail.
+  // Ownership resolves through sessionOwner, the same rule that lights the
+  // row's live badge, so a command can only reach the process the phone sees.
+  if (method === 'POST' && rest[0] === 'history' && rest[1] === 'sessions'
+      && rest[3] === 'commands' && rest.length === 4) {
+    const id = rest[2];
+    const engine = body?.engine ?? query.get('engine') ?? ENGINE;
+    const intent = body?.intent;
+    if (!validSessionID(id) || typeof body?.requestKey !== 'string'
+        || !['PAUSE', 'RESUME', 'STOP'].includes(intent ?? '')) {
+      fail(intent === undefined ? 'INVALID_REQUEST' : 'NATIVE_ACTION_UNSUPPORTED',
+           intent === undefined ? 400 : 409);
+    }
+    if (engine !== ENGINE) fail('NATIVE_ACTION_UNSUPPORTED', 409);
+    const file = vendorFile(ENGINE, id);
+    if (!file) fail('SESSION_NOT_FOUND', 404);
+    const owner = sessionOwner(id, sessionCwd(file));
+    if (!owner || (intent === 'PAUSE' && owner.stopped)
+        || (intent === 'RESUME' && !owner.stopped)) fail('NATIVE_ACTION_UNSUPPORTED', 409);
+    try {
+      process.kill(owner.pid, intent === 'PAUSE' ? 'SIGSTOP' : intent === 'RESUME' ? 'SIGCONT' : 'SIGTERM');
+    } catch { fail('NATIVE_ACTION_UNSUPPORTED', 409); }
+    if (intent === 'STOP') setTimeout(() => { try { process.kill(owner.pid, 'SIGKILL'); } catch {} }, 3000).unref();
+    return { sessionId: id, engine, intent, state: 'APPLIED' };
+  }
+
   if (method === 'GET' && rest[0] === 'history' && rest.length === 1) {
     const paged = query.has('limit');
     const limit = Number(query.get('limit') ?? 40);
@@ -2128,6 +2200,16 @@ const routes = async (method, seg, taskId, body, query, req) => {
           }
         } catch { /* Workers parent unavailable. */ }
         const liveOwners = liveCliProcesses().filter(p => p.engine === ENGINE);
+        // Two-tier liveness: owners exposing a session id mark exactly that
+        // session; id-less owners (fresh interactive runs) mark only the
+        // newest session file in their cwd — not every session that happens
+        // to share the directory.
+        const idOwners = new Map(), anonByCwd = new Map();
+        for (const o of liveOwners) {
+          if (o.sessionId) { if (!idOwners.has(o.sessionId)) idOwners.set(o.sessionId, o); }
+          else if (o.cwd && !anonByCwd.has(o.cwd)) anonByCwd.set(o.cwd, o);
+        }
+        const claimedCwds = new Map();
         const files = historyFiles(engine, SESSION_ROOTS[engine]()).flatMap(file => {
           const stat = lstatSync(file, { throwIfNoEntry: false });
           return stat?.isFile() ? [{ file, id: sessionID(file), at: stat.mtimeMs }] : [];
@@ -2155,8 +2237,13 @@ const routes = async (method, seg, taskId, body, query, req) => {
             } catch { /* No user title. */ }
             const desktop = /"entrypoint"\s*:\s*"claude-desktop/.test(data.split('\n', 80).join('\n'));
             const source = phoneIds.has(id) ? 'phone' : desktop ? 'desktop' : 'cli';
+            let owner = idOwners.get(id) ?? null;
+            if (!owner && cwd && anonByCwd.has(cwd) && !claimedCwds.has(cwd)) {
+              owner = anonByCwd.get(cwd); claimedCwds.set(cwd, owner);
+            }
             const item = { id, title, at: new Date(at).toISOString(), engine, source, cwd,
-              live: Boolean(cwd && liveOwners.some(owner => owner.cwd === cwd)),
+              live: owner !== null,
+              ...(owner?.stopped ? { paused: true } : {}),
               ...(own.has(id) ? { taskId: own.get(id) } : {}) };
             if (matches(item)) records.push({ item, at });
           } catch { /* A missing or unreadable transcript may disappear during a scan. */ }
@@ -2894,17 +2981,23 @@ const routes = async (method, seg, taskId, body, query, req) => {
       if (q.state !== 'PENDING') fail('NATIVE_INPUT_EXPIRED', 409);
       const r = body?.response;
       if (!r || typeof r !== 'object'
-          || (typeof r.confirmed !== 'boolean' && typeof r.value !== 'string' && typeof r.decision !== 'string')) {
+          || (typeof r.confirmed !== 'boolean' && typeof r.value !== 'string'
+              && typeof r.decision !== 'string' && typeof r.text !== 'string')) {
         fail('INVALID_REQUEST', 400);
       }
       q.state = 'RESPONDED';
       q.answer = typeof r.confirmed === 'boolean' ? { confirmed: r.confirmed }
-        : typeof r.decision === 'string' ? { decision: r.decision } : { value: r.value };
+        : typeof r.decision === 'string' ? { decision: r.decision }
+        : typeof r.text === 'string' ? { text: r.text } : { value: r.value };
       q.respondedAt = now();
       if (typeof body.requestKey === 'string') {
         ledger.requests[body.requestKey] = {
           requestKey: body.requestKey, taskId: t.taskId, operation: 'INPUT_RESPONSE',
-          state: 'SUCCEEDED', result: { inputRequestId: rest[3], state: 'RESPONDED' },
+          // Store the same shape the phone reconciles: observe reads
+          // source.state ACKNOWLEDGED plus source.inputRequestId — a SUCCEEDED
+          // op receipt strands the pending operation as "操作未完成".
+          state: 'ACKNOWLEDGED', inputRequestId: rest[3],
+          result: { inputRequestId: rest[3], state: 'RESPONDED' },
           hash: digest({ q: rest[3], r: body.response ?? null }),
         };
       }
