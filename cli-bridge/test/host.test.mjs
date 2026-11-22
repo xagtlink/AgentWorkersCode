@@ -388,6 +388,69 @@ test('§3 resume re-injects the adoption pack when no native session exists', as
   } finally { rmSync(hold, { force: true }); h.close(); }
 });
 
+// ACCESS_MODE rides /commands: it stores the posture on the task and the NEXT
+// turn's spawn re-derives codex argv from it (sandbox_mode/approval_policy).
+// Facts advertise the capability + effective mode; replays are idempotent.
+test('ACCESS_MODE command stores the mode; next turn spawns with it', async () => {
+  const h = await serve({}, null, 'codex');
+  try {
+    const r = await h.launch('mode change', { accessMode: 'phone' });
+    assert.equal(r.status, 200, r.text);
+    const id = r.body.taskId;
+    await h.terminal(id);
+    let facts = await h.facts(id);
+    assert.equal(facts.accessMode, 'phone');
+    assert.equal(facts.capabilities.access_mode, true);
+    const first = h.argvLines()[0];
+    assert.ok(first.includes('-s') && first.includes('workspace-write'), JSON.stringify(first));
+    assert.ok(first.some((a) => a.includes('approval_policy="on-request"')), JSON.stringify(first));
+    // invalid mode is refused before the ledger write
+    const bad = await h.call(`/local/v1/tasks/${id}/commands`,
+      { requestKey: 'rk-bad', intent: 'ACCESS_MODE', accessMode: 'yolo' });
+    assert.equal(bad.status, 400);
+    // valid switch lands in the control vocabulary the phone settles on
+    const am = await h.call(`/local/v1/tasks/${id}/commands`,
+      { requestKey: 'rk-am1', intent: 'ACCESS_MODE', accessMode: 'workspace' });
+    assert.equal(am.status, 200, am.text);
+    assert.equal(am.body.state, 'APPLIED');
+    assert.equal(am.body.result.accessMode, 'workspace');
+    // replay with the same key + payload returns the stored receipt
+    const replay = await h.call(`/local/v1/tasks/${id}/commands`,
+      { requestKey: 'rk-am1', intent: 'ACCESS_MODE', accessMode: 'workspace' });
+    assert.equal(replay.status, 200, replay.text);
+    assert.equal(replay.body.requestKey, 'rk-am1');
+    // same key, different payload → idempotency mismatch
+    const mismatch = await h.call(`/local/v1/tasks/${id}/commands`,
+      { requestKey: 'rk-am1', intent: 'ACCESS_MODE', accessMode: 'open' });
+    assert.equal(mismatch.status, 409);
+    assert.equal(mismatch.body.code, 'IDEMPOTENCY_PAYLOAD_MISMATCH');
+    facts = await h.facts(id);
+    assert.equal(facts.accessMode, 'workspace');
+    // next turn: workspace sandbox, no on-request approval policy
+    const f = await h.call(`/local/v1/tasks/${id}/messages`,
+      { requestKey: 'rk-f1', kind: 'NATIVE_FOLLOW_UP', content: 'next turn', ...pins(facts) });
+    assert.equal(f.status, 200, f.text);
+    await wait(() => h.argvLines().length >= 2);
+    await h.terminal(id);
+    const second = h.argvLines()[1];
+    assert.ok(second.includes('-s') && second.includes('workspace-write'), JSON.stringify(second));
+    assert.ok(!second.some((a) => a.includes('approval_policy')), JSON.stringify(second));
+    // widen again — the following turn runs sandbox-free
+    const open = await h.call(`/local/v1/tasks/${id}/commands`,
+      { requestKey: 'rk-am2', intent: 'ACCESS_MODE', accessMode: 'open' });
+    assert.equal(open.status, 200, open.text);
+    facts = await h.facts(id);
+    assert.equal(facts.accessMode, 'open');
+    const f2 = await h.call(`/local/v1/tasks/${id}/messages`,
+      { requestKey: 'rk-f3', kind: 'NATIVE_FOLLOW_UP', content: 'third turn', ...pins(facts) });
+    assert.equal(f2.status, 200, f2.text);
+    await wait(() => h.argvLines().length >= 3);
+    const third = h.argvLines()[2];
+    assert.ok(third.includes('-s') && third.includes('danger-full-access'), JSON.stringify(third));
+    await h.terminal(id);
+  } finally { h.close(); }
+});
+
 // Live tail — a spawned turn's stream_event deltas ride the transcript as a
 // `live` item so long-poll clients see text grow between file writes.
 test('transcript serves the spawned session live tail and wakes on deltas', async () => {

@@ -1753,6 +1753,9 @@ const facts = (t) => ({
   sessionFiles: sessionFiles(t),
   capabilities: { stop: live.has(t.taskId), pause: live.has(t.taskId) && t.state === 'RUNNING',
                   resume: t.state === 'PAUSED' && !live.has(t.taskId),
+                  // ACCESS_MODE is always offerable: it stores on the task
+                  // and takes effect at the next turn's spawn.
+                  access_mode: true,
                   // §5 honesty: spawned turns run with stdin 'ignore' — this
                   // bridge owns no in-turn input path, so steer is never
                   // supported here (native pi/codex hosts wire their own).
@@ -3300,13 +3303,21 @@ const routes = async (method, seg, taskId, body, query, req) => {
     }
     if (method === 'POST' && rest.length === 3 && sub === 'commands') {
       const intent = body?.intent;
-      if (!body || typeof body.requestKey !== 'string' || !['STOP', 'PAUSE', 'RESUME'].includes(intent)) {
+      if (!body || typeof body.requestKey !== 'string' || !['STOP', 'PAUSE', 'RESUME', 'ACCESS_MODE'].includes(intent)) {
         fail(body && body.intent ? 'NATIVE_ACTION_UNSUPPORTED' : 'INVALID_REQUEST',
              body && body.intent ? 409 : 400);
       }
+      // Mid-session posture change: stored on the task, the NEXT turn's
+      // spawn re-reads it into argv/env (sandbox_mode/approval_policy/
+      // AGENT_LINK_MODE). The running turn keeps its launch-time posture —
+      // exec args are process-bound and cannot be retuned in flight.
+      if (intent === 'ACCESS_MODE') {
+        if (!['workspace', 'phone', 'open'].includes(body.accessMode)) fail('INVALID_REQUEST', 400);
+      }
+      const cmdHash = intent === 'ACCESS_MODE' ? `access_mode:${body.accessMode}` : intent.toLowerCase();
       const prior = ledger.requests[body.requestKey];
       if (prior) {
-        if (prior.taskId !== t.taskId || prior.hash !== intent.toLowerCase()) fail('IDEMPOTENCY_PAYLOAD_MISMATCH', 409);
+        if (prior.taskId !== t.taskId || prior.hash !== cmdHash) fail('IDEMPOTENCY_PAYLOAD_MISMATCH', 409);
         return receipt(prior);
       }
       if (intent === 'PAUSE' && !live.has(t.taskId)) fail('NATIVE_ACTION_UNSUPPORTED', 409);
@@ -3315,9 +3326,14 @@ const routes = async (method, seg, taskId, body, query, req) => {
       // late callbacks would land inside the new turn.
       if (intent === 'RESUME' && (t.state !== 'PAUSED' || live.has(t.taskId))) fail('NATIVE_ACTION_UNSUPPORTED', 409);
       if (intent === 'PAUSE') pauseTask(t); else if (intent === 'STOP') stopTask(t);
+      else if (intent === 'ACCESS_MODE') t.accessMode = body.accessMode;
+      // Control ops settle in the pi vocabulary the phone's admission check
+      // requires (APPLIED/REJECTED/FAILED_NO_EFFECT) — 'SUCCEEDED' never
+      // matched and left the pending op unresolved.
       ledger.requests[body.requestKey] = {
         requestKey: body.requestKey, taskId: t.taskId, operation: intent,
-        state: 'SUCCEEDED', result: { taskId: t.taskId, state: t.state }, hash: intent.toLowerCase(),
+        state: 'APPLIED', result: { taskId: t.taskId, state: t.state,
+          ...(intent === 'ACCESS_MODE' ? { accessMode: t.accessMode } : {}) }, hash: cmdHash,
       };
       save();
       // RESUME spawns a continue-turn through the engine's native resume path.
