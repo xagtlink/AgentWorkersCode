@@ -1776,13 +1776,11 @@ const receipt = (r) => ({
   kind: r.operation ?? 'LAUNCH',
   // INPUT_RESPONSE lookups are reconciled against the card id — the phone's
   // observe contract requires source.state ACKNOWLEDGED plus
-  // source.inputRequestId at top level. Ledger entries written before this
-  // shape was the norm stored SUCCEEDED with the id inside result; normalize
-  // them so durable claims still reconcile.
-  state: r.operation === 'INPUT_RESPONSE' && r.state === 'SUCCEEDED' ? 'ACKNOWLEDGED' : r.state,
+  // source.inputRequestId at top level, which is exactly what the /responses
+  // writer stores.
+  state: r.state,
   result: r.result ?? null, code: r.code ?? null,
-  ...(r.inputRequestId ?? r.result?.inputRequestId) != null
-    ? { inputRequestId: r.inputRequestId ?? r.result?.inputRequestId } : {},
+  ...(r.inputRequestId != null ? { inputRequestId: r.inputRequestId } : {}),
 });
 
 const digest = (v) => createHash('sha256').update(JSON.stringify(v)).digest('hex');
@@ -2928,10 +2926,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
       ? digest({ ...launchSelection, sessionId: adoptId, source: adoption.from }) : digest(launchSelection);
     const prior = ledger.requests[body.requestKey];
     if (prior) {
-      const original = ledger.tasks[prior.taskId]?.adoption;
-      const legacyAdoption = original?.sessionId === adoptId && original?.from === adoption?.from
-        && prior.hash === digest(launchSelection);
-      if (prior.operation !== 'LAUNCH' || (prior.hash !== launchHash && !legacyAdoption)) {
+      if (prior.operation !== 'LAUNCH' || prior.hash !== launchHash) {
         fail('IDEMPOTENCY_PAYLOAD_MISMATCH', 409);
       }
       return receipt(prior);
