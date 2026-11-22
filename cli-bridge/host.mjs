@@ -74,8 +74,14 @@ const liveModels = () => {
   if (Date.now() - liveModelCache.at < 60_000) return liveModelCache.rows;
   let rows = null;
   try {
-    if (ENGINE === 'codex') {
-      const bin = resolveBin('codex');
+    if (ENGINE === 'codex' || ENGINE === 'codex-desktop') {
+      // codex-desktop renders the catalog from the ChatGPT.app-bundled
+      // codex — the same binary its turns run on (the PATH codex can be an
+      // older generation that rejects the app's models).
+      const name = ENGINE === 'codex-desktop'
+        && existsSync('/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex')
+        ? '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex' : 'codex';
+      const bin = resolveBin(name);
       const parsed = JSON.parse(execFileSync(bin.cmd, [...bin.pre, 'debug', 'models'],
         { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] }));
       rows = (parsed?.models ?? [])

@@ -2,13 +2,16 @@
 // desktop) writes its sessions into the same ~/.codex/sessions tree the CLI
 // uses, stamped originator:"Codex Desktop" in session_meta. This adapter
 // claims those rollouts out of the codex engine's surface (so each session
-// lists exactly once) and runs turns through the app's own bundled
-// codex-cli — the PATH codex can be an older generation that rejects the
-// desktop's models. The desktop product is its own agent, not an alias of
-// the codex CLI engine.
+// lists exactly once) and runs turns through `codex app-server` — the same
+// engine the app itself uses. Threads started there register
+// source:'vscode', so phone-spawned sessions appear in the app's recents
+// natively; turns stream item/agentMessage/delta token chunks. Resuming a
+// thread the app holds open fails 'locked' (single-writer rule). The
+// desktop product is its own agent, not an alias of the codex CLI engine.
 import { homedir } from 'node:os';
 import { existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { zstdDecompressSync } from 'node:zlib';
 
 const SESSIONS = join(homedir(), '.codex', 'sessions');
@@ -23,7 +26,9 @@ const decode = (file) => file.endsWith('.zst')
   ? zstdDecompressSync(readFileSync(file)).toString('utf8')
   : readFileSync(file, 'utf8');
 
-const isDesktop = (data) => /"originator"\s*:\s*"Codex Desktop"/.test(data.slice(0, 8192));
+// 'Codex Desktop' = the app's own sessions; 'agent-link' = sessions we
+// spawned through app-server (source:'vscode', first-class in the app).
+const isDesktop = (data) => /"originator"\s*:\s*"(?:Codex Desktop|agent-link)"/.test(data.slice(0, 8192));
 
 const files = () => {
   const out = [];
@@ -162,10 +167,37 @@ const sessionHook = () => {
     timeout: typeof rec.timeout === 'number' && rec.timeout > 0 ? rec.timeout : 360,
   };
 };
-const tomlStr = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-const hooksToml = (inj) => 'hooks={' + inj.events.map(ev =>
-  `${ev}=[{matcher="*",hooks=[{type="command",command="${tomlStr(inj.command)}",timeout=${inj.timeout}}]}]`
-).join(',') + '}';
+// Hook spec as a JSON `config` object for `thread/start` — the
+// app-server takes config overrides as structured data, not `-c` flags.
+const hooksCfg = (inj) => ({
+  features: { hooks: true },
+  hooks: Object.fromEntries(inj.events.map(ev => [ev,
+    [{ matcher: '*', hooks: [{ type: 'command', command: inj.command, timeout: inj.timeout }] }]])),
+});
+
+// growLive/sealLive mirror the host's streaming-row convention so
+// item/agentMessage/delta chunks render as one in-progress assistant row.
+const msgId = () => 'msg-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+const growLive = (task, delta) => {
+  const m = task.publicMessages?.[task.publicMessages.length - 1];
+  if (m && m.role === 'assistant' && m.textComplete === false) {
+    m.text += delta; m.updatedAt = new Date().toISOString(); return;
+  }
+  const at = new Date().toISOString();
+  task.publicMessages.push({
+    messageId: msgId(), sequence: String(task.publicMessages.length + 1), revision: '0',
+    role: 'assistant', text: delta, textTruncated: false,
+    status: 'IN_PROGRESS', occurredAt: at, updatedAt: at, textComplete: false,
+  });
+};
+const sealLive = (task) => {
+  const m = task.publicMessages?.[task.publicMessages.length - 1];
+  if (!m || m.role !== 'assistant' || m.textComplete !== false) return false;
+  m.textComplete = true; m.status = 'COMPLETED'; m.updatedAt = new Date().toISOString();
+  return true;
+};
+
+const WRAPPER = join(dirname(fileURLToPath(import.meta.url)), 'app-server-turn.mjs');
 
 export default {
   manifest: {
@@ -178,7 +210,7 @@ export default {
       process: {
         exe: 'ChatGPT|Codex',
         posix: 'codex-cli/bin/codex(?:\\s|$)',
-        excludeArgv: '\\s(exec|login|mcp)\\b',
+        excludeArgv: '\\s(exec|login|mcp|app-server)\\b',
       },
       binCandidates: () => existsSync(APP_BIN) ? [APP_BIN] : [],
       configDirs: [SESSIONS],
@@ -191,8 +223,13 @@ export default {
     test: (head) => isDesktop(head),
   },
   supported: () => true,
+  // Turns run through app-server-turn.mjs: `codex app-server` speaks
+  // JSON-RPC on stdin, which the host's spawn model (argv in, JSONL out,
+  // stdin ignored) cannot drive. Threads created there register as
+  // source:'vscode' — visible in the Codex app's recents under the cwd's
+  // workspace — versus the old `exec` path whose threads the app filters.
   spawn: {
-    bin: BIN,
+    bin: process.execPath,
     argv: (instruction, sessionId, task, ctx) => {
       const takenOver = hookIntent()?.enabled === true || globalEntryPresent();
       const mode = ctx?.skip === 'on' ? 'open'
@@ -200,40 +237,54 @@ export default {
         : takenOver ? agentMode() : 'workspace';
       const inj = sessionHook();
       const sandbox = mode === 'workspace' ? 'workspace-write' : 'danger-full-access';
+      const cfg = inj ? hooksCfg(inj) : null;
       return [
-        ...(sessionId
-          ? ['exec', 'resume', sessionId, instruction, '--json', '--skip-git-repo-check',
-             '-c', `sandbox_mode="${sandbox}"`]
-          : ['exec', instruction, '--json',
-             ...(ctx?.projectDir ? ['-C', ctx.projectDir] : []),
-             '-s', sandbox, '--skip-git-repo-check']),
-        ...(inj ? ['-c', 'features={hooks=true}', '-c', hooksToml(inj)] : []),
-        ...(mode === 'phone' ? ['-c', 'approval_policy="on-request"'] : []),
-        '--dangerously-bypass-hook-trust',
+        WRAPPER, '--codex', BIN,
+        '--prompt', instruction,
+        ...(sessionId ? ['--session', sessionId] : []),
+        ...(ctx?.projectDir ? ['--cwd', ctx.projectDir] : []),
+        '--sandbox', sandbox,
+        ...(mode === 'phone' ? ['--approval', 'on-request'] : []),
+        ...(cfg ? ['--config-json', JSON.stringify(cfg)] : []),
         '--model', (task?.model ?? ctx?.model) || DEFAULT_MODEL,
-        ...(task?.effort ? ['-c', `model_reasoning_effort=${task.effort}`] : []),
+        ...(task?.effort ? ['--effort', task.effort] : []),
       ];
     },
-    /** codex exec --json — same event stream as the codex CLI engine. */
+    /** app-server-turn rows: init carries session_id; deltas grow one live
+     * row; result carries the verdict ('locked' = Codex app holds the
+     * thread's single writer — the session is open there). */
     onEvent: (row, task, addMessage) => {
-      if (row.type === 'thread.started' && typeof row.thread_id === 'string') {
-        task.nativeSessionId = row.thread_id;
+      if (row.type === 'init' && typeof row.session_id === 'string') {
+        task.nativeSessionId = row.session_id;
       }
-      const item = row.item;
-      if ((row.type === 'item.completed' || row.type === 'item.done') && item) {
-        if ((item.type === 'agent_message' || item.type === 'assistant_message' || item.type === 'message')
-            && typeof item.text === 'string' && item.text.trim()) {
-          addMessage('assistant', item.text);
-        }
+      if (row.type === 'delta' && typeof row.text === 'string' && row.text) {
+        growLive(task, row.text);
+        return null;
       }
-      if (row.type === 'turn.completed') return 'SUCCEEDED';
-      if (row.type === 'turn.failed' || row.type === 'error') {
-        const raw = String(row.error?.message ?? row.message ?? task.output ?? '').toLowerCase();
-        if (['login expired', 'not logged in', 'authentication_failed', 'invalid credentials']
-            .some(k => raw.includes(k))) {
-          addMessage('assistant', '登录态失效：请在这台电脑上重新登录该 CLI（如 /login），然后重发消息。');
+      if (row.type === 'result') {
+        sealLive(task);
+        if (typeof row.session_id === 'string') task.nativeSessionId = row.session_id;
+        if (typeof row.result === 'string' && row.result.trim()) task.output = row.result;
+        if (row.subtype === 'locked') {
+          addMessage('assistant', row.result || '这条会话正在 Codex 桌面版里打开，无法从手机写入。', 'FAILED');
+          return 'FAILED';
         }
-        return 'FAILED';
+        if (row.subtype !== 'success') {
+          const raw = String(row.result ?? '');
+          const low = raw.toLowerCase();
+          addMessage('assistant',
+            ['login expired', 'not logged in', 'authentication_failed', 'invalid credentials']
+              .some(k => low.includes(k))
+              ? '登录态失效：请在这台电脑上重新登录该 CLI（如 /login），然后重发消息。'
+              : raw || 'Codex 会话执行失败', 'FAILED');
+          return 'FAILED';
+        }
+        if (!task.publicMessages.some(m => m.role === 'assistant' && m.textComplete === false)
+            && typeof row.result === 'string' && row.result.trim()
+            && !task.publicMessages.some(m => m.role === 'assistant' && m.text === row.result)) {
+          addMessage('assistant', row.result);
+        }
+        return 'SUCCEEDED';
       }
       return null;
     },

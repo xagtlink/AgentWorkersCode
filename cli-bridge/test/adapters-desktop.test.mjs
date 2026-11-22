@@ -96,14 +96,15 @@ test('codex-desktop claims only Codex Desktop rollouts', async () => {
   assert.equal(ad.store.row('bbbbbbbb-0000-4000-8000-000000000002'), undefined);
 });
 
-test('codex-desktop spawn argv: exec new + exec resume', async () => {
+test('codex-desktop spawn argv: app-server wrapper new + resume', async () => {
   const ad = await loadAdapter('codex-desktop', fakeHome());
   const fresh = ad.spawn.argv('do it', null, { taskId: 't1' }, { projectDir: '/p', model: '', skip: '' });
-  assert.equal(fresh[0], 'exec');
-  assert.ok(fresh.includes('-C') && fresh.includes('/p'));
+  assert.ok(fresh[0].endsWith('app-server-turn.mjs'));
+  assert.ok(fresh.includes('--codex') && fresh.includes('--prompt') && fresh.includes('do it'));
+  assert.ok(fresh.includes('--cwd') && fresh.includes('/p'));
+  assert.ok(fresh.includes('--sandbox'));
   const cont = ad.spawn.argv('more', 'SID-9', { taskId: 't1' }, { projectDir: '/p', model: '', skip: '' });
-  assert.deepEqual(cont.slice(0, 4), ['exec', 'resume', 'SID-9', 'more']);
-  assert.ok(cont.includes('--json'));
+  assert.ok(cont.includes('--session') && cont.includes('SID-9'));
 });
 
 test('claude-desktop lists app metadata + claims marked transcripts', async () => {
