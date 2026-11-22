@@ -169,8 +169,14 @@ const DEFAULT_HOOK_TIMEOUT = { gemini: 360_000 };
 const sessionHook = (engine) => {
   const rec = hookIntent(engine);
   if (rec?.enabled !== true || !existsSync(STAGED_HOOK)) return null;
+  // codex always injects: -c hooks= replaces the process's whole hook table,
+  // so a global hooks.json — present, missing, or disabled via a positional
+  // [hooks.state] slot — can neither double-fire nor veto the phone channel.
+  // claude's --settings is a layer that merges: a global entry there runs
+  // unconditionally (no silent-disable mechanism exists for it), so inject
+  // only when absent — the phone path stays self-contained either way.
   const globalFile = GLOBAL_HOOK_FILE[engine];
-  if (globalFile && ourEntryPresent(globalFile)) return null;
+  if (engine !== 'codex' && globalFile && ourEntryPresent(globalFile)) return null;
   return {
     command: typeof rec.command === 'string' && rec.command
       ? rec.command : `python3 ${STAGED_HOOK} ${engine}`,

@@ -520,14 +520,19 @@ test('codex session injection: inline TOML hooks, zero user-config writes', asyn
   } finally { h.close(); }
 });
 
-test('codex dedupe: a legacy global entry suppresses injection', async () => {
+test('codex always injects: a global entry neither suppresses nor doubles', async () => {
   const h = await serve({}, null, 'codex');
   try {
     stageHooks(h.home, 'codex', { global: true });
-    const r = await h.launch('inherited turn');
+    const r = await h.launch('injected anyway');
     assert.equal(r.status, 200, r.text);
     await wait(() => h.argvLines().length >= 1);
+    // -c hooks= replaces the process's hook table, so the injected entry is
+    // the ONLY hook codex sees — a global entry (alive or dead) cannot
+    // double-fire or veto the phone channel.
     const conf = h.argvLines()[0].filter((a, i, arr) => arr[i - 1] === '-c');
-    assert.ok(!conf.some((a) => a.startsWith('hooks={')), 'session inherits the global entry');
+    assert.ok(conf.some((a) => a.startsWith('hooks={')), 'injected even with global present');
+    assert.ok(!conf.some((a) => a.startsWith('hooks={') && a.includes('hooks.json')),
+      'injection never references the global file');
   } finally { h.close(); }
 });
