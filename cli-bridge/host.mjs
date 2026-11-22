@@ -233,19 +233,91 @@ const ENGINES = {
       }
       if (row.type === 'stream_event') {
         const ev = row.event ?? {};
-        if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta'
-            && typeof ev.delta.text === 'string' && ev.delta.text) {
-          growLive(task, ev.delta.text);
+        const idx = ev.index;
+        if (ev.type === 'content_block_start' && typeof idx === 'number') {
+          task._sawBlocks = true;
+          const b = ev.content_block ?? {};
+          if (b.type === 'thinking' || b.type === 'redacted_thinking') {
+            (task._liveBlocks ??= {})[idx] =
+              keyedRow(task, `cb${idx}`, 'thinking');
+          } else if (b.type === 'tool_use') {
+            (task._liveBlocks ??= {})[idx] = keyedRow(task, `cb${idx}`, 'tool',
+              { toolName: b.name, toolUseId: b.id });
+          }
+        } else if (ev.type === 'content_block_delta' && typeof idx === 'number') {
+          const d = ev.delta ?? {};
+          if (d.type === 'text_delta' && typeof d.text === 'string' && d.text) {
+            growLive(task, d.text);
+          } else if (d.type === 'thinking_delta' && typeof d.thinking === 'string') {
+            const r = (task._liveBlocks ??= {})[idx] ??= keyedRow(task, `cb${idx}`, 'thinking');
+            r.text = (r.text + d.thinking).slice(0, 8192);
+            r.updatedAt = now();
+          } else if (d.type === 'input_json_delta' && typeof d.partial_json === 'string') {
+            const r = task._liveBlocks?.[idx];
+            if (r?.role === 'tool') {
+              r.toolInput = ((r.toolInput ?? '') + d.partial_json).slice(0, 8192);
+              r.text = toolLine(r);
+              r.updatedAt = now();
+            }
+          }
+        } else if (ev.type === 'content_block_stop' && typeof idx === 'number') {
+          const r = task._liveBlocks?.[idx];
+          if (r) {
+            r.textComplete = true;
+            r.status = 'COMPLETED';
+            if (r.role === 'tool') {
+              if (r.toolStatus === 'RUNNING') r.toolStatus = 'COMPLETED';
+              try { r.toolInputJson = JSON.parse(r.toolInput); } catch {}
+              r.text = toolLine(r);
+            }
+            delete task._liveBlocks[idx];
+          }
         }
         return null;
       }
       if (row.type === 'assistant' && row.message && Array.isArray(row.message.content)) {
-        const text = row.message.content
-          .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
-          .map((b) => b.text).join('\n');
         // The completed row seals the delta-grown buffer rather than adding a
-        // duplicate of the same text.
-        if (text.trim() && !sealLive(task, text)) addMessage('assistant', text);
+        // duplicate of the same text. Without partial events (older/limited
+        // streams), fold each block in order so thinking/tool rows land in
+        // their true positions instead of all after the text.
+        if (task._sawBlocks) {
+          const text = row.message.content
+            .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+            .map((b) => b.text).join('\n');
+          if (text.trim() && !sealLive(task, text)) addMessage('assistant', text);
+        } else {
+          for (const b of row.message.content) {
+            if (b?.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
+              addMessage('assistant', b.text);
+            } else if (b?.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) {
+              addMessage('thinking', b.thinking);
+            } else if (b?.type === 'tool_use' && b.name) {
+              toolDone(task, { toolName: b.name, toolUseId: b.id,
+                toolInputJson: b.input,
+                toolInput: typeof b.input === 'string' ? b.input
+                  : b.input ? JSON.stringify(b.input) : '' });
+            }
+          }
+        }
+      }
+      // tool_result blocks ride "user"-typed rows — they are engine
+      // internals, never chat messages: update the matching tool row and
+      // leave the transcript untouched.
+      if (row.type === 'user' && Array.isArray(row.message?.content)) {
+        for (const b of row.message.content) {
+          if (b?.type !== 'tool_result' || typeof b.tool_use_id !== 'string') continue;
+          const r = [...task.publicMessages].reverse()
+            .find((m) => m.role === 'tool' && m.toolUseId === b.tool_use_id);
+          if (!r) continue;
+          const content = b.content;
+          const out = typeof content === 'string' ? content
+            : Array.isArray(content)
+            ? content.map((c) => typeof c?.text === 'string' ? c.text : '').join('\n')
+            : '';
+          r.toolOutput = out.slice(0, 4096);
+          r.toolStatus = b.is_error === true ? 'FAILED' : 'COMPLETED';
+          r.updatedAt = now();
+        }
       }
       if (row.type === 'result') {
         if (typeof row.session_id === 'string') task.nativeSessionId = row.session_id;
@@ -307,9 +379,85 @@ const ENGINES = {
         task.nativeSessionId = row.thread_id;
       }
       const item = row.item;
+      const phase = row.type === 'item.completed' || row.type === 'item.done'
+        ? 'done' : row.type === 'item.started' ? 'start' : 'update';
+      if (item && typeof item.id === 'string') {
+        const key = `it:${item.id}`;
+        if (item.type === 'reasoning') {
+          // item.updated carries the whole partial reasoning — set, not append.
+          if (typeof item.text === 'string' && item.text) {
+            if (phase === 'done') sealKeyedRow(task, key, 'thinking', { text: item.text.slice(0, 8192) });
+            else keyedRow(task, key, 'thinking', { text: item.text.slice(0, 8192) });
+          }
+        } else if (item.type === 'command_execution') {
+          const command = typeof item.command === 'string' ? item.command
+            : Array.isArray(item.command) ? item.command.join(' ')
+            : item.command ? JSON.stringify(item.command) : undefined;
+          if (phase === 'done') {
+            sealKeyedRow(task, key, 'tool', {
+              toolName: 'shell', toolInput: command,
+              toolStatus: item.exit_code === 0 ? 'COMPLETED' : 'FAILED',
+              toolOutput: typeof item.aggregated_output === 'string'
+                ? item.aggregated_output.slice(-4096) : undefined,
+            });
+          } else {
+            keyedRow(task, key, 'tool', { toolName: 'shell', toolInput: command });
+          }
+        } else if (item.type === 'mcp_tool_call' || item.type === 'custom_tool_call'
+            || item.type === 'collab_tool_call' || item.type === 'local_shell_call'
+            || item.type === 'function_call') {
+          const name = item.type === 'mcp_tool_call'
+            ? `mcp__${item.server ?? 'server'}__${item.tool ?? 'tool'}`
+            : (item.name ?? item.tool ?? item.type);
+          const input = item.arguments ?? item.input ?? item.command;
+          if (phase === 'done') {
+            sealKeyedRow(task, key, 'tool', { toolName: name,
+              toolInput: typeof input === 'string' ? input : input ? JSON.stringify(input) : undefined,
+              toolStatus: item.status === 'failed' || item.status === 'error' ? 'FAILED' : 'COMPLETED',
+              toolOutput: typeof item.result === 'string' ? item.result.slice(-4096)
+                : item.result ? JSON.stringify(item.result).slice(0, 4096)
+                : typeof item.output === 'string' ? item.output.slice(-4096) : undefined });
+          } else {
+            keyedRow(task, key, 'tool', { toolName: name,
+              toolInput: typeof input === 'string' ? input : input ? JSON.stringify(input) : undefined });
+          }
+        } else if (item.type === 'file_change' || item.type === 'web_search'
+            || item.type === 'image_generation_call') {
+          const name = item.type === 'web_search' ? 'web_search'
+            : item.type === 'image_generation_call' ? 'image_generation' : 'file_change';
+          const input = item.type === 'web_search' ? (item.query ?? item.action?.query)
+            : Array.isArray(item.changes)
+            ? item.changes.map((c) => c?.path ?? c?.file_path ?? '').filter(Boolean).join(', ')
+            : undefined;
+          if (phase === 'done' || item.status === 'completed' || item.status === 'failed') {
+            sealKeyedRow(task, key, 'tool', { toolName: name, toolInput: input,
+              toolStatus: item.status === 'failed' ? 'FAILED' : 'COMPLETED' });
+          } else {
+            keyedRow(task, key, 'tool', { toolName: name, toolInput: input });
+          }
+        } else if ((item.type === 'agent_message' || item.type === 'assistant_message' || item.type === 'message')
+            && typeof item.text === 'string' && item.text) {
+          // item.updated carries cumulative partial text; completed seals —
+          // only a done-without-any-update still falls back to a plain row.
+          if (phase === 'done') {
+            const open = task._liveRows?.[key];
+            if (open && open.textComplete === false) {
+              open.text = item.text;
+              sealKeyedRow(task, key, 'assistant');
+            } else if (item.text.trim()) {
+              addMessage('assistant', item.text);
+            }
+          } else {
+            keyedRow(task, key, 'assistant', { text: item.text });
+          }
+        }
+      }
+      // Rows pushed into the transcript stream render tool lines live; the
+      // generic text fallback only applies to items that never keyed up.
       if ((row.type === 'item.completed' || row.type === 'item.done') && item) {
         if ((item.type === 'agent_message' || item.type === 'assistant_message' || item.type === 'message')
-            && typeof item.text === 'string' && item.text.trim()) {
+            && typeof item.text === 'string' && item.text.trim()
+            && typeof item.id !== 'string') {
           addMessage('assistant', item.text);
         }
       }
@@ -359,6 +507,22 @@ const ENGINES = {
         }
         return null;
       }
+      // stream-json tool rows: {type:'tool_use', tool_name, tool_id,
+      // parameters} then {type:'tool_result', tool_id, status, output}.
+      if (row.type === 'tool_use' && typeof row.tool_name === 'string') {
+        const input = row.parameters;
+        keyedRow(task, `gm:${row.tool_id ?? task.publicMessages.length}`, 'tool', {
+          toolName: row.tool_name,
+          toolInput: typeof input === 'string' ? input
+            : input ? JSON.stringify(input) : undefined });
+        return null;
+      }
+      if (row.type === 'tool_result' && row.tool_id !== undefined) {
+        sealKeyedRow(task, `gm:${row.tool_id}`, 'tool', {
+          toolStatus: row.status === 'error' || row.status === 'failed' ? 'FAILED' : 'COMPLETED',
+          toolOutput: typeof row.output === 'string' ? row.output.slice(-4096) : undefined });
+        return null;
+      }
       flush();
       if (row.type === 'result') {
         const ok = row.status === 'success';
@@ -390,9 +554,26 @@ const ENGINES = {
         task.nativeSessionId = row.id;
       }
       // message_update carries text_delta chunks — grow the live row in place.
-      if (row.type === 'message_update' && row.assistantMessageEvent?.type === 'text_delta'
-          && typeof row.assistantMessageEvent.delta === 'string' && row.assistantMessageEvent.delta) {
-        growLive(task, row.assistantMessageEvent.delta);
+      const ame = row.type === 'message_update' ? row.assistantMessageEvent : null;
+      if (ame?.type === 'text_delta' && typeof ame.delta === 'string' && ame.delta) {
+        growLive(task, ame.delta);
+      } else if ((ame?.type === 'thinking_delta' || ame?.type === 'reasoning_delta')
+          && typeof ame.delta === 'string' && ame.delta) {
+        growLive(task, ame.delta, 'thinking');
+      }
+      // opencode tool lifecycle events carry the call id — stream the row.
+      if (typeof row.toolCallId === 'string' && /^tool_execution_/.test(row.type ?? '')) {
+        if (row.type === 'tool_execution_end') {
+          sealKeyedRow(task, `pi:${row.toolCallId}`, 'tool', {
+            toolStatus: row.isError === true ? 'FAILED' : 'COMPLETED',
+            toolOutput: typeof row.result === 'string' ? row.result.slice(-4096)
+              : row.result ? JSON.stringify(row.result).slice(0, 4096) : undefined });
+        } else {
+          keyedRow(task, `pi:${row.toolCallId}`, 'tool', {
+            toolName: row.toolName,
+            toolInput: typeof row.args === 'string' ? row.args
+              : row.args ? JSON.stringify(row.args) : undefined });
+        }
       }
       if ((row.type === 'message_end' || row.type === 'message') && row.message?.role === 'assistant') {
         // Provider/auth errors end the turn with an empty assistant message —
@@ -792,19 +973,84 @@ const task = (id) => ledger.tasks[id] ?? fail('REQUEST_NOT_FOUND', 404);
 
 /** Append a token delta to the trailing in-progress assistant row — one row,
  * same messageId, growing text; the phone renders it as streaming output. */
-const growLive = (t, delta) => {
-  const m = t.publicMessages[t.publicMessages.length - 1];
-  if (m && m.role === 'assistant' && m.textComplete === false) {
-    m.text += delta;
-    m.updatedAt = now();
-    return;
-  }
+/** One still-open transcript row (text deltas grow it in place; thinking
+ * and tool-call rows share the same machinery so they stream too). */
+const pushRow = (t, fields) => {
   const at = now();
-  t.publicMessages.push({
+  const row = {
     messageId: msgId(), sequence: String(t.publicMessages.length + 1), revision: '0',
-    role: 'assistant', text: delta, textTruncated: false,
-    status: 'IN_PROGRESS', occurredAt: at, updatedAt: at, textComplete: false,
-  });
+    textTruncated: false, occurredAt: at, updatedAt: at,
+    status: 'IN_PROGRESS', textComplete: false,
+    ...(t.nativeTurnId ? { nativeTurnId: t.nativeTurnId } : {}),
+    ...fields,
+  };
+  t.publicMessages.push(row);
+  return row;
+};
+
+const openRow = (t, role) => {
+  const m = t.publicMessages[t.publicMessages.length - 1];
+  return m && m.role === role && m.textComplete === false ? m : null;
+};
+
+const growLive = (t, delta, role = 'assistant') => {
+  const m = openRow(t, role);
+  if (m) {
+    if (m.text.length < 8192) m.text += delta;
+    m.updatedAt = now();
+    return m;
+  }
+  return pushRow(t, { role, text: delta });
+};
+
+/** Engine-item-keyed live rows: thinking blocks and tool calls interleave
+ * with text inside one turn, so "the last row" cannot find them — each
+ * engine block/item id owns its row and every later frame rewrites it
+ * (cumulative text for codex item.updated, appended input_json for claude). */
+const keyedRow = (t, key, role, fields = {}) => {
+  const map = (t._liveRows ??= {});
+  let row = map[key];
+  if (!row || row.textComplete !== false) {
+    row = pushRow(t, { role, text: '', ...(role === 'tool' ? { toolStatus: 'RUNNING' } : {}) });
+    map[key] = row;
+  }
+  for (const [k, v] of Object.entries(fields)) if (v !== undefined) row[k] = v;
+  if (typeof row.text === 'string' && row.text.length > 8192) row.text = row.text.slice(0, 8192);
+  if (typeof row.toolInput === 'string' && row.toolInput.length > 8192) row.toolInput = row.toolInput.slice(0, 8192);
+  row.updatedAt = now();
+  return row;
+};
+
+const sealKeyedRow = (t, key, role, fields = {}) => {
+  const row = keyedRow(t, key, role, fields);
+  row.textComplete = true;
+  if (row.status === 'IN_PROGRESS') row.status = 'COMPLETED';
+  if (row.role === 'tool') row.text = toolLine(row);
+  return row;
+};
+
+/** One-line tool-call summary for readers that only render `text` — the
+ * phone renders toolName/toolInput/toolOutput structurally instead. */
+const toolLine = (r) => {
+  const input = r.toolInputJson ?? r.toolInput;
+  let preview = '';
+  if (typeof input === 'string' && input.trim()) preview = input.trim().split('\n')[0];
+  else if (input && typeof input === 'object') {
+    const c = input.command ?? input.file_path ?? input.path ?? input.query;
+    preview = typeof c === 'string' ? c.split('\n')[0] : JSON.stringify(input);
+  }
+  return `${r.toolName ?? 'tool'}${preview ? ` ${preview.slice(0, 160)}` : ''}`;
+};
+
+/** A completed tool row — used by engines that only report finished calls
+ * (claude fallback fold when no partial events arrived). */
+const toolDone = (t, fields) => {
+  const row = pushRow(t, { role: 'tool', text: '', ...fields });
+  row.textComplete = true;
+  row.status = 'COMPLETED';
+  row.toolStatus = fields.toolStatus ?? 'COMPLETED';
+  row.text = toolLine(row);
+  return row;
 };
 
 /** Seal the trailing live row once the engine emits the completed message. */
@@ -816,6 +1062,19 @@ const sealLive = (t, finalText) => {
   m.status = 'COMPLETED';
   m.updatedAt = now();
   return true;
+};
+
+/** Close-time sweep: any row still streaming when the child exits seals
+ * honestly — text keeps what arrived; a tool whose completion event never
+ * came is INTERRUPTED, not implied successful. */
+const sealOpenRows = (t) => {
+  for (const m of t.publicMessages) {
+    if (m.textComplete !== false) continue;
+    m.textComplete = true;
+    m.status = 'COMPLETED';
+    if (m.toolStatus === 'RUNNING') m.toolStatus = 'INTERRUPTED';
+    m.updatedAt = now();
+  }
 };
 
 const addMessage = (t, role, text, requestKey, status) => {
@@ -857,6 +1116,11 @@ const dispatch = (t, instruction, requestKey, displayText) => {
   t.launchState = 'RUNNING';
   t.quiescent = false;
   t.nativeTurnId = randomUUID();
+  // Per-turn live-row maps reset — keyed thinking/tool rows from a previous
+  // turn must never be mutated by a new turn's same-looking ids.
+  t._liveRows = {};
+  t._liveBlocks = {};
+  t._sawBlocks = false;
   t.currentCommandId = requestKey;
   t.updatedAt = now();
   addMessage(t, 'user', displayText ?? instruction, requestKey);
@@ -888,9 +1152,10 @@ const dispatch = (t, instruction, requestKey, displayText) => {
   });
   child.on('close', (code) => {
     if (watchdog) clearInterval(watchdog);
-    // A row left streaming when the child exits must not render "typing"
-    // forever — seal it with whatever text arrived.
-    sealLive(t);
+    // Rows left streaming when the child exits must not render "typing"
+    // forever — seal text with whatever arrived and mark any unclosed tool
+    // call INTERRUPTED rather than implying success.
+    sealOpenRows(t);
     live.delete(t.taskId);
     t.quiescent = true;
     t.updatedAt = now();
@@ -1978,6 +2243,14 @@ const routes = (method, seg, taskId, body, query) => {
           occurredAt: m.occurredAt ?? t.createdAt,
           updatedAt: m.updatedAt ?? m.occurredAt ?? t.createdAt,
           textComplete: m.textComplete !== false,
+          // Tool/thinking rows carry their own fields through verbatim —
+          // the phone renders them structurally.
+          ...(m.toolName ? { toolName: m.toolName } : {}),
+          ...(m.toolInput !== undefined ? { toolInput: m.toolInput } : {}),
+          ...(m.toolInputJson !== undefined ? { toolInputJson: m.toolInputJson } : {}),
+          ...(m.toolStatus !== undefined ? { toolStatus: m.toolStatus } : {}),
+          ...(m.toolUseId !== undefined ? { toolUseId: m.toolUseId } : {}),
+          ...(m.toolOutput !== undefined ? { toolOutput: m.toolOutput } : {}),
         }));
         const num = (k) => (query.has(k) ? Number(query.get(k)) : null);
         const cursor = num('cursor'), before = num('before'), limit = num('limit') ?? 100;
