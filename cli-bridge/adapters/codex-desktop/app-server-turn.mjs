@@ -4,12 +4,21 @@
 // the Codex app's recents, unlike `codex exec` children. Spawned per
 // dispatch by the cli-bridge host; emits the acp-turn JSONL contract:
 //   {"type":"init","session_id":...}
+//   {"type":"queued"}
 //   {"type":"delta","text":...}
-//   {"type":"result","subtype":"success"|"error"|"locked","result":...,"session_id"}
-// "locked" = the Codex app holds the thread's single writer (session open
-// there) — resume then is refused, mirroring Devin's session_locked.
+//   {"type":"result","subtype":"success"|"error"|"queued"|"locked","result":...,"session_id"}
+//
+// Execution model: the DESKTOP does the work. We create/locate the thread,
+// enqueue the user message via thread/queue/add (no writer lock needed),
+// background-deliver codex://threads/wake/<id> via LaunchServices so the
+// running app consumes it without stealing focus or restarting, then poll
+// thread/turns/list for the turn carrying our clientUserMessageId.
+// "queued" = the desktop never consumed it within the timeout — the message
+// stays in the thread queue and the app drains it when it next wakes.
+// "locked" = only when the queue itself refuses (store-level failure).
 // Exit code 0 always — the result row carries the verdict.
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 
 const args = process.argv.slice(2);
 const opt = { prompt: '', session: '', codex: '', cwd: '', model: '', effort: '', sandbox: '', approval: '', configJson: '' };
@@ -40,14 +49,13 @@ if (opt.configJson) { try { cfg = JSON.parse(opt.configJson); } catch { cfg = nu
 const child = spawn(codex, ['app-server'], { stdio: ['pipe', 'pipe', 'inherit'] });
 child.on('error', (e) => done('error', `codex app-server 启动失败：${e.message}`));
 // The host stops a turn by killing THIS process — forward the signal so the
-// app-server child dies with us instead of orphaned holding the thread writer.
+// app-server child dies with us instead of orphaned.
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
   process.on(sig, () => { try { child.kill(sig); } catch {} });
 }
 child.on('exit', (code) => done('error', `codex app-server 中途退出（code ${code}）`));
 
 let buf = '';
-let reply = '';
 const pending = new Map();
 let nextId = 0;
 const call = (method, params) => {
@@ -56,7 +64,6 @@ const call = (method, params) => {
   return new Promise((res, rej) => pending.set(id, { res, rej }));
 };
 
-// Single-writer rule: a thread open in the Codex app refuses external resume.
 const lockish = (msg) => /active writer|thread-store conflict/i.test(String(msg ?? ''));
 
 child.stdout.on('data', (d) => {
@@ -74,55 +81,132 @@ child.stdout.on('data', (d) => {
     }
     if (msg.method && msg.id !== undefined) {
       // Server-initiated requests (approvals etc.): no human channel on this
-      // path — answer unsupported so the engine fails it honestly instead of
-      // stalling the turn forever.
+      // path — answer unsupported so the engine fails it honestly.
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id,
         error: { code: -32601, message: 'unsupported' } }) + '\n');
-      continue;
     }
-    if (msg.method === 'item/agentMessage/delta' && typeof msg.params?.delta === 'string') {
-      reply += msg.params.delta;
-      emit({ type: 'delta', text: msg.params.delta });
-      continue;
-    }
-    if (msg.method === 'item/completed'
-        && msg.params?.item?.type === 'agentMessage'
-        && typeof msg.params.item.text === 'string' && !reply) {
-      reply = msg.params.item.text;
-      continue;
-    }
-    if (msg.method === 'turn/completed') { done('success', reply); continue; }
-    if (msg.method === 'error') { done('error', msg.params?.message ?? 'turn failed'); }
   }
 });
 
+// Wake the running Codex app to consume the queued message. Background
+// LaunchServices delivery — does not focus or restart the app.
+const wake = () => {
+  try {
+    const o = spawn('open', [`codex://threads/wake/${sessionId}`], { stdio: 'ignore' });
+    o.unref();
+  } catch {}
+};
+
+// Fall back to the `codex queue` CLI when the protocol-level queue is not
+// available (older server builds). Needs an existing rollout — only ever
+// used for established sessions.
+const cliQueue = () => new Promise((res, rej) => {
+  const q = spawn(codex, ['queue', '--thread', sessionId, '--message', opt.prompt],
+    { stdio: ['ignore', 'pipe', 'pipe'] });
+  let err = '';
+  q.stderr.on('data', (d) => { err += d; });
+  q.on('exit', (code) => (code === 0 ? res() : rej(new Error(err.trim() || `codex queue 退出 ${code}`))));
+});
+
+// The turn carrying our queued message: match the userMessage's clientId.
+// Walk from the end — an interrupted consume may re-run under a new turn id.
+const findTurn = (turns, clientId) => {
+  for (let i = (turns?.length ?? 0) - 1; i >= 0; i -= 1) {
+    const t = turns[i];
+    if ((t.items ?? []).some((it) => it.clientId === clientId || it.clientUserMessageId === clientId)) return t;
+  }
+  return null;
+};
+
+const POLL_MS = 1500;
+const QUEUE_TIMEOUT_MS = 4 * 60 * 1000;
+
 const run = async () => {
-  await call('initialize', { clientInfo: { name: 'agent-link', version: '0.2.1' } });
+  await call('initialize', {
+    clientInfo: { name: 'agent-link', version: '0.2.1' },
+    capabilities: { experimentalApi: true },
+  });
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'initialized' }) + '\n');
-  let thread;
-  if (sessionId) {
-    const r = await call('thread/resume', {
-      threadId: sessionId, excludeTurns: true, ...(cfg ? { config: cfg } : {}) });
-    thread = r.thread;
-  } else {
+
+  if (!sessionId) {
     const r = await call('thread/start', {
       ...(opt.cwd ? { cwd: opt.cwd } : {}),
       ...(opt.model ? { model: opt.model } : {}),
       ...(opt.sandbox ? { sandbox: opt.sandbox } : {}),
       ...(opt.approval ? { approvalPolicy: opt.approval } : {}),
       ...(cfg ? { config: cfg } : {}) });
-    thread = r.thread;
+    sessionId = r.thread?.id;
   }
-  sessionId = thread?.id ?? sessionId;
   if (sessionId) emit({ type: 'init', session_id: sessionId });
-  await call('turn/start', {
-    threadId: sessionId,
-    input: [{ type: 'text', text: opt.prompt }],
-    ...(opt.model ? { model: opt.model } : {}),
-    ...(opt.effort ? { effort: opt.effort } : {}),
-  });
-  // Backstop for a wedged server — the host kill is the real bound.
-  setTimeout(() => done('error', 'turn 超时未结束'), 30 * 60 * 1000).unref();
+  if (!sessionId) done('error', 'thread/start 未返回会话 id');
+
+  const clientId = randomUUID();
+  try {
+    await call('thread/queue/add', {
+      threadId: sessionId,
+      clientUserMessageId: clientId,
+      input: [{ type: 'text', text: opt.prompt }] });
+  } catch (e) {
+    // Protocol queue unavailable on this build — try the queue CLI.
+    try { await cliQueue(); }
+    catch (e2) {
+      if (lockish(e2?.message) || lockish(e?.message)) {
+        done('locked',
+          '这条会话正在 Codex 桌面版里打开——桌面会话同一时间只能有一端写入。'
+          + '请在桌面关闭它再发，或直接在桌面里继续聊。');
+      }
+      done('error', `入队失败：${e2?.message ?? e?.message ?? '未知错误'}`);
+    }
+  }
+
+  emit({ type: 'queued' });
+  wake();
+  // A re-wake covers the cold-launch delivery race — but ONLY while no
+  // turn has appeared: waking mid-turn interrupts the running turn.
+  const rewakes = [setTimeout(wake, 5000), setTimeout(wake, 15000)];
+  const stopRewakes = () => rewakes.forEach(clearTimeout);
+
+  // Poll shared store until the desktop picks up our queued message and runs
+  // it: a turn appears whose userMessage carries our clientId.
+  const deadline = Date.now() + QUEUE_TIMEOUT_MS;
+  const streamed = new Map(); // itemId -> chars emitted
+  let lastAgent = '';
+  let terminalAt = 0;
+  while (Date.now() < deadline) {
+    let turns;
+    try {
+      const r = await call('thread/turns/list', { threadId: sessionId });
+      turns = r.data;
+    } catch { /* transient — keep polling */ }
+    const turn = findTurn(turns, clientId);
+    if (turn) {
+      stopRewakes();
+      for (const it of turn.items ?? []) {
+        if (it.type === 'agentMessage' && typeof it.text === 'string') {
+          const seen = streamed.get(it.id) ?? 0;
+          if (it.text.length > seen) {
+            const piece = it.text.slice(seen);
+            streamed.set(it.id, it.text.length);
+            lastAgent = it.text;
+            emit({ type: 'delta', text: piece });
+          }
+        }
+      }
+      if (turn.status === 'completed') done('success', lastAgent);
+      if (turn.status === 'failed' || turn.status === 'interrupted' || turn.status === 'cancelled') {
+        // May be transient — the app re-consumes an interrupted queue turn.
+        // Give it a grace window before declaring the turn dead.
+        if (!terminalAt) terminalAt = Date.now();
+        else if (Date.now() - terminalAt > 20000) {
+          done('error', turn.error?.message
+            ?? `桌面版回合${turn.status === 'failed' ? '失败' : '被中断'}`);
+        }
+      } else terminalAt = 0;
+    }
+    await new Promise((r) => setTimeout(r, POLL_MS));
+  }
+  done('queued',
+    '消息已排到 Codex 桌面版队列——桌面版空闲或下次打开时会自动处理。');
 };
 
 run().catch((e) => {

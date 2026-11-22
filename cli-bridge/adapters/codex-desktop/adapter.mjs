@@ -5,8 +5,10 @@
 // lists exactly once) and runs turns through `codex app-server` — the same
 // engine the app itself uses. Threads started there register
 // source:'vscode', so phone-spawned sessions appear in the app's recents
-// natively; turns stream item/agentMessage/delta token chunks. Resuming a
-// thread the app holds open fails 'locked' (single-writer rule). The
+// natively. Dispatches never hold the writer themselves: the message is
+// enqueued (thread/queue/add) and the running app is woken via
+// codex://threads/wake/<id> — the DESKTOP consumes the turn in place, in
+// the background, so app-open sessions queue instead of locking. The
 // desktop product is its own agent, not an alias of the codex CLI engine.
 import { homedir } from 'node:os';
 import { existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
@@ -225,9 +227,9 @@ export default {
   supported: () => true,
   // Turns run through app-server-turn.mjs: `codex app-server` speaks
   // JSON-RPC on stdin, which the host's spawn model (argv in, JSONL out,
-  // stdin ignored) cannot drive. Threads created there register as
-  // source:'vscode' — visible in the Codex app's recents under the cwd's
-  // workspace — versus the old `exec` path whose threads the app filters.
+  // stdin ignored) cannot drive. Threads register source:'vscode' —
+  // visible in the Codex app's recents after its next list refresh —
+  // and each dispatch is queued to the running app via the wake deeplink.
   spawn: {
     bin: process.execPath,
     argv: (instruction, sessionId, task, ctx) => {
@@ -250,12 +252,18 @@ export default {
         ...(task?.effort ? ['--effort', task.effort] : []),
       ];
     },
-    /** app-server-turn rows: init carries session_id; deltas grow one live
-     * row; result carries the verdict ('locked' = Codex app holds the
-     * thread's single writer — the session is open there). */
+    /** app-server-turn rows: init carries session_id; 'queued' means the
+     * message was handed to the running app via codex://threads/wake;
+     * deltas grow one live row; result carries the verdict
+     * ('queued' = desktop never consumed it in time — the queue entry
+     * persists and the app drains it on next wake). */
     onEvent: (row, task, addMessage) => {
       if (row.type === 'init' && typeof row.session_id === 'string') {
         task.nativeSessionId = row.session_id;
+      }
+      if (row.type === 'queued') {
+        addMessage('assistant', '已交给 Codex 桌面版处理…');
+        return null;
       }
       if (row.type === 'delta' && typeof row.text === 'string' && row.text) {
         growLive(task, row.text);
@@ -265,6 +273,10 @@ export default {
         sealLive(task);
         if (typeof row.session_id === 'string') task.nativeSessionId = row.session_id;
         if (typeof row.result === 'string' && row.result.trim()) task.output = row.result;
+        if (row.subtype === 'queued') {
+          addMessage('assistant', row.result || '消息已排到 Codex 桌面版队列——打开桌面版后会自动处理。');
+          return 'COMPLETED';
+        }
         if (row.subtype === 'locked') {
           addMessage('assistant', row.result || '这条会话正在 Codex 桌面版里打开，无法从手机写入。', 'FAILED');
           return 'FAILED';
