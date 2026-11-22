@@ -1073,7 +1073,7 @@ const winLiveCliProcesses = () => {
   }
   return out;
 };
-const liveCliProcesses = () => {
+const liveCliProcesses = (includeOneShots = false) => {
   if (process.platform === 'win32') return winLiveCliProcesses();
   let rows = '';
   try { rows = execFileSync('ps', ['-axo', 'pid=,args='], { encoding: 'utf8' }); }
@@ -1090,7 +1090,8 @@ const liveCliProcesses = () => {
     const m = line.trim().match(/^(\d+)\s+(.+)$/);
     if (!m) continue;
     const args = m[2];
-    const proc = LIVE_PROCS.find(e => e.posix.test(args) && !(e.exclude?.test(args)));
+    const proc = LIVE_PROCS.find(e => e.posix.test(args)
+      && (includeOneShots || !(e.exclude?.test(args))));
     if (!proc) continue;
     const engine = proc.engine;
     // Resumed sessions carry their id on the command line (--resume=, claude's
@@ -1103,10 +1104,36 @@ const liveCliProcesses = () => {
       const lsof = execFileSync('lsof', ['-a', '-p', m[1], '-d', 'cwd', '-Fn'], { encoding: 'utf8' });
       cwd = (lsof.match(/^n(.+)$/m) ?? [])[1] ?? '';
     } catch { /* process may exit mid-scan */ }
-    out.push({ pid: Number(m[1]), engine, cwd, sessionId,
+    out.push({ pid: Number(m[1]), engine, cwd, sessionId, args,
       stopped: (stats.get(Number(m[1])) ?? '').includes('T') });
   }
   return out;
+};
+
+/** Pids that are this host's descendants — spawned one-shots (`claude -p`,
+ * `codex exec`) share the vendor argv shape with external invocations, so
+ * argv alone cannot tell an outside writer from our own child. Walking the
+ * ppid chain back to our pid marks what we own, including grandchildren
+ * (node wrapper → vendor binary). */
+const ownDescendants = () => {
+  const ppid = new Map();
+  try {
+    for (const line of execFileSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' }).split('\n')) {
+      const m = line.trim().match(/^(\d+)\s+(\d+)/);
+      if (m) ppid.set(Number(m[1]), Number(m[2]));
+    }
+  } catch { return new Set(); }
+  const mine = new Set();
+  for (const pid of ppid.keys()) {
+    let p = pid;
+    for (let hops = 0; hops < 16; hops++) {
+      const parent = ppid.get(p) ?? 0;
+      if (parent === process.pid) { mine.add(pid); break; }
+      if (parent <= 1) break;
+      p = parent;
+    }
+  }
+  return mine;
 };
 
 /** Which live process owns a discovered session — the same rule the history
@@ -1114,9 +1141,8 @@ const liveCliProcesses = () => {
  * process claims only the newest session file in its cwd. Session commands
  * signal only through this mapping so a button can never hit a stranger's
  * process. */
-const sessionOwner = (id, cwd) => {
-  const owners = liveCliProcesses().filter(p => p.engine === ENGINE);
-  const exact = owners.find(o => o.sessionId === id);
+const claimFor = (id, cwd, owners) => {
+  const exact = owners.find(o => o.sessionId === id || (o.args ?? '').includes(id));
   if (exact) return exact;
   if (!cwd) return null;
   const anon = owners.find(o => !o.sessionId && o.cwd === cwd);
@@ -1129,6 +1155,17 @@ const sessionOwner = (id, cwd) => {
     catch { /* unreadable during scan */ }
   }
   return null;
+};
+const sessionOwner = (id, cwd) => claimFor(id, cwd, liveCliProcesses().filter(p => p.engine === ENGINE));
+// One-shot invocations (claude -p / codex exec resume) are excluded from the
+// live badge because argv is indistinguishable from our own spawn — but for
+// file-write safety they matter exactly as much: an outside exec turn and an
+// interactive TUI both write the session. Descendants of this host are our
+// own spawned turns, never external owners.
+const externalSessionOwner = (id, cwd) => {
+  if (process.platform === 'win32') return sessionOwner(id, cwd);
+  const mine = ownDescendants();
+  return claimFor(id, cwd, liveCliProcesses(true).filter(p => p.engine === ENGINE && !mine.has(p.pid)));
 };
 
 // Adapters register into ENGINES/STORES/LIVE_PROCS before any command path
@@ -2949,8 +2986,14 @@ const routes = async (method, seg, taskId, body, query, req) => {
       }
       return receipt(prior);
     }
-    if (sharedSession && adoptId && Object.values(ledger.tasks).some(t => t.nativeSessionId === adoptId
-        && (live.has(t.taskId) || t.quiescent !== true))) fail('SHARED_SESSION_BUSY', 409);
+    if (adoptId && (Object.values(ledger.tasks).some(t => t.nativeSessionId === adoptId
+        && (live.has(t.taskId) || t.quiescent !== true))
+        // An external CLI process mid-turn on this session file is the same
+        // hazard as a live worker task — vendor rollout files are single-
+        // writer, and the spawned resume would race or die (codex exits 1).
+        || externalSessionOwner(adoptId, adoption?.cwd ?? null) !== null)) {
+      fail('SHARED_SESSION_BUSY', 409);
+    }
     // Spawn-bound materials: a launch turn may carry attachments — the
     // upload must be SEALED and unpinned or pinned to this project (the
     // taskId being launched does not exist yet, so task pins cannot match).
