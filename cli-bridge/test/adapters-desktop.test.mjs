@@ -1,0 +1,275 @@
+// Desktop-engine adapter tests: claims partitioning over shared vendor
+// stores, adapter store readers, spawn argv/onEvent shapes, and the devin
+// ACP turn wrapper driven against a fixture acp process.
+// Run: node --test cli-bridge/test/adapters-desktop.test.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createServer } from 'node:net';
+
+const ROOT = dirname(fileURLToPath(import.meta.url));
+const HOST = join(ROOT, '..', 'host.mjs');
+const ADAPTERS = join(ROOT, '..', 'adapters');
+const TOKEN = 'cli-bridge-test-token-0123456789abcdef';
+const TERMINAL = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED']);
+
+/** Fresh adapter instance bound to a fake HOME (module paths resolve at
+ * import time, so each import gets its own query-keyed module). */
+let seq = 0;
+const loadAdapter = async (id, home) => {
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  return (await import(pathToFileURL(join(ADAPTERS, id, 'adapter.mjs')).href + '?h=' + (++seq))).default;
+};
+
+// ---- fixtures -------------------------------------------------------------
+const CODEX_META = (id, cwd, originator) => JSON.stringify({
+  timestamp: '2026-11-22T00:00:00Z', type: 'session_meta',
+  payload: { id, session_id: id, cwd, originator } });
+const codexRollout = (id, cwd, originator, userText) => [
+  CODEX_META(id, cwd, originator),
+  JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user',
+    content: [{ type: 'input_text', text: userText }] } }),
+  JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'assistant',
+    content: [{ type: 'output_text', text: 'ack ' + userText }] } }),
+].join('\n') + '\n';
+
+const claudeRow = (type, text, entrypoint, cwd) => JSON.stringify({
+  type, entrypoint, cwd, message: { role: type,
+    content: [{ type: 'text', text }] } });
+const claudeTranscript = (id, cwd, entrypoint, userText) => [
+  claudeRow('user', userText, entrypoint, cwd),
+  claudeRow('assistant', 'ack ' + userText, entrypoint, cwd),
+].join('\n') + '\n';
+
+const fakeHome = () => {
+  const home = mkdtempSync(join(tmpdir(), 'cb-home-'));
+  // codex store: one desktop rollout, one CLI rollout
+  const sdir = join(home, '.codex', 'sessions', '2026', '11', '22');
+  mkdirSync(sdir, { recursive: true });
+  writeFileSync(join(sdir, 'rollout-2026-11-22T00-00-00-aaaaaaaa-0000-4000-8000-000000000001.jsonl'),
+    codexRollout('aaaaaaaa-0000-4000-8000-000000000001', '/w/desk', 'Codex Desktop', 'desktop first'));
+  writeFileSync(join(sdir, 'rollout-2026-11-22T00-00-01-bbbbbbbb-0000-4000-8000-000000000002.jsonl'),
+    codexRollout('bbbbbbbb-0000-4000-8000-000000000002', '/w/cli', 'codex_exec', 'cli first'));
+  // claude store: one desktop transcript, one CLI transcript
+  const pdir = join(home, '.claude', 'projects', '-w');
+  mkdirSync(pdir, { recursive: true });
+  writeFileSync(join(pdir, 'cccccccc-0000-4000-8000-000000000003.jsonl'),
+    claudeTranscript('cccccccc-0000-4000-8000-000000000003', '/w/desk', 'claude-desktop-3p', 'app first'));
+  writeFileSync(join(pdir, 'dddddddd-0000-4000-8000-000000000004.jsonl'),
+    claudeTranscript('dddddddd-0000-4000-8000-000000000004', '/w/cli', 'cli', 'shell first'));
+  // Claude.app metadata for the desktop transcript
+  const mdir = join(home, 'Library', 'Application Support', 'Claude-3p',
+    'claude-code-sessions', 'env1', 'proj1');
+  mkdirSync(mdir, { recursive: true });
+  writeFileSync(join(mdir, 'local_meta1.json'), JSON.stringify({
+    cliSessionId: 'cccccccc-0000-4000-8000-000000000003',
+    title: 'App 会话标题', cwd: '/w/desk', lastActivityAt: 1795400000000 }));
+  return home;
+};
+
+// ---- adapter-level tests ----------------------------------------------------
+
+test('codex-desktop claims only Codex Desktop rollouts', async () => {
+  const home = fakeHome();
+  const ad = await loadAdapter('codex-desktop', home);
+  assert.equal(ad.claims.engine, 'codex');
+  assert.ok(ad.claims.test(CODEX_META('x', '/w', 'Codex Desktop')));
+  assert.ok(!ad.claims.test(CODEX_META('x', '/w', 'codex_exec')));
+
+  const list = ad.store.sessions({});
+  assert.equal(list.length, 1);
+  assert.equal(list[0].id, 'aaaaaaaa-0000-4000-8000-000000000001');
+  assert.equal(list[0].cwd, '/w/desk');
+  assert.equal(list[0].title, 'desktop first');
+
+  const t = ad.store.transcript('aaaaaaaa-0000-4000-8000-000000000001');
+  assert.deepEqual(t, [
+    { role: 'user', text: 'desktop first' },
+    { role: 'assistant', text: 'ack desktop first' },
+  ]);
+  assert.equal(ad.store.transcript('bbbbbbbb-0000-4000-8000-000000000002'), null);
+  assert.equal(ad.store.row('bbbbbbbb-0000-4000-8000-000000000002'), undefined);
+});
+
+test('codex-desktop spawn argv: exec new + exec resume', async () => {
+  const ad = await loadAdapter('codex-desktop', fakeHome());
+  const fresh = ad.spawn.argv('do it', null, { taskId: 't1' }, { projectDir: '/p', model: '', skip: '' });
+  assert.equal(fresh[0], 'exec');
+  assert.ok(fresh.includes('-C') && fresh.includes('/p'));
+  const cont = ad.spawn.argv('more', 'SID-9', { taskId: 't1' }, { projectDir: '/p', model: '', skip: '' });
+  assert.deepEqual(cont.slice(0, 4), ['exec', 'resume', 'SID-9', 'more']);
+  assert.ok(cont.includes('--json'));
+});
+
+test('claude-desktop lists app metadata + claims marked transcripts', async () => {
+  const home = fakeHome();
+  const ad = await loadAdapter('claude-desktop', home);
+  assert.equal(ad.claims.engine, 'claude');
+  assert.ok(ad.claims.test(claudeRow('user', 'hi', 'claude-desktop-3p', '/w')));
+  assert.ok(!ad.claims.test(claudeRow('user', 'hi', 'cli', '/w')));
+
+  const list = ad.store.sessions({});
+  assert.equal(list.length, 1);
+  assert.equal(list[0].id, 'cccccccc-0000-4000-8000-000000000003');
+  assert.equal(list[0].title, 'App 会话标题');
+  assert.equal(list[0].cwd, '/w/desk');
+
+  const t = ad.store.transcript('cccccccc-0000-4000-8000-000000000003');
+  assert.deepEqual(t, [
+    { role: 'user', text: 'app first' },
+    { role: 'assistant', text: 'ack app first' },
+  ]);
+  assert.equal(ad.store.transcript('dddddddd-0000-4000-8000-000000000004'), null);
+});
+
+test('claude-desktop spawn argv: -p stream-json + --resume', async () => {
+  const ad = await loadAdapter('claude-desktop', fakeHome());
+  const fresh = ad.spawn.argv('go', null, {}, { model: '', skip: '' });
+  assert.deepEqual(fresh.slice(0, 2), ['-p', 'go']);
+  assert.ok(fresh.includes('stream-json'));
+  const cont = ad.spawn.argv('go2', 'SID-3', {}, { model: '', skip: '' });
+  assert.ok(cont.includes('--resume') && cont.includes('SID-3'));
+});
+
+// ---- devin acp-turn wrapper -------------------------------------------------
+
+const FAKE_DEVIN = join(ROOT, process.platform === 'win32' ? 'fixture-devin.cmd' : 'fixture-devin.mjs');
+const runAcpTurn = (env = {}, argv = []) => new Promise((resolve) => {
+  const rows = [];
+  const child = spawn(process.execPath,
+    [join(ADAPTERS, 'devin', 'acp-turn.mjs'), '--devin', FAKE_DEVIN, ...argv],
+    { env: { ...process.env, ...env }, cwd: tmpdir() });
+  child.stdout.on('data', (d) => {
+    for (const line of d.toString().split('\n')) {
+      if (line.trim()) { try { rows.push(JSON.parse(line)); } catch {} }
+    }
+  });
+  child.on('close', () => resolve(rows));
+});
+
+test('devin acp-turn: session/load + prompt streams deltas and result', async () => {
+  const rows = await runAcpTurn({}, ['--session', 'festive-x', '--prompt', 'hello']);
+  const init = rows.find(r => r.type === 'init');
+  assert.equal(init?.session_id, 'festive-x');
+  const deltas = rows.filter(r => r.type === 'delta').map(r => r.text).join('');
+  assert.equal(deltas, 'DEVIN-FIXTURE-OK');
+  const result = rows.find(r => r.type === 'result');
+  assert.equal(result?.subtype, 'success');
+  assert.equal(result?.result, 'DEVIN-FIXTURE-OK');
+  assert.equal(result?.session_id, 'festive-x');
+});
+
+test('devin acp-turn: session/new when no session id', async () => {
+  const rows = await runAcpTurn({}, ['--prompt', 'hello']);
+  assert.equal(rows.find(r => r.type === 'init')?.session_id, 'fixture-new-sid');
+  assert.equal(rows.find(r => r.type === 'result')?.subtype, 'success');
+});
+
+test('devin acp-turn: locked session reports an honest error row', async () => {
+  const rows = await runAcpTurn({ FIXTURE_DEVIN_LOCK: '1' },
+    ['--session', 'busy-sid', '--prompt', 'hello']);
+  const result = rows.find(r => r.type === 'result');
+  assert.equal(result?.subtype, 'error');
+  assert.match(result?.result ?? '', /锁定|locked/i);
+});
+
+test('devin adapter spawn argv targets the acp-turn wrapper', async () => {
+  const ad = await loadAdapter('devin', fakeHome());
+  assert.equal(ad.manifest.kind, 'both');
+  const argv = ad.spawn.argv('hi there', 'sid-1', {}, {});
+  assert.ok(argv[0].endsWith('acp-turn.mjs'));
+  assert.deepEqual(argv.slice(-2), ['--prompt', 'hi there']);
+  assert.ok(argv.includes('--session') && argv.includes('sid-1'));
+
+  const task = { publicMessages: [] };
+  ad.spawn.onEvent({ type: 'init', session_id: 's9' }, task, () => {});
+  assert.equal(task.nativeSessionId, 's9');
+  const collected = [];
+  const add = (role, text) => collected.push({ role, text });
+  ad.spawn.onEvent({ type: 'delta', text: 'pa' }, task, add);
+  ad.spawn.onEvent({ type: 'delta', text: 'rt' }, task, add);
+  assert.equal(collected.length, 0); // deltas grow the live row, not new rows
+  assert.equal(task.publicMessages.at(-1).text, 'part');
+  const verdict = ad.spawn.onEvent({ type: 'result', subtype: 'success', result: 'part', session_id: 's9' }, task, add);
+  assert.equal(verdict, 'SUCCEEDED');
+  assert.equal(task.output, 'part');
+  assert.equal(task.publicMessages.at(-1).textComplete, true);
+});
+
+// ---- bridge-level partitioning ----------------------------------------------
+
+const freePort = async () => {
+  const s = createServer();
+  await new Promise((r) => s.listen(0, '127.0.0.1', r));
+  const port = s.address().port;
+  await new Promise((r) => s.close(r));
+  return port;
+};
+const wait = async (fn, n = 400, gap = 25) => {
+  let last;
+  for (let i = 0; i < n; i++) {
+    try { const v = await fn(); if (v) return v; } catch (e) { last = e; }
+    await new Promise((r) => setTimeout(r, gap));
+  }
+  throw last ?? new Error('WAIT_TIMEOUT');
+};
+
+async function serve(engine, home) {
+  const state = mkdtempSync(join(tmpdir(), 'cb-state-'));
+  const project = mkdtempSync(join(tmpdir(), 'cb-project-'));
+  const port = await freePort();
+  const child = spawn(process.execPath, [HOST, 'serve',
+    '--engine', engine, '--state', state, '--port', String(port),
+    '--project', project], {
+    env: { ...process.env, WORKER_LOCAL_TOKEN: TOKEN, HOME: home, USERPROFILE: home },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.on('data', (d) => { stderr += d; });
+  const call = async (path) => {
+    const r = await fetch(`http://127.0.0.1:${port}${path}`,
+      { headers: { authorization: 'Bearer ' + TOKEN } });
+    return { status: r.status, body: await r.json().catch(() => null) };
+  };
+  await wait(async () => (await call('/local/v1/identity')).status === 200)
+    .catch((e) => { child.kill('SIGKILL'); throw new Error(`${engine} bridge did not start: ${stderr}\n${e}`); });
+  return { call, child, kill: () => { try { child.kill('SIGKILL'); } catch {} } };
+}
+
+test('bridge history partitions shared codex/claude stores via claims', async () => {
+  const home = fakeHome();
+  const codex = await serve('codex', home);
+  const codexDesk = await serve('codex-desktop', home);
+  const claude = await serve('claude', home);
+  const claudeDesk = await serve('claude-desktop', home);
+  try {
+    const c = await codex.call('/local/v1/history?limit=50');
+    assert.equal(c.status, 200);
+    assert.deepEqual(c.body.items.map(i => i.id),
+      ['bbbbbbbb-0000-4000-8000-000000000002']);
+    const cd = await codexDesk.call('/local/v1/history?limit=50');
+    assert.deepEqual(cd.body.items.map(i => i.id),
+      ['aaaaaaaa-0000-4000-8000-000000000001']);
+    const cl = await claude.call('/local/v1/history?limit=50');
+    assert.deepEqual(cl.body.items.map(i => i.id),
+      ['dddddddd-0000-4000-8000-000000000004']);
+    const cld = await claudeDesk.call('/local/v1/history?limit=50');
+    assert.equal(cld.body.items.length, 1);
+    assert.equal(cld.body.items[0].id, 'cccccccc-0000-4000-8000-000000000003');
+    assert.equal(cld.body.items[0].title, 'App 会话标题');
+
+    // A claimed session is not readable or adoptable on the sharer engine.
+    const tx = await codex.call('/local/v1/history/sessions/aaaaaaaa-0000-4000-8000-000000000001?engine=codex');
+    assert.equal(tx.status, 404);
+    const tx2 = await codexDesk.call('/local/v1/history/sessions/aaaaaaaa-0000-4000-8000-000000000001?engine=codex-desktop');
+    assert.equal(tx2.status, 200);
+    assert.equal(tx2.body.items.length, 2);
+  } finally {
+    codex.kill(); codexDesk.kill(); claude.kill(); claudeDesk.kill();
+  }
+});

@@ -1,0 +1,291 @@
+// worker-adapter/1 — claude-desktop adapter: Claude.app's Code surface keeps
+// per-session metadata under "Application Support/Claude*/claude-code-
+// sessions/<env>/<project>/local_*.json" while the actual transcript lands
+// in the standard CLI store ~/.claude/projects keyed by cliSessionId. This
+// adapter claims those transcripts out of the claude engine's surface and
+// runs turns through `claude --resume` — the desktop product is its own
+// agent, not an alias of the claude CLI engine.
+//
+// Sessions WE spawn write entrypoint:"cli" transcripts like any headless
+// claude turn — they are ledger-owned and surface under the `claude`
+// engine's listing with the usual 'phone' badge, exactly like sessions a
+// phone-launched claude turn creates today.
+import { homedir } from 'node:os';
+import { existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
+import { join, basename } from 'node:path';
+
+const PROJECTS = join(homedir(), '.claude', 'projects');
+const META_ROOTS = [
+  join(homedir(), 'Library', 'Application Support', 'Claude-3p', 'claude-code-sessions'),
+  join(homedir(), 'Library', 'Application Support', 'Claude', 'claude-code-sessions'),
+  ...(process.env.APPDATA
+    ? [join(process.env.APPDATA, 'Claude-3p', 'claude-code-sessions'),
+       join(process.env.APPDATA, 'Claude', 'claude-code-sessions')]
+    : []),
+];
+// Transcripts the desktop app wrote carry entrypoint:"claude-desktop*" —
+// the same marker the host's claude listing uses for its desktop badge.
+const isDesktop = (data) => /"entrypoint"\s*:\s*"claude-desktop/.test(data.slice(0, 65536));
+
+const metaFiles = () => {
+  const out = [];
+  for (const root of META_ROOTS) {
+    const walk = (dir, depth) => {
+      if (depth > 4) return;
+      let items; try { items = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      for (const it of items) {
+        const p = join(dir, it.name);
+        if (it.isDirectory()) walk(p, depth + 1);
+        else if (/^local_.*\.json$/.test(it.name)) out.push(p);
+      }
+    };
+    if (existsSync(root)) walk(root, 0);
+  }
+  return out;
+};
+
+const transcripts = () => {
+  const out = [];
+  const walk = (dir, depth) => {
+    if (depth > 2) return;
+    let items; try { items = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const it of items) {
+      const p = join(dir, it.name);
+      if (it.isDirectory()) walk(p, depth + 1);
+      else if (/^[0-9a-f-]{36}\.jsonl$/.test(it.name)) out.push(p);
+    }
+  };
+  if (existsSync(PROJECTS)) walk(PROJECTS, 0);
+  return out;
+};
+
+const transcriptFile = (id) => transcripts().find(f => basename(f, '.jsonl') === id);
+
+const firstUserText = (data) => {
+  for (const line of data.split('\n')) {
+    if (!line.trim()) continue;
+    let row; try { row = JSON.parse(line); } catch { continue; }
+    if (row?.type !== 'user' || row.isSidechain) continue;
+    const c = row.message?.content;
+    const text = (typeof c === 'string' ? [c] : (c ?? [])
+      .filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text))
+      .join('\n').trim();
+    if (text && !text.startsWith('<') && !text.startsWith('# AGENTS.md')) return text;
+  }
+  return '';
+};
+
+const sessions = ({ id, limit, before } = {}) => {
+  const rows = new Map(); // cliSessionId -> record
+  for (const file of metaFiles()) {
+    let m;
+    try { m = JSON.parse(readFileSync(file, 'utf8')); } catch { continue; }
+    const sid = typeof m?.cliSessionId === 'string' ? m.cliSessionId : '';
+    if (!sid || m.isArchived === true) continue;
+    if (id !== undefined && sid !== id) continue;
+    const at = Number(m.lastActivityAt ?? m.createdAt ?? 0);
+    if (!rows.has(sid) || (rows.get(sid).rawAt ?? 0) < at) {
+      rows.set(sid, {
+        id: sid,
+        title: String(m.title ?? '').slice(0, 512),
+        cwd: String(m.cwd ?? m.originCwd ?? ''),
+        at: at ? new Date(at).toISOString() : '',
+        rawAt: at,
+      });
+    }
+  }
+  // Fallback: a desktop transcript the app's metadata no longer lists still
+  // belongs to this engine (the claim already pulled it out of `claude`).
+  for (const file of transcripts()) {
+    const sid = basename(file, '.jsonl');
+    if (rows.has(sid) || (id !== undefined && sid !== id)) continue;
+    try {
+      const stat = lstatSync(file);
+      if (!stat.isFile()) continue;
+      const data = readFileSync(file, 'utf8');
+      if (!isDesktop(data)) continue;
+      let cwd = '';
+      for (const line of data.split('\n')) {
+        try { const r = JSON.parse(line); if (typeof r?.cwd === 'string' && r.cwd) { cwd = r.cwd; break; } } catch { /* partial row */ }
+      }
+      rows.set(sid, {
+        id: sid, title: firstUserText(data).slice(0, 80), cwd,
+        at: stat.mtime.toISOString(), rawAt: stat.mtimeMs,
+      });
+    } catch { /* Unreadable transcript. */ }
+  }
+  let out = [...rows.values()];
+  if (before) out = out.filter(r =>
+    r.rawAt < before.at || (r.rawAt === before.at && r.id > before.id));
+  out.sort((a, b) => b.rawAt - a.rawAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  if (limit !== undefined) out = out.slice(0, limit);
+  if (!id) for (const r of out) if (!r.title) {
+    try { r.title = firstUserText(readFileSync(transcriptFile(r.id) ?? '', 'utf8')).slice(0, 80); }
+    catch { /* Title stays empty. */ }
+  }
+  return out;
+};
+
+const transcript = (id) => {
+  const file = transcriptFile(id);
+  if (!file) return null;
+  try {
+    const body = readFileSync(file, 'utf8');
+    // Not ours: the claude CLI engine owns unmarked transcripts — answering
+    // here would shadow it on a bridge that only claims desktop files.
+    if (!isDesktop(body)) return null;
+    const out = [];
+    for (const line of body.split('\n')) {
+      if (!line.trim()) continue;
+      let row; try { row = JSON.parse(line); } catch { continue; }
+      if ((row?.type !== 'user' && row?.type !== 'assistant') || row.isSidechain) continue;
+      const c = row.message?.content;
+      const text = (typeof c === 'string' ? [c] : (c ?? [])
+        .filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text))
+        .join('\n').trim();
+      if (text && !text.startsWith('<')) out.push({ role: row.type, text });
+    }
+    return out;
+  } catch { return null; }
+};
+
+// ---- phone-permission hook (session injection under this engine's key) ---
+const HOOK_DIR = join(homedir(), '.agent-gateway', 'hooks');
+const STAGED_HOOK = join(HOOK_DIR, 'agent_pre_tool.py');
+const hookIntent = () => {
+  try {
+    return JSON.parse(readFileSync(
+      join(homedir(), '.agent-gateway', 'agent-hooks.json'), 'utf8'))?.['claude-desktop'] ?? null;
+  } catch { return null; }
+};
+const globalEntryPresent = () => {
+  try { return readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8').includes('agent_pre_tool.py'); }
+  catch { return false; }
+};
+const sessionHook = () => {
+  const rec = hookIntent();
+  if (rec?.enabled !== true || !existsSync(STAGED_HOOK) || globalEntryPresent()) return null;
+  return {
+    command: typeof rec.command === 'string' && rec.command
+      ? rec.command : `python3 ${STAGED_HOOK} claude-desktop`,
+    events: Array.isArray(rec.events) && rec.events.length ? rec.events : ['PreToolUse'],
+    timeout: typeof rec.timeout === 'number' && rec.timeout > 0 ? rec.timeout : 360,
+  };
+};
+const hookPayloadFile = (inj) => {
+  const hooks = {};
+  for (const ev of inj.events) {
+    hooks[ev] = [{ matcher: '*',
+      hooks: [{ type: 'command', command: inj.command, timeout: inj.timeout }] }];
+  }
+  const body = JSON.stringify({ hooks }, null, 2) + '\n';
+  const file = join(HOOK_DIR, 'session-claude-desktop.json');
+  try {
+    mkdirSync(HOOK_DIR, { recursive: true });
+    if (!existsSync(file) || readFileSync(file, 'utf8') !== body) {
+      const tmp = file + '.tmp';
+      writeFileSync(tmp, body);
+      renameSync(tmp, file);
+    }
+  } catch { return null; }
+  return file;
+};
+
+// growLive/sealLive mirror the host's streaming-row convention so token
+// deltas render as one in-progress assistant row on the phone.
+const msgId = () => 'msg-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+const growLive = (task, delta) => {
+  const m = task.publicMessages?.[task.publicMessages.length - 1];
+  if (m && m.role === 'assistant' && m.textComplete === false) {
+    m.text += delta; m.updatedAt = new Date().toISOString(); return;
+  }
+  const at = new Date().toISOString();
+  task.publicMessages.push({
+    messageId: msgId(), sequence: String(task.publicMessages.length + 1), revision: '0',
+    role: 'assistant', text: delta, textTruncated: false,
+    status: 'IN_PROGRESS', occurredAt: at, updatedAt: at, textComplete: false,
+  });
+};
+const sealLive = (task, finalText) => {
+  const m = task.publicMessages?.[task.publicMessages.length - 1];
+  if (!m || m.role !== 'assistant' || m.textComplete !== false) return false;
+  if (typeof finalText === 'string' && finalText.trim()) m.text = finalText;
+  m.textComplete = true; m.status = 'COMPLETED'; m.updatedAt = new Date().toISOString();
+  return true;
+};
+
+export default {
+  manifest: {
+    id: 'claude-desktop',
+    kind: 'both',
+    displayName: 'Claude Desktop',
+    detect: {
+      process: {
+        exe: 'Claude',
+        posix: 'Claude\\.app|claude-desktop',
+        excludeArgv: '\\s(-p|login)\\b',
+      },
+      binCandidates: () => [],
+      configDirs: [...META_ROOTS, PROJECTS],
+    },
+  },
+  claims: {
+    engine: 'claude',
+    test: (head) => isDesktop(head),
+  },
+  supported: () => true,
+  spawn: {
+    bin: 'claude',
+    argv: (instruction, sessionId, task, ctx) => {
+      const inj = sessionHook();
+      const injFile = inj && hookPayloadFile(inj);
+      return [
+        '-p', instruction, '--output-format', 'stream-json', '--verbose',
+        '--include-partial-messages',
+        ...(injFile ? ['--settings', injFile] : []),
+        ...(ctx?.skip === 'off' ? [] : ['--dangerously-skip-permissions']),
+        ...(task?.model ?? ctx?.model ? ['--model', task?.model ?? ctx?.model] : []),
+        ...(sessionId ? ['--resume', sessionId] : []),
+      ];
+    },
+    /** stream-json — identical shape to the claude CLI engine's events. */
+    onEvent: (row, task, addMessage) => {
+      if (row.type === 'system' && row.subtype === 'init' && typeof row.session_id === 'string') {
+        task.nativeSessionId = row.session_id;
+      }
+      if (row.type === 'stream_event') {
+        const ev = row.event ?? {};
+        if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta'
+            && typeof ev.delta.text === 'string' && ev.delta.text) {
+          growLive(task, ev.delta.text);
+        }
+        return null;
+      }
+      if (row.type === 'assistant' && row.message && Array.isArray(row.message.content)) {
+        const text = row.message.content
+          .filter(b => b && b.type === 'text' && typeof b.text === 'string')
+          .map(b => b.text).join('\n');
+        if (text.trim() && !sealLive(task, text)) addMessage('assistant', text);
+      }
+      if (row.type === 'result') {
+        if (typeof row.session_id === 'string') task.nativeSessionId = row.session_id;
+        if (typeof row.result === 'string' && row.result.trim()) task.output = row.result;
+        const ok = row.subtype === 'success' && row.is_error !== true;
+        if (!ok) {
+          const raw = String(task.output ?? '').toLowerCase();
+          if (['login expired', 'not logged in', 'please run /login', 'invalid api key',
+               'authentication_failed', 'invalid credentials'].some(k => raw.includes(k))) {
+            addMessage('assistant', '登录态失效：请在这台电脑上重新登录该 CLI（如 /login），然后重发消息。');
+          }
+        }
+        return ok ? 'SUCCEEDED' : 'FAILED';
+      }
+      return null;
+    },
+  },
+  store: {
+    sessions,
+    transcript,
+    row: (id) => sessions({ id, limit: 1 })[0],
+  },
+};
