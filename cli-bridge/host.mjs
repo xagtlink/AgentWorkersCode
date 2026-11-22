@@ -148,6 +148,17 @@ const ourEntryPresent = (settingsPath) => {
   catch { return false; }
 };
 
+/** True only when the file parses AND some hook group's command equals ours —
+ * substring hits on corrupt/dead entries must not count as "installed". */
+const ourLiveEntryPresent = (settingsPath, command) => {
+  try {
+    const hooks = JSON.parse(readFileSync(settingsPath, 'utf8'))?.hooks ?? {};
+    return Object.values(hooks).some(groups => Array.isArray(groups)
+      && groups.some(g => Array.isArray(g?.hooks)
+        && g.hooks.some(h => h?.command === command)));
+  } catch { return false; }
+};
+
 // ---- session hook injection ---------------------------------------------------
 // Bridge-spawned turns carry our hook in their own argv — the engine's global
 // config is never written from here (user files stay untouched). Inject only
@@ -174,12 +185,17 @@ const sessionHook = (engine) => {
   // [hooks.state] slot — can neither double-fire nor veto the phone channel.
   // claude's --settings is a layer that merges: a global entry there runs
   // unconditionally (no silent-disable mechanism exists for it), so inject
-  // only when absent — the phone path stays self-contained either way.
+  // only when absent — the phone path stays self-contained either way. An
+  // entry counts as present only when it carries OUR exact command: a
+  // corrupt file or a dead hand-edited command must not suppress injection
+  // (a second live copy double-asks; a dead channel is worse).
+  const command = typeof rec.command === 'string' && rec.command
+    ? rec.command : `python3 ${STAGED_HOOK} ${engine}`;
   const globalFile = GLOBAL_HOOK_FILE[engine];
-  if (engine !== 'codex' && globalFile && ourEntryPresent(globalFile)) return null;
+  if (engine !== 'codex' && globalFile
+        && ourLiveEntryPresent(globalFile, command)) return null;
   return {
-    command: typeof rec.command === 'string' && rec.command
-      ? rec.command : `python3 ${STAGED_HOOK} ${engine}`,
+    command,
     events: Array.isArray(rec.events) && rec.events.length
       ? rec.events : DEFAULT_HOOK_EVENTS[engine] ?? ['PreToolUse'],
     timeout: typeof rec.timeout === 'number' && rec.timeout > 0

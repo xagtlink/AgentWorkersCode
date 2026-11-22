@@ -437,14 +437,15 @@ test('transcript serves the spawned session live tail and wakes on deltas', asyn
 // Bridge-spawned turns carry our hook in argv/env; the engine's global config
 // is never written by the bridge (user files stay untouched). Stage the same
 // layout install.py produces.
-const stageHooks = (home, engine, { intent = true, global = false } = {}) => {
+const stageHooks = (home, engine, { intent = true, global = false, globalCommand } = {}) => {
   const gw = join(home, '.agent-gateway');
   mkdirSync(join(gw, 'hooks'), { recursive: true });
   writeFileSync(join(gw, 'hooks', 'agent_pre_tool.py'), '#!/usr/bin/env python3\n');
+  const command = `python3 ${join(gw, 'hooks', 'agent_pre_tool.py')} ${engine}`;
   if (intent) {
     const events = { claude: ['PreToolUse'], codex: ['PreToolUse', 'PermissionRequest'], gemini: ['BeforeTool'] };
     writeFileSync(join(gw, 'agent-hooks.json'), JSON.stringify({
-      [engine]: { enabled: true, command: `python3 ${join(gw, 'hooks', 'agent_pre_tool.py')} ${engine}`,
+      [engine]: { enabled: true, command,
                   events: events[engine], timeout: engine === 'gemini' ? 360000 : 360 } }));
   }
   if (global) {
@@ -452,8 +453,10 @@ const stageHooks = (home, engine, { intent = true, global = false } = {}) => {
                    codex: join(home, '.codex', 'hooks.json'),
                    gemini: join(home, '.gemini', 'settings.json') }[engine];
     mkdirSync(dirname(file), { recursive: true });
+    // Dedup keys on the exact registered command — a differently-shaped
+    // entry must not suppress injection.
     writeFileSync(file, JSON.stringify({ hooks: { PreToolUse: [
-      { matcher: '*', hooks: [{ type: 'command', command: 'python3 x/agent_pre_tool.py ' + engine, timeout: 360 }] }] } }));
+      { matcher: '*', hooks: [{ type: 'command', command: globalCommand ?? command, timeout: 360 }] }] } }));
   }
 };
 
@@ -486,6 +489,18 @@ test('claude dedupe: a legacy global entry suppresses injection', async () => {
     // The global file must be byte-identical: the bridge never rewrites it.
     assert.match(readFileSync(join(h.home, '.claude', 'settings.json'), 'utf8'),
       /agent_pre_tool\.py/);
+  } finally { h.close(); }
+});
+
+test('claude broken global: a dead-command entry does not suppress injection', async () => {
+  const h = await serve();
+  try {
+    stageHooks(h.home, 'claude', { global: true, globalCommand: 'python3 /dead/agent_pre_tool.py claude' });
+    const r = await h.launch('inherited turn');
+    assert.equal(r.status, 200, r.text);
+    await h.terminal(r.body.taskId);
+    const argv = h.argvLines()[0];
+    assert.ok(argv.includes('--settings'), 'dead global entry cannot veto the phone channel');
   } finally { h.close(); }
 });
 
