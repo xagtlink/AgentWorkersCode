@@ -1178,6 +1178,41 @@ const externalSessionOwner = (id, cwd) => {
 // dies at thread/resume. Claude's JSONL transcript is append-only.
 const EXCLUSIVE_WRITER_ENGINES = new Set(['codex', 'codex-desktop']);
 
+/** Managed TUIs: Agent Link opens `resume` inside tmux sessions named
+ * `agentlink-<sessionId>` so a phone message can be typed straight into the
+ * running terminal instead of spawning a competing writer. Injection uses a
+ * bracketed paste — vendor TUIs queue it as ordinary user input — so the turn
+ * runs in the TUI and lands in the same session file the phone tails. */
+const managedTuiName = (id) => 'agentlink-' + id;
+const TMUX_CANDIDATES = ['/opt/homebrew/bin/tmux', '/usr/local/bin/tmux'];
+let tmuxBinCache;
+const tmuxBin = () => {
+  if (tmuxBinCache !== undefined) return tmuxBinCache;
+  tmuxBinCache = null;
+  try { execFileSync('tmux', ['-V'], { stdio: 'pipe' }); tmuxBinCache = 'tmux'; }
+  catch {
+    for (const p of TMUX_CANDIDATES) {
+      try { if (existsSync(p)) { tmuxBinCache = p; break; } } catch {}
+    }
+  }
+  return tmuxBinCache;
+};
+const managedTui = (id) => {
+  const tmux = tmuxBin();
+  if (!tmux || !id) return null;
+  const name = managedTuiName(id);
+  try { execFileSync(tmux, ['has-session', '-t', name], { stdio: 'pipe', timeout: 4000 }); return name; }
+  catch { return null; }
+};
+const injectTui = (name, text) => {
+  const tmux = tmuxBin();
+  execFileSync(tmux, ['load-buffer', '-b', 'agentlink-inject', '-'],
+    { input: text, stdio: ['pipe', 'pipe', 'pipe'], timeout: 4000 });
+  execFileSync(tmux, ['paste-buffer', '-d', '-p', '-t', name, '-b', 'agentlink-inject'],
+    { stdio: 'pipe', timeout: 4000 });
+  execFileSync(tmux, ['send-keys', '-t', name, 'Enter'], { stdio: 'pipe', timeout: 4000 });
+};
+
 // Adapters register into ENGINES/STORES/LIVE_PROCS before any command path
 // consults them — a directory scan with no side effects beyond registration.
 await loadAdapters();
@@ -2996,6 +3031,10 @@ const routes = async (method, seg, taskId, body, query, req) => {
       }
       return receipt(prior);
     }
+    // A managed TUI (Agent Link opened this session inside `tmux` as
+    // `agentlink-<id>`) takes the message by typed injection — the running
+    // CLI owns the turn itself, so its writer lock is not a conflict.
+    const tuiTarget = adoptId ? managedTui(adoptId) : null;
     if (adoptId && (Object.values(ledger.tasks).some(t => t.nativeSessionId === adoptId
         && (live.has(t.taskId) || t.quiescent !== true))
         // Single-writer engines (codex thread-store lock) hard-fail a second
@@ -3003,7 +3042,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
         // turn to a dead spawn. Append-only engines (claude JSONL) tolerate
         // concurrent turns: rows interleave and each spawned context is
         // frozen at launch, so an open CLI must NOT block the phone.
-        || (EXCLUSIVE_WRITER_ENGINES.has(ENGINE)
+        || (!tuiTarget && EXCLUSIVE_WRITER_ENGINES.has(ENGINE)
             && externalSessionOwner(adoptId, adoption?.cwd ?? null) !== null))) {
       fail('SHARED_SESSION_BUSY', 409);
     }
@@ -3065,6 +3104,29 @@ const routes = async (method, seg, taskId, body, query, req) => {
     save();
     // Draft tasks skip dispatch entirely — the first follow-up message runs
     // the same path below (adoptContext/materials/tool note all apply then).
+    if (tuiTarget && body.instruction.trim()) {
+      // Managed-TUI delivery: paste the user's text into the running terminal
+      // session; the CLI there owns the turn and writes the shared session
+      // file the transcript routes tail. Materials keep their host paths —
+      // the TUI reads the same filesystem. The [Phone tools] note is omitted
+      // on purpose: this CLI was not spawned with our MCP servers.
+      const typed = mats.length
+        ? `The user attached ${mats.length} file(s) to this message, staged locally — `
+          + `open them with your file tools:\n${mats.map((u) => `- ${u.name} (${u.mediaType}, ${u.sizeBytes} bytes): ${u.path}`).join('\n')}\n\n${body.instruction}`
+        : body.instruction;
+      let delivered = false;
+      try { injectTui(tuiTarget, typed); delivered = true; }
+      catch { /* tmux died between probe and paste — fall through to spawn */ }
+      if (delivered) {
+        addMessage(t, 'user', body.instruction, body.requestKey);
+        t.state = 'SUCCEEDED'; t.launchState = 'SUCCEEDED';
+        t.quiescent = true; t.tuiDelivered = true;
+        t.output = 'Delivered to the open terminal session.';
+        t.updatedAt = now();
+        save();
+        return { ...receipt(ledger.requests[body.requestKey]), taskId: t.taskId, engineId: ENGINE, engineVersion, state: 'ACCEPTED' };
+      }
+    }
     if (body.instruction.trim()) {
       const launched = adoptContext(t, body.instruction);
       // Same injection as /messages: staged files hand the CLI their host
@@ -3309,6 +3371,25 @@ const routes = async (method, seg, taskId, body, query, req) => {
       if (t.draft === true) {
         t.instruction = body.content;
         t.draft = false;
+      }
+      // The session may have been reopened inside a managed TUI — type the
+      // message into that terminal instead of spawning a second writer. No
+      // adoption pack and no [Phone tools] note: the TUI is the same engine's
+      // real CLI (its file IS the context) and lacks our MCP servers.
+      const msgTui = t.nativeSessionId ? managedTui(t.nativeSessionId) : null;
+      if (msgTui) {
+        const typed = mats.length
+          ? `The user attached ${mats.length} file(s) to this message, staged locally — `
+            + `open them with your file tools:\n${mats.map((u) => `- ${u.name} (${u.mediaType}, ${u.sizeBytes} bytes): ${u.path}`).join('\n')}\n\n${body.content}`
+          : body.content;
+        try {
+          injectTui(msgTui, typed);
+          addMessage(t, 'user', body.content, body.requestKey);
+          ledger.requests[body.requestKey].state = 'SUCCEEDED';
+          ledger.requests[body.requestKey].result = { delivered: 'tui' };
+          save();
+          return receipt(ledger.requests[body.requestKey]);
+        } catch { /* tmux died mid-inject — spawn below */ }
       }
       // Cross-engine handoff: the pack goes to the CLI argv; the transcript
       // shows only what the user actually typed.
