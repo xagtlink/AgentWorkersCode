@@ -398,30 +398,29 @@ const ENGINES = {
   },
   codex: {
     argv: (instruction, sessionId, task) => {
-      // Phone posture → danger-full-access: the phone IS the sandbox — every
-      // tool call reaches the PreToolUse hook which asks through the gateway,
-      // and allow/deny is the real decision (a workspace sandbox denies
-      // OS-level before any ask could happen, and a hook answer cannot lift
-      // it). Hook not taken over → stock-ish confinement: a hook that is off
-      // + full-access argv would be silent full access — the worst
-      // combination, so off always means workspace-write here. "On" = intent
-      // says enabled (written by install.py) OR our entry is actually present
-      // (pre-intent installs). --skip-permissions is an explicit CLI override:
-      // 'on' pins 'open', 'off' pins 'workspace'.
+      // Phone posture → workspace-write + on-request: the OS sandbox is the
+      // floor (in-workspace runs silent), and out-of-workspace escalations
+      // surface as PermissionRequest events routed to the phone by our hook.
+      // A dead hook now degrades to workspace confinement instead of the old
+      // shape (danger-full-access gated only by the hook) which failed open —
+      // a disabled-but-present hook slot already proved that path is silent
+      // full access, the worst combination. "Taken over" (intent enabled OR
+      // entry present) still decides the no-launch-pick default; only 'open'
+      // runs truly sandbox-free. --skip-permissions is an explicit CLI
+      // override: 'on' pins 'open', 'off' pins 'workspace'.
       const codexHooks = join(homedir(), '.codex', 'hooks.json');
       const takenOver = hookIntent('codex')?.enabled === true || ourEntryPresent(codexHooks);
-      // Spawned sessions are the phone channel: when our hook is the gate,
-      // always run sandbox-free under it (phone posture). CLI 会话权限 modes
-      // govern owner-run sessions only — they no longer reach this spawn.
-      // A launch-picked accessMode overrides all of it: the phone composer
-      // pins the session posture explicitly (default 仅限工作区).
+      // Spawned sessions are the phone channel: CLI 会话权限 modes govern
+      // owner-run sessions only — they no longer reach this spawn. A
+      // launch-picked accessMode overrides all of it: the phone composer pins
+      // the session posture explicitly (default 仅限工作区).
       const mode = task?.accessMode === 'open' || task?.accessMode === 'workspace'
             || task?.accessMode === 'phone' ? task.accessMode
         : SKIP === 'on' ? 'open'
         : SKIP === 'off' ? 'workspace'
         : takenOver ? 'phone' : 'workspace';
       healAgentHooks('codex', codexHooks);
-      const sandbox = mode === 'workspace' ? 'workspace-write' : 'danger-full-access';
+      const sandbox = mode === 'open' ? 'danger-full-access' : 'workspace-write';
       return [
         ...(sessionId
           ? ['exec', 'resume', sessionId, instruction, '--json', '--skip-git-repo-check',
