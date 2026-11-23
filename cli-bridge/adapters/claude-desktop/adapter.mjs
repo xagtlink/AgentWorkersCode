@@ -25,7 +25,9 @@ const META_ROOTS = [
 ];
 // Transcripts the desktop app wrote carry entrypoint:"claude-desktop*" —
 // the same marker the host's claude listing uses for its desktop badge.
-const isDesktop = (data) => /"entrypoint"\s*:\s*"claude-desktop/.test(data.slice(0, 65536));
+// Match fileClaimedBy's 256KB head — queue-operation noise can bury the
+// first entrypoint row past 64KB on resumed sessions.
+const isDesktop = (data) => /"entrypoint"\s*:\s*"claude-desktop/.test(data.slice(0, 262144));
 
 const metaFiles = () => {
   const out = [];

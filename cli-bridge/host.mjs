@@ -2719,7 +2719,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
               const custom = JSON.parse(readFileSync(join(dirname(file), basename(file, '.jsonl'), 'custom-title.json'), 'utf8'));
               if (typeof custom?.customTitle === 'string' && custom.customTitle) title = custom.customTitle.slice(0, 512);
             } catch { /* No user title. */ }
-            const desktop = /"entrypoint"\s*:\s*"claude-desktop/.test(data.split('\n', 80).join('\n'));
+            const desktop = /"entrypoint"\s*:\s*"claude-desktop/.test(data.slice(0, 262144));
             const source = phoneIds.has(id) ? 'phone' : desktop ? 'desktop' : 'cli';
             let owner = idOwners.get(id) ?? null;
             if (!owner && cwd && anonByCwd.has(cwd) && !claimedCwds.has(cwd)) {
