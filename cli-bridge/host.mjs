@@ -294,8 +294,15 @@ const resolveBin = (name) => {
     for (const shim of candidates) {
       try {
         const src = readFileSync(shim, 'utf8');
-        const m = src.match(/"%~?dp0%?\\([^"\r\n]+?\.js)"/i);
-        if (m) return { cmd: process.execPath, pre: [join(dirname(shim), m[1])] };
+        const m = src.match(/"%~?dp0%?\\([^"\r\n]+?\.(?:js|exe))"/i);
+        if (m) {
+          const target = join(dirname(shim), m[1]);
+          // .js rides our node runtime; a .exe target spawns the PE binary
+          // directly — routing through cmd.exe /c would split argv on
+          // embedded newlines (multi-line instructions lose their flags).
+          return /\.exe$/i.test(m[1]) ? { cmd: target, pre: [] }
+            : { cmd: process.execPath, pre: [target] };
+        }
         return { cmd: 'cmd.exe', pre: ['/d', '/s', '/c', shim] };
       } catch {}
     }

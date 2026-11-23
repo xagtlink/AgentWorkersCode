@@ -1,24 +1,24 @@
 {
   "adapterVersion": "0.1.0",
-  "version": "codex-cli 0.163.0-alpha.11.2",
+  "version": "codex-cli 0.171.0",
   "schemaVersion": "codex-native-pin/1",
   "platforms": {
     "windows-x86_64": {
-      "executableSha256": "3b4f5aeb66f35273f046e4e2baf0143832286a0dcba9db8e1a26dbcd92c90876",
-      "provenance": "npm @openai/codex 0.163.0-alpha.11.2-win32-x64 vendor binary; byte-identical to github.com/openai/codex release codex-x86_64-pc-windows-msvc.exe; generate-json-schema output reproduces schemaSha256 exactly"
+      "executableSha256": "cefea4ffee1fff04983a99c0dda99944d8b380e891e740a28b32f4b815a6e0b7",
+      "provenance": "npm @openai/codex 0.171.0 vendored @openai/codex-win32-x64 bin/codex.exe; generate-json-schema output reproduces schemaSha256 exactly"
     },
     "macos-arm64": {
-      "executableSha256": "a7aba95ba28ace5b6721ab1494b9a228cbff9fa4afd650bac931c32201e9900d",
-      "provenance": "Official npm @openai/codex 0.163.0-alpha.11.2-darwin-arm64 vendor/aarch64-apple-darwin/bin/codex; tarball sha512 integrity verified against registry metadata; app-server generate-json-schema reproduces schemaSha256 exactly",
-      "packageUrl": "https://registry.npmjs.org/@openai/codex/-/codex-0.163.0-alpha.11.2-darwin-arm64.tgz",
-      "packageIntegrity": "sha512-qArmfaehfiKiaAhrfnWAZa8isQXugnF3zM8slDW8b1KorVUPN+P4soueqiQ3AfGyeI2wyxjFJRUOyOR1pH/Qvg=="
+      "executableSha256": "fc8d77cf7585aded2b9bc487dad29c4ee2f066123e4e76dd3b17653a8322ce42",
+      "provenance": "Official npm @openai/codex 0.171.0-darwin-arm64 vendor/aarch64-apple-darwin/bin/codex; tarball sha512 integrity verified against registry metadata; app-server generate-json-schema reproduces schemaSha256 exactly",
+      "packageUrl": "https://registry.npmjs.org/@openai/codex/-/codex-0.171.0-darwin-arm64.tgz",
+      "packageIntegrity": "sha512-hIYTkRUpuYpkVfTq4cpby0PXqhAVcIgE7f6FoyY1lt2RyARj3GXS1Can/dIYUBItVhXzhb98HYHZNzCX74QRlQ=="
     },
     "linux-x86_64": {
-      "executableSha256": "6158fe2d6aeb4e25764927da8ca475b6af75cb1355b40260ee847a6f389b9611",
-      "provenance": "Official npm @openai/codex 0.163.0-alpha.11.2-linux-x64 vendor binary; registry tarball SHA-512 verified; schema is checked by host init. Linux container qualification is bounded by distribution/native-linux/README.md.",
-      "packageUrl": "https://registry.npmjs.org/@openai/codex/-/codex-0.163.0-alpha.11.2-linux-x64.tgz",
-      "packageIntegrity": "sha512-ajWbw0djoKNtGSxSC0+46aTUdXLPXM6jPJUZ9Mp5RuB2HRLw97w8ZFwhnQqq3LOnK4Epz7r0b13aZhXkyDsGkw=="
+      "executableSha256": "b76a027d6b210f9a8da7aaf321dd235c700f0ef7a794d4a5314b9af6c134f0f0",
+      "provenance": "Official npm @openai/codex 0.171.0-linux-x64 vendor/x86_64-unknown-linux-musl/bin/codex; registry tarball SHA-512 verified; schema is checked by host init. Linux container qualification is bounded by distribution/native-linux/README.md.",
+      "packageUrl": "https://registry.npmjs.org/@openai/codex/-/codex-0.171.0-linux-x64.tgz",
+      "packageIntegrity": "sha512-l66NZkQgdk2C3pbcfULDz42yEUB581MVA6I+Y43Wp4OIqEy73HCdmZ0GTjeAHY2ycuH4N00d9VsLrwT1jxshTw=="
     }
   },
-  "schemaSha256": "408e09849d5d4931992a4227a7f3eb80b15d24901f84aca0562e816634651a82"
+  "schemaSha256": "6207620bfd8e98a03a36330ed5e416b551086b91202f93a3759a937065bf2ca7"
 }
