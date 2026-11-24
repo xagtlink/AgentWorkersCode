@@ -1160,7 +1160,19 @@ const winLiveCliProcesses = () => {
   }
   return out;
 };
+/** Short-TTL memo — the Windows CIM scan costs seconds and every engine's
+ * /history asks for it; live badges tolerate a few seconds of staleness. */
+let liveProcsCache = { at: 0, key: '', rows: [] };
 const liveCliProcesses = (includeOneShots = false) => {
+  const key = String(!!includeOneShots);
+  if (liveProcsCache.key === key && Date.now() - liveProcsCache.at < 8_000) {
+    return liveProcsCache.rows;
+  }
+  const rows = liveCliProcessesUncached(includeOneShots);
+  liveProcsCache = { at: Date.now(), key, rows };
+  return rows;
+};
+const liveCliProcessesUncached = (includeOneShots = false) => {
   if (process.platform === 'win32') return winLiveCliProcesses();
   let rows = '';
   try { rows = execFileSync('ps', ['-axo', 'pid=,args='], { encoding: 'utf8' }); }
@@ -2627,7 +2639,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
     // it out of the transcript. A missing cwd fails the project check.
     if (projectId !== null
         && !inRegisteredProject(file ? sessionCwd(file) : (stored?.cwd ?? ''))) fail('SESSION_NOT_FOUND', 404);
-    let messages = file ? transcriptMessages(file) : STORES[engine].transcript(id);
+    let messages = file ? transcriptMessages(file) : await STORES[engine].transcript(id);
     if (!messages) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
     // A spawned session's delta-grown tail rides outside the numeric file
     // ids — the client echoes its `seq` as liveSeq so it polls only for
@@ -2753,7 +2765,9 @@ const routes = async (method, seg, taskId, body, query, req) => {
       const pageLimit = !paged && STORES[engine] ? 30 : limit;
       const records = [];
       if (STORES[engine]) {
-        const found = STORES[engine].sessions({ before, limit: needle ? undefined : pageLimit + 1 });
+        // Store adapters may be async (head-read scans) — await accepts
+        // both promises and plain values from sync adapters.
+        const found = await STORES[engine].sessions({ before, limit: needle ? undefined : pageLimit + 1 });
         for (const { rawAt, ...item } of found) {
           // Same project gate as the file branch — store rows carry cwd.
           if (shared && !inRegisteredProject(item.cwd)) continue;
@@ -2792,44 +2806,49 @@ const routes = async (method, seg, taskId, body, query, req) => {
           return stat?.isFile() ? [{ file, id: sessionID(file), at: stat.mtimeMs }] : [];
         }).sort((a, b) => b.at - a.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
         const seen = new Set();
-        for (const { file, id, at } of files) {
-          // Non-shared listing = the computer's own session surface: hide
-          // every phone-spawned session (this bridge's `own` ∪ sibling
-          // workers' ledgers) — they already render in the phone's work
-          // panel, listing them here duplicates rows. Shared mode keeps them:
-          // the project surface intentionally shows all sessions in a dir.
-          if (!validSessionID(id) || seen.has(id) || !shared && phoneIds.has(id)) continue;
-          seen.add(id);
-          if (before && (at > before.at || (at === before.at && id <= before.id))) continue;
-          try {
-            const data = await sessionHead(file);
-            const cwd = sessionCwd(file, data);
-            if (shared && !inRegisteredProject(cwd)) continue;
-            // Claimed by another adapter sharing this store (e.g. a desktop
-            // app session) — it lists on that engine's surface, not ours.
-            if (fileClaimedBy(engine, data)) continue;
-            const first = file.endsWith('.json')
-              ? transcriptMessages(file, data).find(m => m.role === 'user' && !m.text.startsWith('# AGENTS.md'))
-              : (() => { const t = firstUserText(data); return t === undefined ? undefined : { text: t }; })();
-            if (first?.text.startsWith(SIDE_QUESTION_MARK)) continue;
-            let title = first ? stripPhoneTools(first.text).slice(0, 80) : '';
+        // Sequential head-decodes were the scan's wall-clock cost (hundreds
+        // of rollouts, most filtered out by claims/phone marks) — decode a
+        // slice in parallel, then run the same ordered selection over it.
+        // pageLimit early-exit is preserved per slice.
+        const HEAD_SLICE = 32;
+        for (let i = 0; i < files.length && records.length <= pageLimit; i += HEAD_SLICE) {
+          const eligible = files.slice(i, i + HEAD_SLICE).filter(({ id, at }) =>
+            validSessionID(id) && !seen.has(id) && (shared || !phoneIds.has(id))
+            && !(before && (at > before.at || (at === before.at && id <= before.id))));
+          const heads = await Promise.all(eligible.map(f => sessionHead(f.file).catch(() => '')));
+          for (let k = 0; k < eligible.length; k++) {
+            const { file, id, at } = eligible[k];
+            seen.add(id);
             try {
-              const custom = JSON.parse(readFileSync(join(dirname(file), basename(file, '.jsonl'), 'custom-title.json'), 'utf8'));
-              if (typeof custom?.customTitle === 'string' && custom.customTitle) title = custom.customTitle.slice(0, 512);
-            } catch { /* No user title. */ }
-            const desktop = /"entrypoint"\s*:\s*"claude-desktop/.test(data.slice(0, 262144));
-            const source = phoneIds.has(id) ? 'phone' : desktop ? 'desktop' : 'cli';
-            let owner = idOwners.get(id) ?? null;
-            if (!owner && cwd && anonByCwd.has(cwd) && !claimedCwds.has(cwd)) {
-              owner = anonByCwd.get(cwd); claimedCwds.set(cwd, owner);
-            }
-            const item = { id, title, at: new Date(at).toISOString(), engine, source, cwd,
-              live: owner !== null,
-              ...(owner?.stopped ? { paused: true } : {}),
-              ...(own.has(id) ? { taskId: own.get(id) } : {}) };
-            if (matches(item)) records.push({ item, at });
-          } catch { /* A missing or unreadable transcript may disappear during a scan. */ }
-          if (records.length > pageLimit) break;
+              const data = heads[k];
+              const cwd = sessionCwd(file, data);
+              if (shared && !inRegisteredProject(cwd)) continue;
+              // Claimed by another adapter sharing this store (e.g. a desktop
+              // app session) — it lists on that engine's surface, not ours.
+              if (fileClaimedBy(engine, data)) continue;
+              const first = file.endsWith('.json')
+                ? transcriptMessages(file, data).find(m => m.role === 'user' && !m.text.startsWith('# AGENTS.md'))
+                : (() => { const t = firstUserText(data); return t === undefined ? undefined : { text: t }; })();
+              if (first?.text.startsWith(SIDE_QUESTION_MARK)) continue;
+              let title = first ? stripPhoneTools(first.text).slice(0, 80) : '';
+              try {
+                const custom = JSON.parse(readFileSync(join(dirname(file), basename(file, '.jsonl'), 'custom-title.json'), 'utf8'));
+                if (typeof custom?.customTitle === 'string' && custom.customTitle) title = custom.customTitle.slice(0, 512);
+              } catch { /* No user title. */ }
+              const desktop = /"entrypoint"\s*:\s*"claude-desktop/.test(data.slice(0, 262144));
+              const source = phoneIds.has(id) ? 'phone' : desktop ? 'desktop' : 'cli';
+              let owner = idOwners.get(id) ?? null;
+              if (!owner && cwd && anonByCwd.has(cwd) && !claimedCwds.has(cwd)) {
+                owner = anonByCwd.get(cwd); claimedCwds.set(cwd, owner);
+              }
+              const item = { id, title, at: new Date(at).toISOString(), engine, source, cwd,
+                live: owner !== null,
+                ...(owner?.stopped ? { paused: true } : {}),
+                ...(own.has(id) ? { taskId: own.get(id) } : {}) };
+              if (matches(item)) records.push({ item, at });
+            } catch { /* A missing or unreadable transcript may disappear during a scan. */ }
+            if (records.length > pageLimit) break;
+          }
         }
       }
       const visible = records.slice(0, pageLimit);
@@ -3075,8 +3094,8 @@ const routes = async (method, seg, taskId, body, query, req) => {
       if (STORES[source] && source !== ENGINE) {
         // A foreign sqlite store — transcript handoff is the only possible
         // path (this bridge's CLI cannot resume another vendor's session id).
-        const row = STORES[source].row(body.adoptSessionId);
-        const imported = row ? STORES[source].transcript(row.id)?.slice(-300) : null;
+        const row = await STORES[source].row(body.adoptSessionId);
+        const imported = row ? (await STORES[source].transcript(row.id))?.slice(-300) : null;
         if (!imported?.length) fail('ADOPT_SESSION_NOT_FOUND', 404);
         adoptId = body.adoptSessionId;
         adoptedMessages = imported.map((m, i) => ({
@@ -3092,8 +3111,8 @@ const routes = async (method, seg, taskId, body, query, req) => {
         // Same-engine store adoption (e.g. opencode bridge adopting its own
         // db session): the CLI can resume the native id — preset it and let
         // the first follow-up run the engine's resume path.
-        const row = STORES[source].row(body.adoptSessionId);
-        const imported = row ? STORES[source].transcript(row.id)?.slice(-300) : null;
+        const row = await STORES[source].row(body.adoptSessionId);
+        const imported = row ? (await STORES[source].transcript(row.id))?.slice(-300) : null;
         if (!imported?.length) fail('ADOPT_SESSION_NOT_FOUND', 404);
         adoptId = body.adoptSessionId;
         adoptedMessages = imported.map((m, i) => ({

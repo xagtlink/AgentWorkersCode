@@ -11,10 +11,10 @@
 // the background, so app-open sessions queue instead of locking. The
 // desktop product is its own agent, not an alias of the codex CLI engine.
 import { homedir } from 'node:os';
-import { existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync, createReadStream, openSync, readSync, closeSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { zstdDecompressSync } from 'node:zlib';
+import { zstdDecompressSync, createZstdDecompress } from 'node:zlib';
 
 const SESSIONS = join(homedir(), '.codex', 'sessions');
 // ChatGPT.app ships codex-cli inside the bundle — a desktop turn must spawn
@@ -83,22 +83,54 @@ const titleOf = (file, data) => {
   return firstUserText(data).slice(0, 80);
 };
 
-const sessions = ({ id, limit, before, mine } = {}) => {
+/** Bounded head read — session_meta (id/cwd/originator) and the first user
+ * turn live at the top of a rollout, so a 256KB head classifies and titles
+ * a session without decoding multi-MB transcripts. The store's claim test
+ * only ever inspects the first 8KB. .zst decompresses a bounded input
+ * slice and stops once the output window fills; plain .jsonl reads a
+ * fixed prefix. Full decode stays for the single-file transcript path. */
+const HEAD_BYTES = 262144;
+const headText = (file) => new Promise((resolveHead) => {
+  try {
+    if (!file.endsWith('.zst')) {
+      const fd = openSync(file, 'r');
+      try {
+        const buf = Buffer.alloc(HEAD_BYTES);
+        const n = readSync(fd, buf, 0, buf.length, 0);
+        resolveHead(buf.toString('utf8', 0, n));
+      } finally { closeSync(fd); }
+      return;
+    }
+    const chunks = [];
+    let got = 0;
+    const z = createZstdDecompress();
+    const rs = createReadStream(file, { start: 0, end: HEAD_BYTES - 1 });
+    const done = () => resolveHead(Buffer.concat(chunks).toString('utf8', 0, HEAD_BYTES));
+    z.on('data', (c) => {
+      chunks.push(c); got += c.length;
+      if (got >= HEAD_BYTES) { rs.destroy(); z.destroy(); done(); }
+    });
+    z.on('end', done); z.on('error', done); rs.on('error', done);
+    rs.pipe(z);
+  } catch { resolveHead(''); }
+});
+
+const sessions = async ({ id, limit, before, mine } = {}) => {
   const out = [];
-  for (const file of files()) {
-    let stat, data;
-    try {
-      stat = lstatSync(file);
-      if (!stat.isFile()) continue;
-      data = decode(file);
-    } catch { continue; }
+  // Newest-first: a `limit` stop yields the same page as scan-all + sort +
+  // slice, and session ids are only filtered, never re-sorted.
+  const sorted = files()
+    .map(f => { try { const s = lstatSync(f); return s.isFile() ? { f, at: s.mtimeMs } : null; } catch { return null; } })
+    .filter(Boolean)
+    .sort((a, b) => b.at - a.at);
+  for (const { f: file, at } of sorted) {
+    const data = await headText(file);
     const m = meta(data);
     const sid = typeof m.id === 'string' && m.id ? m.id
       : (basename(file).match(/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/i) ?? [])[1];
     if (!sid || (id !== undefined && sid !== id)) continue;
     // Ours come back codex_exec-marked — `mine` carries the ledger ids.
     if (!isDesktop(data) && !mine?.has(sid)) continue;
-    const at = stat.mtimeMs;
     if (before && (at > before.at || (at === before.at && sid <= before.id))) continue;
     out.push({
       id: sid, title: titleOf(file, data),
@@ -106,21 +138,23 @@ const sessions = ({ id, limit, before, mine } = {}) => {
       at: new Date(at).toISOString(), rawAt: at,
     });
     if (id !== undefined) break;
+    if (limit !== undefined && out.length >= limit) break;
   }
   out.sort((a, b) => b.rawAt - a.rawAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return limit !== undefined ? out.slice(0, limit) : out;
 };
 
-const transcript = (id, mine) => {
-  const file = files().find(f => {
+const transcript = async (id, mine) => {
+  let file;
+  for (const f of files()) {
     try {
-      const data = decode(f);
-      const m = meta(data);
+      const head = await headText(f);
+      const m = meta(head);
       const hit = (typeof m.id === 'string' && m.id === id)
         || (basename(f).match(/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/i) ?? [])[1] === id;
-      return hit && (isDesktop(data) || mine?.has(id) === true);
-    } catch { return false; }
-  });
+      if (hit && (isDesktop(head) || mine?.has(id) === true)) { file = f; break; }
+    } catch { /* keep looking */ }
+  }
   if (!file) return null;
   try {
     const out = [];
@@ -332,6 +366,6 @@ export default {
   store: {
     sessions,
     transcript,
-    row: (id, mine) => sessions({ id, limit: 1, mine })[0],
+    row: async (id, mine) => (await sessions({ id, limit: 1, mine }))[0],
   },
 };
