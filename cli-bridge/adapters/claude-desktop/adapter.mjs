@@ -219,6 +219,19 @@ const sealLive = (task, finalText) => {
   return true;
 };
 
+// Per-task --mcp-config payload — same shape the host writes for the claude
+// CLI engine: a stdio `files` server bound to this task's PAC credentials.
+const filesConfig = (task, files) => {
+  const cfg = join(files.dir(), `files-${task.taskId}.json`);
+  try {
+    mkdirSync(files.dir(), { recursive: true });
+    writeFileSync(cfg, JSON.stringify({
+      mcpServers: { files: { command: files.node(), args: [files.entry()], env: files.env(task.taskId) } },
+    }));
+  } catch { return []; }
+  return ['--mcp-config', cfg];
+};
+
 export default {
   manifest: {
     id: 'claude-desktop',
@@ -244,13 +257,25 @@ export default {
     argv: (instruction, sessionId, task, ctx) => {
       const inj = sessionHook();
       const injFile = inj && hookPayloadFile(inj);
+      // Turns are fresh `claude -p` processes (even on --resume), so the
+      // files MCP config lands on every dispatch — the phone card channel
+      // is always attached. The vendor AskUserQuestion card fires into a
+      // headless void; deny it outright like the claude CLI engine does.
+      const files = ctx?.files && task?.taskId && task.phoneTools !== false
+        ? filesConfig(task, ctx.files) : [];
+      if (files.length && task) task.filesMcp = true;
+      const prompt = files.length && task && !task.mcpToolsAnnounced
+        ? (task.mcpToolsAnnounced = true, instruction + ctx.files.note())
+        : instruction;
       return [
-        '-p', instruction, '--output-format', 'stream-json', '--verbose',
+        '-p', prompt, '--output-format', 'stream-json', '--verbose',
         '--include-partial-messages',
         ...(injFile ? ['--settings', injFile] : []),
         ...(ctx?.skip === 'off' ? [] : ['--dangerously-skip-permissions']),
+        '--disallowedTools', 'AskUserQuestion',
         ...(task?.model ?? ctx?.model ? ['--model', task?.model ?? ctx?.model] : []),
         ...(sessionId ? ['--resume', sessionId] : []),
+        ...files,
       ];
     },
     /** stream-json — identical shape to the claude CLI engine's events. */

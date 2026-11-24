@@ -177,6 +177,25 @@ const hooksCfg = (inj) => ({
     [{ matcher: '*', hooks: [{ type: 'command', command: inj.command, timeout: inj.timeout }] }]])),
 });
 
+// The `mcp_servers.files` stanza as structured config — same table the CLI
+// engine passes via `-c`, plus the per-tool approvals that keep headless
+// exec from auto-declining our card tools. Only thread/start accepts config:
+// a resumed thread was created without it, so queue/add on an adopted or
+// continued session gets neither the server nor the tool note.
+const filesCfg = (task, files) => ({
+  mcp_servers: { files: {
+    command: files.node(),
+    args: [files.entry()],
+    env: files.env(task.taskId),
+    tool_timeout_sec: 90,
+    tools: {
+      files_stage: { approval_mode: 'approve' },
+      ask_user: { approval_mode: 'approve' },
+      ask_user_check: { approval_mode: 'approve' },
+    },
+  }},
+});
+
 // growLive/sealLive mirror the host's streaming-row convention so
 // item/agentMessage/delta chunks render as one in-progress assistant row.
 const msgId = () => 'msg-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
@@ -239,15 +258,24 @@ export default {
         : takenOver ? agentMode() : 'workspace';
       const inj = sessionHook();
       const sandbox = mode === 'workspace' ? 'workspace-write' : 'danger-full-access';
-      const cfg = inj ? hooksCfg(inj) : null;
+      // Fresh threads carry the files MCP in their start config; attached or
+      // continued threads keep whatever they were born with — never advertise
+      // tools that this turn cannot provide.
+      const files = !sessionId && task?.taskId && ctx?.files && task.phoneTools !== false
+        ? filesCfg(task, ctx.files) : null;
+      if (files && task) task.filesMcp = true;
+      const cfg = { ...(inj ? hooksCfg(inj) : {}), ...(files ?? {}) };
+      const prompt = files && task && !task.mcpToolsAnnounced
+        ? (task.mcpToolsAnnounced = true, instruction + ctx.files.note())
+        : instruction;
       return [
         WRAPPER, '--codex', BIN,
-        '--prompt', instruction,
+        '--prompt', prompt,
         ...(sessionId ? ['--session', sessionId] : []),
         ...(ctx?.projectDir ? ['--cwd', ctx.projectDir] : []),
         '--sandbox', sandbox,
         ...(mode === 'phone' ? ['--approval', 'on-request'] : []),
-        ...(cfg ? ['--config-json', JSON.stringify(cfg)] : []),
+        ...(Object.keys(cfg).length ? ['--config-json', JSON.stringify(cfg)] : []),
         '--model', (task?.model ?? ctx?.model) || DEFAULT_MODEL,
         ...(task?.effort ? ['--effort', task.effort] : []),
       ];

@@ -614,3 +614,44 @@ test('codex always injects: a global entry neither suppresses nor doubles', asyn
       'injection never references the global file');
   } finally { h.close(); }
 });
+
+// Headless -p can't answer the vendor card: AskUserQuestion fires into a void
+// and the model never reaches mcp__files__ask_user (rollout evidence: 10-18
+// native calls, zero MCP calls). Deny it outright and say so in the note.
+test('claude spawn denies AskUserQuestion and points at the phone card tool', async () => {
+  const h = await serve();
+  try {
+    const r = await h.launch('ask me something');
+    assert.equal(r.status, 200, r.text);
+    await wait(() => h.argvLines().length >= 1);
+    const argv = h.argvLines()[0];
+    assert.equal(argv[argv.indexOf('--disallowedTools') + 1], 'AskUserQuestion');
+    const instruction = argv[argv.indexOf('-p') + 1];
+    assert.match(instruction, /mcp__files__ask_user/);
+    assert.match(instruction, /Do NOT call AskUserQuestion/);
+  } finally { h.close(); }
+});
+
+// Informed consent: the files-MCP lane is declared, not hidden. A launch
+// opt-out must skip both the server argv and the tool note, and facts must
+// report the channel honestly in all three states.
+test('phoneTools opt-out: no mcp argv, no note, facts report off vs attached', async () => {
+  const h = await serve();
+  try {
+    const off = await h.launch('no phone tools', { phoneTools: false });
+    assert.equal(off.status, 200, off.text);
+    await wait(() => h.argvLines().length >= 1);
+    const argv = h.argvLines()[0];
+    assert.ok(!argv.includes('--mcp-config'));
+    assert.doesNotMatch(argv[argv.indexOf('-p') + 1], /Phone tools/);
+    assert.equal((await h.facts(off.body.taskId)).phoneTools, 'off');
+
+    const on = await h.launch('with phone tools');
+    assert.equal(on.status, 200, on.text);
+    await wait(() => h.argvLines().length >= 2);
+    const argv2 = h.argvLines()[1];
+    assert.ok(argv2.includes('--mcp-config'));
+    assert.match(argv2[argv2.indexOf('-p') + 1], /mcp__files__ask_user/);
+    assert.equal((await h.facts(on.body.taskId)).phoneTools, 'attached');
+  } finally { h.close(); }
+});

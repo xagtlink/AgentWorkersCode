@@ -4,7 +4,7 @@
 // Run: node --test cli-bridge/test/adapters-desktop.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, chmodSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -135,6 +135,45 @@ test('claude-desktop spawn argv: -p stream-json + --resume', async () => {
   assert.ok(fresh.includes('stream-json'));
   const cont = ad.spawn.argv('go2', 'SID-3', {}, { model: '', skip: '' });
   assert.ok(cont.includes('--resume') && cont.includes('SID-3'));
+});
+
+// ---- desktop files-MCP injection --------------------------------------------
+
+const filesCtx = () => ({
+  dir: () => mkdtempSync(join(tmpdir(), 'files-mcp-')),
+  entry: () => '/tmp/files.mjs',
+  node: () => '/node',
+  env: (id) => ({ PAC_TASK_ID: id }),
+  note: () => '\n\n[Phone tools] use files.ask_user for a phone card',
+});
+
+test('codex-desktop fresh thread injects files MCP; resumed thread does not', async () => {
+  const ad = await loadAdapter('codex-desktop', fakeHome());
+  const ctx = { projectDir: '/p', model: '', skip: '', files: filesCtx() };
+  const task = { taskId: 't1' };
+  const fresh = ad.spawn.argv('do it', null, task, ctx);
+  const cfg = JSON.parse(fresh[fresh.indexOf('--config-json') + 1]);
+  assert.equal(cfg.mcp_servers.files.command, '/node');
+  assert.deepEqual(cfg.mcp_servers.files.args, ['/tmp/files.mjs']);
+  assert.equal(cfg.mcp_servers.files.env.PAC_TASK_ID, 't1');
+  assert.equal(cfg.mcp_servers.files.tools.ask_user.approval_mode, 'approve');
+  assert.match(fresh[fresh.indexOf('--prompt') + 1], /files\.ask_user/);
+  assert.equal(task.mcpToolsAnnounced, true);
+  const cont = ad.spawn.argv('more', 'SID-9', { taskId: 't1' }, ctx);
+  assert.ok(!cont.includes('--config-json'));
+  assert.doesNotMatch(cont[cont.indexOf('--prompt') + 1], /files\.ask_user/);
+});
+
+test('claude-desktop argv wires files mcp-config and denies AskUserQuestion', async () => {
+  const ad = await loadAdapter('claude-desktop', fakeHome());
+  const ctx = { model: '', skip: '', files: filesCtx() };
+  const task = { taskId: 't1' };
+  const argv = ad.spawn.argv('go', 'SID-3', task, ctx);
+  assert.equal(argv[argv.indexOf('--disallowedTools') + 1], 'AskUserQuestion');
+  const cfg = JSON.parse(readFileSync(argv[argv.indexOf('--mcp-config') + 1], 'utf8'));
+  assert.equal(cfg.mcpServers.files.command, '/node');
+  assert.equal(cfg.mcpServers.files.env.PAC_TASK_ID, 't1');
+  assert.match(argv[argv.indexOf('-p') + 1], /files\.ask_user/);
 });
 
 // ---- devin acp-turn wrapper -------------------------------------------------

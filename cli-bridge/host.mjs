@@ -349,6 +349,11 @@ const ENGINES = {
         '--include-partial-messages',
         ...(injFile ? ['--settings', injFile] : []),
         ...(SKIP === 'off' ? [] : ['--dangerously-skip-permissions']),
+        // Headless -p cannot answer the vendor card: AskUserQuestion fires
+        // into a void and the model never reaches mcp__files__ask_user (log
+        // evidence: 10-18 native calls, zero MCP calls). Deny it outright so
+        // the only card channel is ours.
+        '--disallowedTools', 'AskUserQuestion',
         ...(task?.model ?? MODEL ? ['--model', task?.model ?? MODEL] : []),
         ...(task?.effort ? ['--effort', task.effort] : []),
         ...(sessionId ? ['--resume', sessionId] : []),
@@ -1052,6 +1057,11 @@ const sessionCwd = (file, data) => {
 // the mechanism applies verbatim; devin's store is sqlite (no file to tail).
 const sharedSessionsSupported = ENGINE === 'codex' || ENGINE === 'claude'
   || ENGINE === 'codex-desktop' || ENGINE === 'claude-desktop';
+// Engines whose sessions can carry the files MCP (phone card + file drop):
+// the CLI pair via spawn flags, the desktop pair via their own transports.
+// Advertised as capabilities.phoneTools — a task that actually attached the
+// server records it in facts.phoneTools so the owner can see the channel.
+const filesMcpSupported = ['codex', 'claude', 'codex-desktop', 'claude-desktop'].includes(ENGINE);
 
 function inRegisteredProject(cwd) {
   if (!cwd || !PROJECT_DIR || !isAbsolute(cwd)) return false;
@@ -1327,8 +1337,22 @@ const resolvePath = (p) => {
 };
 const resolved = EXECUTABLE ? resolvePath(EXECUTABLE) : engine ? resolveBin(engine.bin) : null;
 // Context adapters may consult (model default, dirs, skip posture) without
-// reaching into host internals — argv's optional 4th parameter.
-const SPAWN_CTX = { model: MODEL, stateDir: STATE_DIR, projectDir: PROJECT_DIR, skip: SKIP };
+// reaching into host internals — argv's optional 4th parameter. `files` hands
+// adapters the same files-MCP binding the host wires for codex/claude —
+// function-valued so it reads live ledger state when a spawn actually runs.
+const SPAWN_CTX = {
+  model: MODEL, stateDir: STATE_DIR, projectDir: PROJECT_DIR, skip: SKIP,
+  files: {
+    dir: () => MCP_DIR,
+    entry: () => mcpFilesEntry(),
+    node: () => process.execPath,
+    env: (taskId) => ({
+      PAC_BRIDGE_PORT: String(PORT), PAC_TASK_ID: taskId,
+      PAC_STORE_ID: ledger.storeId, PAC_FILES_KEY_FILE: FILES_KEY_FILE,
+    }),
+    note: () => mcpToolsNote(),
+  },
+};
 let engineVersion = 'read-only';
 if (resolved) {
   try {
@@ -1590,11 +1614,12 @@ const spawnCwd = (t) => t.cwd && existsSync(t.cwd) ? t.cwd
 // is surfaced (transcript rows AND derived titles).
 const stripPhoneTools = (text) => text.replace(/\n\n\[Phone tools\][\s\S]*$/, '');
 
-const mcpToolsNote = () => (ENGINE === 'codex'
+const mcpToolsNote = () => (ENGINE === 'codex' || ENGINE === 'codex-desktop'
   ? '\n\n[Phone tools] To ask the user anything — a choice, a confirmation, a value — call the files.ask_user tool: it raises a card on their phone and the answer comes back as the tool result. Do NOT call request_user_input — it is disabled in this mode. To hand the user a file, call files.files_stage. Never just type questions or options in chat when the card fits.'
-  : '\n\n[Phone tools] To ask the user anything — a choice, a confirmation, a value — call the mcp__files__ask_user tool: it raises a card on their phone and the answer comes back as the tool result. To hand the user a file, call mcp__files__files_stage. Never just type questions or options in chat when the card fits.');
+  : '\n\n[Phone tools] To ask the user anything — a choice, a confirmation, a value — call the mcp__files__ask_user tool: it raises a card on their phone and the answer comes back as the tool result. Do NOT call AskUserQuestion — it is disabled in this mode. To hand the user a file, call mcp__files__files_stage. Never just type questions or options in chat when the card fits.');
 const withToolNote = (t, instruction) => {
-  if (t.mcpToolsAnnounced || !['codex', 'claude'].includes(ENGINE)) return instruction;
+  if (t.mcpToolsAnnounced || t.phoneTools === false
+      || !['codex', 'claude'].includes(ENGINE)) return instruction;
   t.mcpToolsAnnounced = true;
   return instruction + mcpToolsNote();
 };
@@ -1843,6 +1868,11 @@ const facts = (t) => ({
   generation: t.generation, segmentId: t.segmentId,
   nativeSessionId: t.nativeSessionId ?? null, nativeTurnId: t.nativeTurnId ?? null,
   ...(t.sharedSession === true ? { sharedSession: true } : {}),
+  // Disclosure: 'off' = the owner declined the phone-tools lane at launch;
+  // 'attached' = the files MCP is wired into this task's sessions;
+  // 'none' = the engine can carry it but this task has no lane (e.g. a
+  // codex-desktop thread we adopted rather than started).
+  phoneTools: t.phoneTools === false ? 'off' : t.filesMcp === true ? 'attached' : 'none',
   currentCommandId: t.currentCommandId ?? null,
   createdAt: t.createdAt, updatedAt: t.updatedAt,
   goal: t.instruction, displayName: t.instruction.split(/\r?\n/, 1)[0].slice(0, 128),
@@ -2154,7 +2184,8 @@ const mcpFilesEntry = () => {
 };
 
 const filesMcpArgv = (t) => {
-  if (!t?.taskId) return [];
+  if (!t?.taskId || t.phoneTools === false) return [];
+  t.filesMcp = true;
   const env = {
     PAC_BRIDGE_PORT: String(PORT),
     PAC_TASK_ID: t.taskId,
@@ -2496,6 +2527,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
       availability: 'AVAILABLE', profileId: 'MANAGED', sourceKind: 'cli',
       capabilities: { executionModes: ['WORKSPACE_TASK'], steer: false, followUp: true,
                       ...(sharedSessionsSupported ? { sharedSessions: true } : {}),
+                      ...(filesMcpSupported ? { phoneTools: true } : {}),
                       stop: true, pause: true, resume: true } }
     : STORES[ENGINE] ? { engineId: ENGINE, engineVersion, version: engineVersion,
       availability: 'AVAILABLE', available: false, reasonCode: 'ENGINE_READ_ONLY',
@@ -2950,6 +2982,10 @@ const routes = async (method, seg, taskId, body, query, req) => {
     if (body.effort !== undefined && !modelCatalog().some(m => m.modelRef === (body.model ?? MODEL) && (m.efforts ?? []).includes(body.effort))) fail('MODEL_EFFORT_UNSUPPORTED', 400);
     if (body.accessMode !== undefined && body.accessMode !== 'workspace'
         && body.accessMode !== 'phone' && body.accessMode !== 'open') fail('INVALID_REQUEST', 400);
+    // Opt-out only: default (absent) attaches the files MCP where the
+    // engine carries it. An explicit true is meaningless — the lane is
+    // either available or not, never forceable.
+    if (body.phoneTools !== undefined && body.phoneTools !== false) fail('INVALID_REQUEST', 400);
     // Adopt an existing vendor-CLI session (codex rollout / claude transcript /
     // gemini chat): the task carries the imported messages as provenance and
     // the submitted instruction runs as the first real turn — the adoption
@@ -3027,6 +3063,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
     }
     const launchSelection = { i: body.instruction, p: body.projectId, e: body.engineId, m: body.model, f: body.effort,
       ...(body.accessMode !== undefined ? { am: body.accessMode } : {}),
+      ...(body.phoneTools === false ? { pt: false } : {}),
       ...(sharedSession ? { sharedSession: true } : {}),
       ...(body.materials !== undefined ? { a: (body.materials ?? []).map((x) => x?.materialRef ?? null) } : {}) };
     const launchHash = adoptId
@@ -3100,6 +3137,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
       ...(body.model !== undefined ? { model: body.model } : {}),
       ...(body.effort !== undefined ? { effort: body.effort } : {}),
       ...(body.accessMode !== undefined ? { accessMode: body.accessMode } : {}),
+      ...(body.phoneTools === false ? { phoneTools: false } : {}),
       baseline: [...inventory()].map(([p, v]) => ({ p, s: v.s, m: v.m })),
     };
     ledger.tasks[t.taskId] = t;
