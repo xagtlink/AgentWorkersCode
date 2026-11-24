@@ -18,12 +18,12 @@
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, readdirSync, lstatSync, realpathSync, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, readdirSync, lstatSync, realpathSync, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync, statSync, createReadStream } from 'node:fs';
 import { join, resolve, relative, isAbsolute, sep, dirname, basename } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { zstdDecompressSync } from 'node:zlib';
+import { zstdDecompressSync, createZstdDecompress } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
 const args = process.argv.slice(2);
@@ -773,6 +773,70 @@ const materialReceipt = (u) => ({
 const decodeSession = (file) => file.endsWith('.zst')
   ? zstdDecompressSync(readFileSync(file)).toString('utf8')
   : readFileSync(file, 'utf8');
+
+/** Bounded head read for list paths — session_meta/cwd and the first user
+ * turn live at the top of a transcript, and adapter claims already cap
+ * their detection window at 256KB (fileClaimedBy), so a 256KB head
+ * preserves listing semantics without decoding multi-MB transcripts per
+ * file on every poll. .zst streams decompress through a bounded input
+ * slice — a truncated tail just ends the window early; whole-document
+ * formats still need a full decode. */
+const SESSION_HEAD_BYTES = 262144;
+const sessionHead = async (file) => {
+  try {
+    if (file.endsWith('.json')) return decodeSession(file);
+    if (file.endsWith('.zst')) {
+      const chunks = [];
+      let got = 0;
+      const z = createZstdDecompress();
+      const rs = createReadStream(file, { start: 0, end: SESSION_HEAD_BYTES - 1 });
+      const settled = new Promise((resolve) => {
+        z.on('data', (c) => {
+          chunks.push(c);
+          got += c.length;
+          if (got >= SESSION_HEAD_BYTES) { rs.destroy(); z.destroy(); resolve(); }
+        });
+        z.on('end', resolve);
+        z.on('error', resolve);
+        rs.on('error', resolve);
+      });
+      rs.pipe(z);
+      await settled;
+      return Buffer.concat(chunks).toString('utf8', 0, SESSION_HEAD_BYTES);
+    }
+    const fd = openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(SESSION_HEAD_BYTES);
+      const n = readSync(fd, buf, 0, buf.length, 0);
+      return buf.toString('utf8', 0, n);
+    } finally { closeSync(fd); }
+  } catch { return ''; }
+};
+
+/** First user message text in a decoded jsonl transcript — the same
+ * predicate the history listing applies via transcriptMessages().find(),
+ * but stops at the first hit instead of parsing every line of the file. */
+const firstUserText = (data) => {
+  for (const line of String(data ?? '').split('\n')) {
+    if (!line.trim()) continue;
+    let row; try { row = JSON.parse(line); } catch { continue; }
+    const p = row?.payload;
+    if (p?.type === 'message' && p.role === 'user') {
+      const t = (p.content ?? []).filter(c => typeof c?.text === 'string')
+        .map(c => c.text).join('\n').trim();
+      if (t && !t.startsWith('<') && !t.startsWith('# AGENTS.md')) return t;
+      continue;
+    }
+    if (row?.type === 'user' && !row.isSidechain) {
+      const c = row.message?.content;
+      const blocks = typeof c === 'string' ? [{ type: 'text', text: c }] : (Array.isArray(c) ? c : []);
+      const t = blocks.map(b => b?.type === 'text' && typeof b.text === 'string' ? b.text : '')
+        .join('\n').trim();
+      if (t && !t.startsWith('<') && !t.startsWith('# AGENTS.md')) return t;
+    }
+  }
+  return undefined;
+};
 
 /** Codex `response_item.message` rows (user→input_text, assistant→output_text)
  * and claude `type:user|assistant` rows both map to {role, text}. Messages whose
@@ -2738,13 +2802,15 @@ const routes = async (method, seg, taskId, body, query, req) => {
           seen.add(id);
           if (before && (at > before.at || (at === before.at && id <= before.id))) continue;
           try {
-            const data = decodeSession(file);
+            const data = await sessionHead(file);
             const cwd = sessionCwd(file, data);
             if (shared && !inRegisteredProject(cwd)) continue;
             // Claimed by another adapter sharing this store (e.g. a desktop
             // app session) — it lists on that engine's surface, not ours.
             if (fileClaimedBy(engine, data)) continue;
-            const first = transcriptMessages(file, data).find(m => m.role === 'user' && !m.text.startsWith('# AGENTS.md'));
+            const first = file.endsWith('.json')
+              ? transcriptMessages(file, data).find(m => m.role === 'user' && !m.text.startsWith('# AGENTS.md'))
+              : (() => { const t = firstUserText(data); return t === undefined ? undefined : { text: t }; })();
             if (first?.text.startsWith(SIDE_QUESTION_MARK)) continue;
             let title = first ? stripPhoneTools(first.text).slice(0, 80) : '';
             try {
