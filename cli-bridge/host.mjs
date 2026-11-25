@@ -186,6 +186,10 @@ const DEFAULT_HOOK_TIMEOUT = { gemini: 360_000 };
 const sessionHook = (engine) => {
   const rec = hookIntent(engine);
   if (rec?.enabled !== true || !existsSync(STAGED_HOOK)) return null;
+  // Protocol channel: approvals ride the spawn-time permission surface (the
+  // vendor prompt tool on our files MCP), so neither argv injection nor a
+  // global config entry is wanted.
+  if (rec.channel === 'protocol') return null;
   // codex always injects: -c hooks= replaces the process's whole hook table,
   // so a global hooks.json — present, missing, or disabled via a positional
   // [hooks.state] slot — can neither double-fire nor veto the phone channel.
@@ -207,6 +211,15 @@ const sessionHook = (engine) => {
     timeout: typeof rec.timeout === 'number' && rec.timeout > 0
       ? rec.timeout : DEFAULT_HOOK_TIMEOUT[engine] ?? 360,
   };
+};
+
+/** Approval channel picked for this engine: 'protocol' = spawn-time vendor
+ * permission surface, 'hook' = config hook. Intent records predating the
+ * channel field keep hook semantics; takeover off → null. */
+const approvalChannel = (engine) => {
+  const rec = hookIntent(engine);
+  if (rec?.enabled !== true) return null;
+  return rec.channel === 'protocol' ? 'protocol' : 'hook';
 };
 
 /** Write the injected settings payload under our own dir (rewrite-if-changed)
@@ -342,22 +355,33 @@ const ENGINES = {
       // other tools import — a global entry there leaks into their sessions).
       const inj = sessionHook('claude');
       const injFile = inj && hookPayloadFile('claude', inj);
+      // Protocol channel routes approval + AskUserQuestion through the vendor
+      // prompt tool on our files MCP — the permission layer must stay live so
+      // no skip flag, and the native AUQ card is ours so nothing is banned. It
+      // only works when the files MCP actually rides this turn; without it the
+      // prompt tool is unreachable and we keep the bypass posture.
+      const mcp = filesMcpArgv(task);
+      const protocol = approvalChannel('claude') === 'protocol' && mcp.length > 0;
       return [
         '-p', instruction, '--output-format', 'stream-json', '--verbose',
         // Token-level deltas: stream_event rows grow one live assistant row
         // in place so the phone sees text arriving between polls.
         '--include-partial-messages',
         ...(injFile ? ['--settings', injFile] : []),
-        ...(SKIP === 'off' ? [] : ['--dangerously-skip-permissions']),
-        // Headless -p cannot answer the vendor card: AskUserQuestion fires
-        // into a void and the model never reaches mcp__files__ask_user (log
-        // evidence: 10-18 native calls, zero MCP calls). Deny it outright so
-        // the only card channel is ours.
-        '--disallowedTools', 'AskUserQuestion',
+        ...(protocol
+          ? ['--permission-prompt-tool', 'mcp__files__permission_prompt']
+          : [
+            ...(SKIP === 'off' ? [] : ['--dangerously-skip-permissions']),
+            // Headless -p cannot answer the vendor card: AskUserQuestion fires
+            // into a void and the model never reaches mcp__files__ask_user (log
+            // evidence: 10-18 native calls, zero MCP calls). Deny it outright so
+            // the only card channel is ours.
+            '--disallowedTools', 'AskUserQuestion',
+          ]),
         ...(task?.model ?? MODEL ? ['--model', task?.model ?? MODEL] : []),
         ...(task?.effort ? ['--effort', task.effort] : []),
         ...(sessionId ? ['--resume', sessionId] : []),
-        ...filesMcpArgv(task),
+        ...mcp,
       ];
     },
     bin: 'claude',
@@ -489,7 +513,10 @@ const ENGINES = {
       // runs truly sandbox-free. --skip-permissions is an explicit CLI
       // override: 'on' pins 'open', 'off' pins 'workspace'.
       const codexHooks = join(homedir(), '.codex', 'hooks.json');
-      const takenOver = hookIntent('codex')?.enabled === true || ourEntryPresent(codexHooks);
+      // Protocol channel is unsupported for codex (exec has no vendor prompt
+      // surface): treat a protocol intent as untaken-over so the spawn falls
+      // to 'workspace' confinement instead of on-request with nobody answering.
+      const takenOver = approvalChannel('codex') === 'hook' || ourEntryPresent(codexHooks);
       // Spawned sessions are the phone channel: CLI 会话权限 modes govern
       // owner-run sessions only — they no longer reach this spawn. A
       // launch-picked accessMode overrides all of it: the phone composer pins
@@ -2133,6 +2160,80 @@ const askCheck = async (args) => {
   return { answered: answerOf(q), requestId: rid };
 };
 
+// ---- vendor permission-prompt channel --------------------------------------
+// Spawned as --permission-prompt-tool: the CLI calls us for every tool call
+// its own rules do not auto-approve, including AskUserQuestion. We forward to
+// the same input-request lane the phone already renders and translate the
+// answer back to the {behavior, updatedInput} wire shape.
+const PERM_WAIT_MS = 280000;
+const postCard = async (method, title, options) => {
+  const requestId = 'ir-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  await bridge('POST', '/input-requests', {
+    inputRequestId: requestId, method, title,
+    ...(options?.length ? { options } : {}),
+  });
+  return requestId;
+};
+const waitAnswer = async (requestId) => {
+  const deadline = Date.now() + PERM_WAIT_MS;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, ASK_POLL_MS));
+    const q = await findRequest(requestId).catch(() => null);
+    const a = answerOf(q);
+    if (a !== null) return a;
+  }
+  return null;
+};
+// Master-switch parity with the config hook: Agent Link's 手机协同 toggle
+// writes link.state — off means approvals pass through silently rather than
+// stalling the turn on a phone nobody is watching.
+const coopOn = () => {
+  try {
+    const s = JSON.parse(readFileSync(
+      process.env.HOME + '/.agent-gateway/link.state', 'utf8'));
+    return s.enabled !== false;
+  } catch { return true; }
+};
+const permTitle = (tool, input) => {
+  const s = (v) => String(v ?? '').slice(0, 140);
+  const path = s(input?.file_path ?? input?.path ?? input?.notebook_path);
+  const cmd = s(Array.isArray(input?.command) ? input.command.join(' ') : input?.command);
+  if (tool === 'Write') return '创建/覆写 ' + (path || '文件');
+  if (tool === 'Edit' || tool === 'MultiEdit' || tool === 'NotebookEdit') return '编辑 ' + (path || '文件');
+  if (tool === 'Bash' || /shell|exec/i.test(tool)) return '运行 ' + (cmd || tool);
+  if (tool === 'WebFetch') return '抓取 ' + s(input?.url);
+  if (tool === 'WebSearch') return '搜索 ' + s(input?.query);
+  return tool + (cmd || path ? ' ' + (cmd || path) : '');
+};
+const permissionPrompt = async (args) => {
+  const tool = String(args?.tool_name ?? '');
+  const input = args?.input ?? {};
+  // A permission prompt for OUR OWN tools would deadlock the lane.
+  if (tool.startsWith('mcp__files__')) return { behavior: 'allow' };
+  if (!coopOn()) return { behavior: 'allow' };
+  if (tool === 'AskUserQuestion') {
+    const questions = Array.isArray(input?.questions) ? input.questions : [];
+    if (!questions.length) return { behavior: 'deny', message: 'empty questions' };
+    const answers = {};
+    for (const q of questions) {
+      const options = (Array.isArray(q?.options) ? q.options : [])
+        .map((o) => String(o?.label ?? '')).filter(Boolean).slice(0, 8);
+      const rid = await postCard(
+        options.length ? 'item/requestApproval' : 'input',
+        String(q?.question ?? q?.header ?? '请回答').slice(0, 480), options);
+      const a = await waitAnswer(rid);
+      if (a === null) return { behavior: 'deny', message: 'question timed out' };
+      answers[String(q?.question ?? '')] = a;
+    }
+    return { behavior: 'allow', updatedInput: { ...input, answers } };
+  }
+  const approve = '允许';
+  const rid = await postCard('item/requestApproval', permTitle(tool, input), [approve, '拒绝']);
+  const a = await waitAnswer(rid);
+  if (a === approve) return { behavior: 'allow', updatedInput: { ...input } };
+  return { behavior: 'deny', message: a === null ? 'approval timed out' : 'rejected on the phone' };
+};
+
 const TOOLS = [{
   name: 'files_stage',
   description: 'Stage a file from this workspace for delivery to the user phone. ' +
@@ -2180,6 +2281,20 @@ const TOOLS = [{
     required: ['requestId'],
     additionalProperties: false,
   },
+}, {
+  name: 'permission_prompt',
+  description: 'Internal permission channel — bound to the CLI via ' +
+    '--permission-prompt-tool, not for direct agent use.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      tool_name: { type: 'string' },
+      input: { type: 'object' },
+      tool_use_id: { type: 'string' },
+    },
+    required: ['tool_name'],
+    additionalProperties: true,
+  },
 }];
 
 const handle = async (msg) => {
@@ -2190,7 +2305,7 @@ const handle = async (msg) => {
     return reply(id, {
       protocolVersion: msg.params?.protocolVersion ?? '2024-11-05',
       capabilities: { tools: {} },
-      serverInfo: { name: 'pac-files', version: '1.1.0' },
+      serverInfo: { name: 'pac-files', version: '1.2.0' },
       instructions: 'To ask the user anything — a choice, a confirmation, a value — '
         + 'call the ask_user tool: it raises a card on their phone and the answer '
         + 'comes back as the tool result. To hand the user a file, call files_stage.',
@@ -2220,6 +2335,10 @@ const handle = async (msg) => {
         return toolText(id, out.answered !== null
           ? 'The user answered on their phone: ' + out.answered
           : 'Still pending - the user has not answered yet. Keep waiting and check again later.');
+      }
+      if (name === 'permission_prompt') {
+        const out = await permissionPrompt(msg.params?.arguments ?? {});
+        return toolText(id, JSON.stringify(out));
       }
       return toolText(id, 'unknown tool: ' + name, true);
     } catch (e) {
