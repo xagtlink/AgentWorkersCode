@@ -186,10 +186,10 @@ const DEFAULT_HOOK_TIMEOUT = { gemini: 360_000 };
 const sessionHook = (engine) => {
   const rec = hookIntent(engine);
   if (rec?.enabled !== true || !existsSync(STAGED_HOOK)) return null;
-  // Protocol channel: approvals ride the spawn-time permission surface (the
-  // vendor prompt tool on our files MCP), so neither argv injection nor a
-  // global config entry is wanted.
-  if (rec.channel === 'protocol') return null;
+  // Non-hook channels want no config entry: 'protocol' rides the spawn-time
+  // permission surface, 'off' silences managed approval — either way neither
+  // argv injection nor a global entry applies.
+  if (rec.channel === 'protocol' || rec.channel === 'off') return null;
   // codex always injects: -c hooks= replaces the process's whole hook table,
   // so a global hooks.json — present, missing, or disabled via a positional
   // [hooks.state] slot — can neither double-fire nor veto the phone channel.
@@ -213,13 +213,18 @@ const sessionHook = (engine) => {
   };
 };
 
-/** Approval channel picked for this engine: 'protocol' = spawn-time vendor
- * permission surface, 'hook' = config hook. Intent records predating the
- * channel field keep hook semantics; takeover off → null. */
+/** Approval lane for managed spawns: an installed hook covers managed
+ * sessions too (channel='hook' or a legacy record), 'off' silences them,
+ * otherwise claude always rides the protocol lane — phone-spawned turns card
+ * the phone by default with zero config writes. Owner-run CLI sessions stay
+ * unmanaged unless the hook is installed. */
 const approvalChannel = (engine) => {
   const rec = hookIntent(engine);
-  if (rec?.enabled !== true) return null;
-  return rec.channel === 'protocol' ? 'protocol' : 'hook';
+  if (rec?.enabled === true) {
+    if (rec.channel === 'off') return null;
+    return rec.channel === 'protocol' ? 'protocol' : 'hook';
+  }
+  return engine === 'claude' ? 'protocol' : null;
 };
 
 /** Write the injected settings payload under our own dir (rewrite-if-changed)
