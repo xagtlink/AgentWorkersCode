@@ -17,10 +17,36 @@ import { fileURLToPath } from 'node:url';
 import { zstdDecompressSync, createZstdDecompress } from 'node:zlib';
 
 const SESSIONS = join(homedir(), '.codex', 'sessions');
-// ChatGPT.app ships codex-cli inside the bundle — a desktop turn must spawn
-// THAT binary, not whatever `codex` PATH resolves to (generation drift).
-const APP_BIN = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
-const BIN = existsSync(APP_BIN) ? APP_BIN : 'codex';
+// A desktop turn must spawn the app's OWN bundled engine, not whatever
+// `codex` PATH resolves to: the bundled app-server stamps threads
+// originator:"agent-link"/source:"vscode" — first-class in the app's
+// recents — while a standalone CLI stamps codex_exec/exec, which the app
+// never lists (phone-spawned sessions would be invisible there).
+const windowsAppBins = () => {
+  if (process.platform !== 'win32') return [];
+  const out = [];
+  try {
+    // The Windows Codex app (WindowsApps package) registers its bundled
+    // engine as CODEX_CLI_PATH in ~/.codex/config.toml.
+    const cfg = readFileSync(join(homedir(), '.codex', 'config.toml'), 'utf8');
+    const m = cfg.match(/CODEX_CLI_PATH\s*=\s*'([^'\r\n]+)'|CODEX_CLI_PATH\s*=\s*"([^"\r\n]+)"/);
+    if (m?.[1] ?? m?.[2]) out.push(m[1] ?? m[2]);
+  } catch {}
+  try {
+    const root = 'C:/Program Files/WindowsApps';
+    for (const d of readdirSync(root)) {
+      if (d.startsWith('OpenAI.Codex_')) out.push(join(root, d, 'app', 'resources', 'codex.exe'));
+    }
+  } catch { /* WindowsApps needs admin to enumerate — CODEX_CLI_PATH is the primary path. */ }
+  return out;
+};
+const APP_BINS = [
+  // ChatGPT.app ships codex-cli inside the bundle (generation drift if we
+  // spawned a PATH codex instead).
+  '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
+  ...windowsAppBins(),
+];
+const BIN = APP_BINS.find((p) => existsSync(p)) || 'codex';
 // Matches the host's catalog-valid default for ChatGPT-account codex.
 const DEFAULT_MODEL = 'gpt-5.6-sol';
 
@@ -281,7 +307,7 @@ export default {
         posix: 'codex-cli/bin/codex(?:\\s|$)',
         excludeArgv: '\\s(exec|login|mcp|app-server)\\b',
       },
-      binCandidates: () => existsSync(APP_BIN) ? [APP_BIN] : [],
+      binCandidates: () => APP_BINS.filter((p) => existsSync(p)),
       configDirs: [SESSIONS],
     },
   },

@@ -89,10 +89,14 @@ child.stdout.on('data', (d) => {
 });
 
 // Wake the running Codex app to consume the queued message. Background
-// LaunchServices delivery — does not focus or restart the app.
+// delivery — does not focus or restart the app (LaunchServices on macOS;
+// the shell's URL association on Windows, where `open` does not exist).
 const wake = () => {
   try {
-    const o = spawn('open', [`codex://threads/wake/${sessionId}`], { stdio: 'ignore' });
+    const url = `codex://threads/wake/${sessionId}`;
+    const o = process.platform === 'win32'
+      ? spawn('cmd', ['/c', 'start', '""', url], { stdio: 'ignore', windowsHide: true })
+      : spawn('open', [url], { stdio: 'ignore' });
     o.unref();
   } catch {}
 };

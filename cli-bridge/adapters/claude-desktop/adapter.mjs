@@ -18,6 +18,12 @@ const PROJECTS = join(homedir(), '.claude', 'projects');
 const META_ROOTS = [
   join(homedir(), 'Library', 'Application Support', 'Claude-3p', 'claude-code-sessions'),
   join(homedir(), 'Library', 'Application Support', 'Claude', 'claude-code-sessions'),
+  // Windows installs under LOCALAPPDATA — the roaming APPDATA roots stay as
+  // a fallback for portable/roaming-profile setups.
+  ...(process.env.LOCALAPPDATA
+    ? [join(process.env.LOCALAPPDATA, 'Claude-3p', 'claude-code-sessions'),
+       join(process.env.LOCALAPPDATA, 'Claude', 'claude-code-sessions')]
+    : []),
   ...(process.env.APPDATA
     ? [join(process.env.APPDATA, 'Claude-3p', 'claude-code-sessions'),
        join(process.env.APPDATA, 'Claude', 'claude-code-sessions')]
