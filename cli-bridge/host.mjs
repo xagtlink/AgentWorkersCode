@@ -312,9 +312,10 @@ const resolveBin = (name) => {
     for (const shim of candidates) {
       try {
         const src = readFileSync(shim, 'utf8');
-        const m = src.match(/"%~?dp0%?\\([^"\r\n]+?\.(?:js|exe))"/i);
-        if (m) {
+        for (const m of src.matchAll(/"%~?dp0%?\\([^"\r\n]+?\.(?:js|exe))"/gi)) {
           const target = join(dirname(shim), m[1]);
+          // Shims probe "%dp0%\node.exe" first — skip targets that don't exist.
+          if (!existsSync(target)) continue;
           // .js rides our node runtime; a .exe target spawns the PE binary
           // directly — routing through cmd.exe /c would split argv on
           // embedded newlines (multi-line instructions lose their flags).
@@ -1436,8 +1437,16 @@ const resolvePath = (p) => {
   if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(abs)) {
     try {
       const src = readFileSync(abs, 'utf8');
-      const m = src.match(/"%~?dp0%?\\([^"\r\n]+?\.js)"/i);
-      if (m) return { cmd: process.execPath, pre: [join(dirname(abs), m[1])] };
+      for (const m of src.matchAll(/"%~?dp0%?\\([^"\r\n]+?\.(?:js|exe))"/gi)) {
+        const target = join(dirname(abs), m[1]);
+        // Shims probe "%dp0%\node.exe" first — skip targets that don't exist.
+        if (!existsSync(target)) continue;
+        // .js rides our node runtime; a .exe target spawns the PE binary
+        // directly — routing through cmd.exe /c would split argv on
+        // embedded newlines (multi-line instructions lose their flags).
+        return /\.exe$/i.test(m[1]) ? { cmd: target, pre: [] }
+          : { cmd: process.execPath, pre: [target] };
+      }
       return { cmd: 'cmd.exe', pre: ['/d', '/s', '/c', abs] };
     } catch {}
   }
