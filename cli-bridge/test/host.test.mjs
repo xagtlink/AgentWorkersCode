@@ -500,15 +500,17 @@ test('transcript serves the spawned session live tail and wakes on deltas', asyn
 // Bridge-spawned turns carry our hook in argv/env; the engine's global config
 // is never written by the bridge (user files stay untouched). Stage the same
 // layout install.py produces.
-const stageHooks = (home, engine, { intent = true, global = false, globalCommand } = {}) => {
+const stageHooks = (home, engine, { intent = true, global = false, globalCommand, channel } = {}) => {
   const gw = join(home, '.agent-gateway');
   mkdirSync(join(gw, 'hooks'), { recursive: true });
   writeFileSync(join(gw, 'hooks', 'agent_pre_tool.py'), '#!/usr/bin/env python3\n');
   const command = `python3 ${join(gw, 'hooks', 'agent_pre_tool.py')} ${engine}`;
   if (intent) {
-    const events = { claude: ['PreToolUse'], codex: ['PreToolUse', 'PermissionRequest'], gemini: ['BeforeTool'] };
+    const events = { claude: ['PreToolUse'], 'claude-desktop': ['PreToolUse'],
+      codex: ['PreToolUse', 'PermissionRequest'],
+      'codex-desktop': ['PreToolUse', 'PermissionRequest'], gemini: ['BeforeTool'] };
     writeFileSync(join(gw, 'agent-hooks.json'), JSON.stringify({
-      [engine]: { enabled: true, command,
+      [engine]: { enabled: true, command, ...(channel ? { channel } : {}),
                   events: events[engine], timeout: engine === 'gemini' ? 360000 : 360 } }));
   }
   if (global) {
@@ -615,20 +617,142 @@ test('codex always injects: a global entry neither suppresses nor doubles', asyn
   } finally { h.close(); }
 });
 
-// Headless -p can't answer the vendor card: AskUserQuestion fires into a void
-// and the model never reaches mcp__files__ask_user (rollout evidence: 10-18
-// native calls, zero MCP calls). Deny it outright and say so in the note.
-test('claude spawn denies AskUserQuestion and points at the phone card tool', async () => {
+// The managed default rides the protocol lane: the vendor permission surface
+// forwards every prompt — the native AskUserQuestion card included — to
+// mcp__files__permission_prompt on our files MCP. Nothing is banned, no skip
+// flag ships, and the note names the card tools without a false "disabled".
+test('claude protocol lane: permission prompt tool, AskUserQuestion not banned', async () => {
   const h = await serve();
   try {
     const r = await h.launch('ask me something');
     assert.equal(r.status, 200, r.text);
     await wait(() => h.argvLines().length >= 1);
     const argv = h.argvLines()[0];
+    assert.equal(argv[argv.indexOf('--permission-prompt-tool') + 1],
+      'mcp__files__permission_prompt');
+    assert.ok(!argv.includes('--disallowedTools'), 'protocol lane bans nothing');
+    assert.ok(!argv.includes('--dangerously-skip-permissions'),
+      'the permission layer must stay live');
+    const instruction = argv[argv.indexOf('-p') + 1];
+    assert.match(instruction, /mcp__files__ask_user/);
+    assert.doesNotMatch(instruction, /it is disabled/);
+  } finally { h.close(); }
+});
+
+// Off the protocol lane (intent channel='off' here; same argv when the files
+// MCP is absent) headless -p can't answer the vendor card: AskUserQuestion
+// fires into a void and the model never reaches mcp__files__ask_user (rollout
+// evidence: 10-18 native calls, zero MCP calls). Deny it outright and say so.
+test('claude off lane: spawn denies AskUserQuestion and points at the phone card tool', async () => {
+  const h = await serve();
+  try {
+    stageHooks(h.home, 'claude', { channel: 'off' });
+    const r = await h.launch('ask me something');
+    assert.equal(r.status, 200, r.text);
+    await wait(() => h.argvLines().length >= 1);
+    const argv = h.argvLines()[0];
     assert.equal(argv[argv.indexOf('--disallowedTools') + 1], 'AskUserQuestion');
+    assert.ok(!argv.includes('--permission-prompt-tool'));
     const instruction = argv[argv.indexOf('-p') + 1];
     assert.match(instruction, /mcp__files__ask_user/);
     assert.match(instruction, /Do NOT call AskUserQuestion/);
+  } finally { h.close(); }
+});
+
+// codex exec has no vendor prompt surface, so a protocol intent cannot card
+// anyone — the spawn must degrade to workspace confinement (no on-request
+// policy, no injected hook) rather than run on-request into a void.
+test('codex protocol intent degrades to workspace confinement', async () => {
+  const h = await serve({}, null, 'codex');
+  try {
+    stageHooks(h.home, 'codex', { channel: 'protocol' });
+    const r = await h.launch('unanswerable turn');
+    assert.equal(r.status, 200, r.text);
+    await wait(() => h.argvLines().length >= 1);
+    const argv = h.argvLines()[0];
+    assert.ok(argv.includes('workspace-write'), 'workspace confinement, not open');
+    const conf = argv.filter((a, i) => argv[i - 1] === '-c');
+    assert.ok(!conf.some((a) => a.includes('approval_policy')),
+      'no on-request with nobody answering');
+    assert.ok(!conf.some((a) => a.startsWith('hooks={')),
+      'protocol intent stages no hook command');
+  } finally { h.close(); }
+});
+
+// The desktop adapter carries its own hookIntent/takenOver — it must honor
+// the same channel lanes the host does: 'off' silences managed approval and
+// 'protocol' cannot card anyone on app-server (no vendor prompt surface), so
+// both degrade to workspace confinement instead of on-request into a void.
+test('codex-desktop honors off and protocol lanes, hook lane unchanged', async () => {
+  const h = await serve({}, null, 'codex-desktop');
+  try {
+    const cfgAt = (argv) =>
+      JSON.parse(argv[argv.indexOf('--config-json') + 1]);
+
+    stageHooks(h.home, 'codex-desktop', { channel: 'off' });
+    const off = await h.launch('silenced turn');
+    assert.equal(off.status, 200, off.text);
+    await wait(() => h.argvLines().length >= 1);
+    let argv = h.argvLines()[0];
+    assert.ok(argv.includes('workspace-write'), 'off: workspace confinement');
+    assert.ok(!argv.includes('--approval'), 'off: no on-request to answer');
+    assert.equal(cfgAt(argv).hooks, undefined, 'off stages no hook config');
+
+    stageHooks(h.home, 'codex-desktop', { channel: 'protocol' });
+    const proto = await h.launch('protocol turn');
+    assert.equal(proto.status, 200, proto.text);
+    await wait(() => h.argvLines().length >= 2);
+    argv = h.argvLines()[1];
+    assert.ok(argv.includes('workspace-write'), 'protocol degrades to workspace');
+    assert.ok(!argv.includes('--approval'), 'protocol: no on-request to answer');
+    assert.equal(cfgAt(argv).hooks, undefined, 'protocol stages no hook config');
+
+    stageHooks(h.home, 'codex-desktop');
+    const hooked = await h.launch('hooked turn');
+    assert.equal(hooked.status, 200, hooked.text);
+    await wait(() => h.argvLines().length >= 3);
+    argv = h.argvLines()[2];
+    assert.equal(argv[argv.indexOf('--approval') + 1], 'on-request',
+      'hook lane rides on-request to the phone');
+    const hooks = cfgAt(argv).hooks;
+    assert.ok(hooks?.PreToolUse?.length, 'hook lane injects hook config');
+    assert.match(hooks.PreToolUse[0].hooks[0].command, /agent_pre_tool\.py/);
+  } finally { h.close(); }
+});
+
+// The desktop adapter spawns the same headless -p, so it shares the claude
+// managed lanes: protocol is the default (vendor prompt tool on the files
+// MCP, nothing banned, note stays honest), 'off' silences into the deny
+// posture, and 'hook' injects --settings while keeping the deny posture.
+test('claude-desktop rides the managed claude lanes', async () => {
+  const h = await serve({}, null, 'claude-desktop');
+  try {
+    const proto = await h.launch('ask me something');
+    assert.equal(proto.status, 200, proto.text);
+    await wait(() => h.argvLines().length >= 1);
+    let argv = h.argvLines()[0];
+    assert.equal(argv[argv.indexOf('--permission-prompt-tool') + 1],
+      'mcp__files__permission_prompt');
+    assert.ok(!argv.includes('--disallowedTools'), 'protocol lane bans nothing');
+    assert.doesNotMatch(argv[argv.indexOf('-p') + 1], /it is disabled/);
+
+    stageHooks(h.home, 'claude-desktop', { channel: 'off' });
+    const off = await h.launch('silenced turn');
+    assert.equal(off.status, 200, off.text);
+    await wait(() => h.argvLines().length >= 2);
+    argv = h.argvLines()[1];
+    assert.equal(argv[argv.indexOf('--disallowedTools') + 1], 'AskUserQuestion');
+    assert.ok(!argv.includes('--permission-prompt-tool'));
+    assert.ok(!argv.includes('--settings'), 'off stages no hook config');
+    assert.match(argv[argv.indexOf('-p') + 1], /Do NOT call AskUserQuestion/);
+
+    stageHooks(h.home, 'claude-desktop');
+    const hooked = await h.launch('hooked turn');
+    assert.equal(hooked.status, 200, hooked.text);
+    await wait(() => h.argvLines().length >= 3);
+    argv = h.argvLines()[2];
+    assert.ok(argv.includes('--settings'), 'hook lane injects the payload file');
+    assert.equal(argv[argv.indexOf('--disallowedTools') + 1], 'AskUserQuestion');
   } finally { h.close(); }
 });
 

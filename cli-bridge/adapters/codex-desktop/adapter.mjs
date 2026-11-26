@@ -192,9 +192,23 @@ const globalEntryPresent = () => {
   try { return readFileSync(join(homedir(), '.codex', 'hooks.json'), 'utf8').includes('agent_pre_tool.py'); }
   catch { return false; }
 };
+/** Approval channel for this engine — the same lanes the host picks: an
+ * enabled intent rides 'hook' unless it names a non-hook lane ('off'
+ * silences managed approval; 'protocol' has no vendor prompt surface on
+ * app-server, so like the codex engine it counts as untaken-over). No
+ * intent at all stays unmanaged: workspace confinement. */
+const approvalChannel = () => {
+  const rec = hookIntent();
+  if (rec?.enabled !== true) return null;
+  return rec.channel === 'off' || rec.channel === 'protocol' ? null : 'hook';
+};
 const sessionHook = () => {
   const rec = hookIntent();
   if (rec?.enabled !== true || !existsSync(STAGED_HOOK) || globalEntryPresent()) return null;
+  // Non-hook channels want no config entry — 'protocol' cannot reach a
+  // vendor prompt surface here, 'off' stops cards rather than silently
+  // reviving them (same lanes the host's sessionHook honors).
+  if (rec.channel === 'off' || rec.channel === 'protocol') return null;
   return {
     command: typeof rec.command === 'string' && rec.command
       ? rec.command : `python3 ${STAGED_HOOK} codex-desktop`,
@@ -286,7 +300,12 @@ export default {
   spawn: {
     bin: process.execPath,
     argv: (instruction, sessionId, task, ctx) => {
-      const takenOver = hookIntent()?.enabled === true || globalEntryPresent();
+      // Channel parity with the host: 'protocol' cannot card anyone on
+      // app-server and 'off' silences managed approval — both count as
+      // untaken-over so the turn falls to workspace confinement instead of
+      // on-request with nobody answering. An installed global hook entry
+      // still counts as an answerer.
+      const takenOver = approvalChannel() === 'hook' || globalEntryPresent();
       const mode = ctx?.skip === 'on' ? 'open'
         : ctx?.skip === 'off' ? 'workspace'
         : takenOver ? agentMode() : 'workspace';

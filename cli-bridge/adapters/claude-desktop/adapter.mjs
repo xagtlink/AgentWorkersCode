@@ -167,9 +167,25 @@ const globalEntryPresent = () => {
   try { return readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8').includes('agent_pre_tool.py'); }
   catch { return false; }
 };
+/** Approval channel for this engine — the same lanes the host picks for
+ * managed claude spawns (this adapter's turns are the same headless -p):
+ * an enabled intent rides 'hook' unless it names a non-hook lane ('off'
+ * silences managed approval); with no intent at all the managed default is
+ * 'protocol' — the vendor permission prompt tool on our files MCP cards
+ * the phone with zero config writes. */
+const approvalChannel = () => {
+  const rec = hookIntent();
+  if (rec?.enabled !== true) return 'protocol';
+  if (rec.channel === 'off') return null;
+  return rec.channel === 'protocol' ? 'protocol' : 'hook';
+};
 const sessionHook = () => {
   const rec = hookIntent();
   if (rec?.enabled !== true || !existsSync(STAGED_HOOK) || globalEntryPresent()) return null;
+  // Non-hook channels want no config entry: 'protocol' rides the spawn-time
+  // permission surface, 'off' silences managed approval (same lanes the
+  // host's sessionHook honors).
+  if (rec.channel === 'protocol' || rec.channel === 'off') return null;
   return {
     command: typeof rec.command === 'string' && rec.command
       ? rec.command : `python3 ${STAGED_HOOK} claude-desktop`,
@@ -259,11 +275,16 @@ export default {
       const injFile = inj && hookPayloadFile(inj);
       // Turns are fresh `claude -p` processes (even on --resume), so the
       // files MCP config lands on every dispatch — the phone card channel
-      // is always attached. The vendor AskUserQuestion card fires into a
-      // headless void; deny it outright like the claude CLI engine does.
+      // is always attached. On the protocol lane the vendor permission
+      // surface forwards every prompt — the native AskUserQuestion card
+      // included — to mcp__files__permission_prompt, so nothing is banned
+      // and the permission layer stays live (no skip flag). Off the
+      // protocol lane the headless card fires into a void: deny it
+      // outright like the claude CLI engine does.
       const files = ctx?.files && task?.taskId && task.phoneTools !== false
         ? filesConfig(task, ctx.files) : [];
       if (files.length && task) task.filesMcp = true;
+      const protocol = approvalChannel() === 'protocol' && files.length > 0;
       const prompt = files.length && task && !task.mcpToolsAnnounced
         ? (task.mcpToolsAnnounced = true, instruction + ctx.files.note())
         : instruction;
@@ -271,8 +292,12 @@ export default {
         '-p', prompt, '--output-format', 'stream-json', '--verbose',
         '--include-partial-messages',
         ...(injFile ? ['--settings', injFile] : []),
-        ...(ctx?.skip === 'off' ? [] : ['--dangerously-skip-permissions']),
-        '--disallowedTools', 'AskUserQuestion',
+        ...(protocol
+          ? ['--permission-prompt-tool', 'mcp__files__permission_prompt']
+          : [
+            ...(ctx?.skip === 'off' ? [] : ['--dangerously-skip-permissions']),
+            '--disallowedTools', 'AskUserQuestion',
+          ]),
         ...(task?.model ?? ctx?.model ? ['--model', task?.model ?? ctx?.model] : []),
         ...(sessionId ? ['--resume', sessionId] : []),
         ...files,

@@ -215,16 +215,17 @@ const sessionHook = (engine) => {
 
 /** Approval lane for managed spawns: an installed hook covers managed
  * sessions too (channel='hook' or a legacy record), 'off' silences them,
- * otherwise claude always rides the protocol lane — phone-spawned turns card
- * the phone by default with zero config writes. Owner-run CLI sessions stay
- * unmanaged unless the hook is installed. */
+ * otherwise the claude engines always ride the protocol lane — phone-spawned
+ * turns card the phone by default with zero config writes (the desktop
+ * adapter spawns the same headless -p, so it shares the managed default).
+ * Owner-run CLI sessions stay unmanaged unless the hook is installed. */
 const approvalChannel = (engine) => {
   const rec = hookIntent(engine);
   if (rec?.enabled === true) {
     if (rec.channel === 'off') return null;
     return rec.channel === 'protocol' ? 'protocol' : 'hook';
   }
-  return engine === 'claude' ? 'protocol' : null;
+  return engine === 'claude' || engine === 'claude-desktop' ? 'protocol' : null;
 };
 
 /** Write the injected settings payload under our own dir (rewrite-if-changed)
@@ -1731,9 +1732,15 @@ const spawnCwd = (t) => t.cwd && existsSync(t.cwd) ? t.cwd
 // is surfaced (transcript rows AND derived titles).
 const stripPhoneTools = (text) => text.replace(/\n\n\[Phone tools\][\s\S]*$/, '');
 
+// The claude wording follows the approval lane: on the protocol lane the
+// native AskUserQuestion card is ours (permission_prompt forwards it to the
+// phone) so nothing is banned; off that lane headless AUQ fires into a void
+// and is denied outright — say which world the model is in.
 const mcpToolsNote = () => (ENGINE === 'codex' || ENGINE === 'codex-desktop'
   ? '\n\n[Phone tools] To ask the user anything — a choice, a confirmation, a value — call the files.ask_user tool: it raises a card on their phone and the answer comes back as the tool result. Do NOT call request_user_input — it is disabled in this mode. To hand the user a file, call files.files_stage. Never just type questions or options in chat when the card fits.'
-  : '\n\n[Phone tools] To ask the user anything — a choice, a confirmation, a value — call the mcp__files__ask_user tool: it raises a card on their phone and the answer comes back as the tool result. Do NOT call AskUserQuestion — it is disabled in this mode. To hand the user a file, call mcp__files__files_stage. Never just type questions or options in chat when the card fits.');
+  : approvalChannel(ENGINE) === 'protocol'
+    ? '\n\n[Phone tools] To ask the user anything — a choice, a confirmation, a value — call the mcp__files__ask_user tool: it raises a card on their phone and the answer comes back as the tool result. AskUserQuestion also reaches the phone through the approval card. To hand the user a file, call mcp__files__files_stage. Never just type questions or options in chat when the card fits.'
+    : '\n\n[Phone tools] To ask the user anything — a choice, a confirmation, a value — call the mcp__files__ask_user tool: it raises a card on their phone and the answer comes back as the tool result. Do NOT call AskUserQuestion — it is disabled in this mode. To hand the user a file, call mcp__files__files_stage. Never just type questions or options in chat when the card fits.');
 const withToolNote = (t, instruction) => {
   if (t.mcpToolsAnnounced || t.phoneTools === false
       || !['codex', 'claude'].includes(ENGINE)) return instruction;
@@ -2230,6 +2237,11 @@ const permissionPrompt = async (args) => {
     if (!questions.length) return { behavior: 'deny', message: 'empty questions' };
     const answers = {};
     for (const q of questions) {
+      // Claude keys answers by full question text — a question missing it can
+      // still card the phone but the answer can never be delivered back (the
+      // paseo provider guards the same contract and refuses an allow with no
+      // question-text-keyed answers).
+      const questionText = String(q?.question ?? '');
       const options = (Array.isArray(q?.options) ? q.options : [])
         .map((o) => String(o?.label ?? '')).filter(Boolean).slice(0, 8);
       const rid = await postCard(
@@ -2237,7 +2249,10 @@ const permissionPrompt = async (args) => {
         String(q?.question ?? q?.header ?? '请回答').slice(0, 480), options);
       const a = await waitAnswer(rid);
       if (a === null) return { behavior: 'deny', message: 'question timed out' };
-      answers[String(q?.question ?? '')] = a;
+      if (questionText) answers[questionText] = a;
+    }
+    if (!Object.keys(answers).length) {
+      return { behavior: 'deny', message: 'no deliverable answers' };
     }
     return { behavior: 'allow', updatedInput: { ...input, answers } };
   }
