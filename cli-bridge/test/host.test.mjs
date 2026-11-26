@@ -5,7 +5,7 @@
 // Run: node --test cli-bridge/test/host.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, readFileSync, chmodSync, copyFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, readFileSync, readdirSync, chmodSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -754,6 +754,43 @@ test('claude-desktop rides the managed claude lanes', async () => {
     argv = h.argvLines()[2];
     assert.ok(argv.includes('--settings'), 'hook lane injects the payload file');
     assert.equal(argv[argv.indexOf('--disallowedTools') + 1], 'AskUserQuestion');
+  } finally { h.close(); }
+});
+
+// The desktop app's session list is meta-driven — a bare transcript never
+// surfaces there. A phone spawn must therefore register a local_*.json
+// under the app's local-org bucket pointing at its transcript.
+test('claude-desktop registers a session meta the app can list', async () => {
+  const h = await serve({}, null, 'claude-desktop');
+  try {
+    const metaRoot = join(h.home,
+      ...(process.platform === 'win32'
+        ? ['AppData', 'Local', 'Claude-3p'] : ['Library', 'Application Support', 'Claude-3p']),
+      'claude-code-sessions');
+    const envId = randomUUID(), org = '00000000-0000-4000-8000-000000000001';
+    const metaDir = join(metaRoot, envId, org);
+    mkdirSync(metaDir, { recursive: true });
+    writeFileSync(join(metaRoot, envId, org + '.profile-origin.json'),
+      JSON.stringify({ mode: 'local', org }));
+
+    const t = await h.launch('visible in the desktop app');
+    assert.equal(t.status, 200, t.text);
+    await h.terminal(t.body.taskId);
+    const sid = (await h.facts(t.body.taskId)).nativeSessionId;
+    assert.ok(sid, 'init carried a native session id');
+
+    const files = readdirSync(metaDir).filter((f) => f.startsWith('local_'));
+    assert.equal(files.length, 1, 'exactly one meta stub was written');
+    const meta = JSON.parse(readFileSync(join(metaDir, files[0]), 'utf8'));
+    assert.equal(meta.cliSessionId, sid, 'meta points at our transcript');
+    assert.equal(meta.sessionId, files[0].replace(/\.json$/, ''));
+    assert.equal(meta.cwd, h.project, 'meta cwd is the spawn cwd');
+    assert.equal(meta.originCwd, h.project);
+    assert.ok(meta.title.includes('visible in the desktop app'), 'title rides the first user text');
+    assert.equal(meta.titleSource, 'auto');
+    assert.equal(meta.isArchived, false);
+    assert.ok(Number(meta.completedTurns) >= 1, 'result bumped the turn count');
+    assert.ok(Number(meta.lastActivityAt) >= Number(meta.createdAt));
   } finally { h.close(); }
 });
 

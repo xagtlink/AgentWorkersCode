@@ -12,18 +12,20 @@
 // phone-launched claude turn creates today.
 import { homedir } from 'node:os';
 import { existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
-import { join, basename } from 'node:path';
+import { join, basename, dirname } from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 const PROJECTS = join(homedir(), '.claude', 'projects');
 const META_ROOTS = [
   join(homedir(), 'Library', 'Application Support', 'Claude-3p', 'claude-code-sessions'),
   join(homedir(), 'Library', 'Application Support', 'Claude', 'claude-code-sessions'),
-  // Windows installs under LOCALAPPDATA — the roaming APPDATA roots stay as
-  // a fallback for portable/roaming-profile setups.
-  ...(process.env.LOCALAPPDATA
-    ? [join(process.env.LOCALAPPDATA, 'Claude-3p', 'claude-code-sessions'),
-       join(process.env.LOCALAPPDATA, 'Claude', 'claude-code-sessions')]
+  // Windows keeps the meta under LOCALAPPDATA — derive it from homedir()
+  // rather than the env var so sandboxed HOME in tests stays hermetic.
+  ...(process.platform === 'win32'
+    ? [join(homedir(), 'AppData', 'Local', 'Claude-3p', 'claude-code-sessions'),
+       join(homedir(), 'AppData', 'Local', 'Claude', 'claude-code-sessions')]
     : []),
+  // Roaming APPDATA stays a fallback for portable/roaming-profile setups.
   ...(process.env.APPDATA
     ? [join(process.env.APPDATA, 'Claude-3p', 'claude-code-sessions'),
        join(process.env.APPDATA, 'Claude', 'claude-code-sessions')]
@@ -160,6 +162,101 @@ const transcript = (id, mine) => {
   } catch { return null; }
 };
 
+// ---- desktop session registration (local_*.json meta) ----
+// The app's session list is meta-driven — it never scans ~/.claude/projects
+// for meta-less transcripts, so a headless `claude -p` spawn stays invisible
+// there no matter how often the app restarts. Writing a minimal
+// local_<uuid>.json under the app's "local" org bucket — cliSessionId
+// pointing at our transcript — makes the session first-class: it lists,
+// opens, resumes, and the app maintains the meta from then on.
+let metaDirCache;
+const localMetaDir = () => {
+  if (metaDirCache !== undefined) return metaDirCache;
+  metaDirCache = '';
+  for (const root of META_ROOTS) {
+    let envs; try { envs = readdirSync(root, { withFileTypes: true }); } catch { continue; }
+    for (const env of envs) {
+      if (!env.isDirectory()) continue;
+      const envDir = join(root, env.name);
+      let orgs; try { orgs = readdirSync(envDir, { withFileTypes: true }); } catch { continue; }
+      for (const org of orgs) {
+        if (!org.isDirectory()) continue;
+        try {
+          const p = JSON.parse(readFileSync(join(envDir, org.name + '.profile-origin.json'), 'utf8'));
+          if (p?.mode === 'local') { metaDirCache = join(envDir, org.name); return metaDirCache; }
+        } catch {}
+      }
+    }
+  }
+  return metaDirCache;
+};
+
+const gitAnchors = (cwd) => {
+  for (let dir = cwd, i = 0; dir && i < 8; i += 1) {
+    if (existsSync(join(dir, '.git'))) {
+      return [{ gitRoot: dir, commonDir: join(dir, '.git'), trustedAt: Date.now() }];
+    }
+    const up = dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+  return [];
+};
+
+const metaFileFor = (cliSessionId) => {
+  for (const file of metaFiles()) {
+    try {
+      if (JSON.parse(readFileSync(file, 'utf8'))?.cliSessionId === cliSessionId) return file;
+    } catch {}
+  }
+  return '';
+};
+
+const writeMeta = (file, meta) => {
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    const tmp = file + '.tmp';
+    writeFileSync(tmp, JSON.stringify(meta));
+    renameSync(tmp, file);
+  } catch {}
+};
+
+const registerMeta = (task, cliSessionId, cwd) => {
+  const dir = localMetaDir();
+  if (!dir || !cliSessionId || !cwd || metaFileFor(cliSessionId)) return;
+  const id = 'local_' + randomUUID();
+  const now = Date.now();
+  const title = String(
+    task?.publicMessages?.find(m => m?.role === 'user' && typeof m.text === 'string')?.text ?? ''
+  ).slice(0, 512);
+  writeMeta(join(dir, id + '.json'), {
+    sessionId: id,
+    cliSessionId,
+    cwd, originCwd: cwd,
+    gitAnchors: gitAnchors(cwd),
+    lastFocusedAt: now, createdAt: now, lastActivityAt: now, lastTurnEdgeAt: now,
+    model: task?.model ?? '',
+    effort: task?.effort ?? 'high',
+    isArchived: false,
+    title, titleSource: 'auto',
+    permissionMode: 'bypassPermissions',
+    enabledMcpTools: {}, remoteMcpServersConfig: [],
+    chromePermissionMode: 'skip_all_permission_checks',
+    completedTurns: 0,
+  });
+};
+
+const touchMeta = (cliSessionId) => {
+  const file = metaFileFor(cliSessionId);
+  if (!file) return;
+  try {
+    const m = JSON.parse(readFileSync(file, 'utf8'));
+    m.lastActivityAt = m.lastTurnEdgeAt = Date.now();
+    m.completedTurns = (Number(m.completedTurns) || 0) + 1;
+    writeMeta(file, m);
+  } catch {}
+};
+
 // ---- phone-permission hook (session injection under this engine's key) ---
 const HOOK_DIR = join(homedir(), '.agent-gateway', 'hooks');
 const STAGED_HOOK = join(HOOK_DIR, 'agent_pre_tool.py');
@@ -287,6 +384,7 @@ export default {
       // and the permission layer stays live (no skip flag). Off the
       // protocol lane the headless card fires into a void: deny it
       // outright like the claude CLI engine does.
+      if (task) task.desktopCwd = task.cwd || ctx?.projectDir || '';
       const files = ctx?.files && task?.taskId && task.phoneTools !== false
         ? filesConfig(task, ctx.files) : [];
       if (files.length && task) task.filesMcp = true;
@@ -313,6 +411,7 @@ export default {
     onEvent: (row, task, addMessage) => {
       if (row.type === 'system' && row.subtype === 'init' && typeof row.session_id === 'string') {
         task.nativeSessionId = row.session_id;
+        registerMeta(task, row.session_id, task.desktopCwd || task.cwd || '');
       }
       if (row.type === 'stream_event') {
         const ev = row.event ?? {};
@@ -332,6 +431,7 @@ export default {
         if (typeof row.session_id === 'string') task.nativeSessionId = row.session_id;
         if (typeof row.result === 'string' && row.result.trim()) task.output = row.result;
         const ok = row.subtype === 'success' && row.is_error !== true;
+        if (ok) touchMeta(task.nativeSessionId);
         if (!ok) {
           const raw = String(task.output ?? '').toLowerCase();
           if (['login expired', 'not logged in', 'please run /login', 'invalid api key',
