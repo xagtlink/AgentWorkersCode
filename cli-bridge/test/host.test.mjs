@@ -780,6 +780,29 @@ test('task cwd pins the session to a caller workspace', async () => {
   } finally { h.close(); }
 });
 
+// The phone's create form offers workspace dirs for the session cwd pick:
+// the bridge project first, then dirs earlier sessions were pinned to —
+// newest first, deduped.
+test('workspaces listing: bridge project first, pinned cwds follow', async () => {
+  const h = await serve({}, null, 'codex-desktop');
+  try {
+    const before = (await h.call('/local/v1/identity')).body.workspaces;
+    assert.deepEqual(before, [h.project], 'only the bridge project initially');
+
+    const other = mkdtempSync(join(tmpdir(), 'cb-ws-'));
+    const t = await h.launch('pinned turn', { cwd: other });
+    assert.equal(t.status, 200, t.text);
+
+    const after = (await h.call('/local/v1/identity')).body.workspaces;
+    assert.deepEqual(after, [resolve(h.project), resolve(other)],
+      'pinned workspace joins the listing after the bridge project');
+    const pre = await h.call('/local/v1/task-preflights',
+      { projectId: 'workspace', engineId: 'codex-desktop' });
+    assert.equal(pre.status, 200, pre.text);
+    assert.deepEqual(pre.body.workspaces, after, 'preflight advertises the same listing');
+  } finally { h.close(); }
+});
+
 // The desktop app's session list is meta-driven — a bare transcript never
 // surfaces there. A phone spawn must therefore register a local_*.json
 // under the app's local-org bucket pointing at its transcript.

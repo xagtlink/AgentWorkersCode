@@ -2688,8 +2688,31 @@ const preflight = () => {
     workingCopyPolicy: 'COMMITTED_BASE_ONLY',
     executionModes: ['WORKSPACE_TASK'], policyPreset: null,
     models: modelCatalog(),
+    // Workspace dirs the create form offers for the session's cwd pick.
+    workspaces: projects(),
     ...(provider ? { provider } : {}),
   };
+};
+
+// Workspace candidates for the phone's session-create picker: the bridge
+// project first, then every workspace a ledger session was pinned to,
+// newest first. Deduped absolute dirs; a stale entry that vanished from
+// disk still lists (history honesty) but fails cwd validation at create.
+const projects = () => {
+  const seen = new Set();
+  const out = [];
+  const push = (dir) => {
+    if (typeof dir === 'string' && isAbsolute(dir) && !seen.has(dir)) {
+      seen.add(dir); out.push(dir);
+    }
+  };
+  push(PROJECT_DIR);
+  for (const t of Object.values(ledger.tasks)
+      .sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')))) {
+    push(t.cwd);
+    if (out.length >= 12) break;
+  }
+  return out;
 };
 
 const identity = () => ({
@@ -2700,6 +2723,7 @@ const identity = () => ({
   ...(adapterProblems.length ? { adapterProblems } : {}),
   contracts: ['worker-host/1', 'worker-local/1', 'mac-native-input/1'],
   supportedPaths: ['/local/v1', '/worker-host/v1/manifest'],
+  workspaces: projects(),
   capabilities: { items: [] },
 });
 const BOOT_ID = randomUUID();
