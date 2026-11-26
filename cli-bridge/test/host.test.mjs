@@ -48,7 +48,8 @@ async function serve(env = {}, executableOverride = null, engine = 'claude') {
   if (process.platform !== 'win32') chmodSync(FIXTURE, 0o755);
   const child = spawn(process.execPath, [HOST, 'serve',
     '--engine', engine, '--state', state, '--port', String(port),
-    '--project', project, '--executable', executable], {
+    '--project', project,
+    ...(executableOverride === 'none' ? [] : ['--executable', executable])], {
     env: { ...process.env, WORKER_LOCAL_TOKEN: TOKEN, HOME: home, USERPROFILE: home,
       FIXTURE_CONF: conf, CLI_BRIDGE_WATCH_TICK_MS: '60', ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -753,6 +754,23 @@ test('claude-desktop rides the managed claude lanes', async () => {
     argv = h.argvLines()[2];
     assert.ok(argv.includes('--settings'), 'hook lane injects the payload file');
     assert.equal(argv[argv.indexOf('--disallowedTools') + 1], 'AskUserQuestion');
+  } finally { h.close(); }
+});
+
+// A 'both' engine whose CLI is absent must not take the worker down: the
+// store side still serves (sessions/history), spawn attempts fail per-turn.
+test('opencode store-only degrade: dead bin keeps serve up, task fails honestly', async () => {
+  const h = await serve({ PATH: '' }, 'none', 'opencode');
+  try {
+    const id = await h.call('/local/v1/identity');
+    assert.equal(id.status, 200);
+    assert.equal(id.body.engine?.id, 'opencode');
+    const t = await h.launch('list something');
+    assert.equal(t.status, 200, t.text);
+    await h.terminal(t.body.taskId);
+    assert.equal((await h.facts(t.body.taskId)).state, 'FAILED');
+    const alive = await h.call('/local/v1/identity');
+    assert.equal(alive.status, 200, 'worker survives the failed spawn');
   } finally { h.close(); }
 });
 

@@ -1475,7 +1475,17 @@ let engineVersion = 'read-only';
 if (resolved) {
   try {
     engineVersion = execFileSync(resolved.cmd, [...resolved.pre, '--version'], { encoding: 'utf8' }).trim();
-  } catch { console.error(`${EXECUTABLE || engine.bin} not runnable`); process.exit(2); }
+  } catch {
+    // 'both' engines are still worth serving for their store alone — a dead
+    // CLI demotes this worker to read-only instead of crash-looping it.
+    // An explicit --executable pin stays fatal: the caller asked for that
+    // exact binary.
+    if (!EXECUTABLE && STORES[ENGINE]) {
+      console.error(`warn: ${engine.bin} not runnable — serving store sessions only`);
+    } else {
+      console.error(`${EXECUTABLE || engine.bin} not runnable`); process.exit(2);
+    }
+  }
 }
 
 // ---- durable ledger ------------------------------------------------------------
