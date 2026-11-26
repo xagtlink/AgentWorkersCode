@@ -2009,6 +2009,9 @@ const facts = (t) => ({
   phoneTools: t.phoneTools === false ? 'off' : t.filesMcp === true ? 'attached' : 'none',
   currentCommandId: t.currentCommandId ?? null,
   createdAt: t.createdAt, updatedAt: t.updatedAt,
+  // The workspace this session is pinned to (create-time pick or adoption
+  // stamp) — the phone needs it to label the session honestly.
+  ...(t.cwd ? { cwd: t.cwd } : {}),
   goal: t.instruction, displayName: t.instruction.split(/\r?\n/, 1)[0].slice(0, 128),
   instruction: t.instruction,
   output: t.output ?? '',
@@ -3229,6 +3232,14 @@ const routes = async (method, seg, taskId, body, query, req) => {
     // engine carries it. An explicit true is meaningless — the lane is
     // either available or not, never forceable.
     if (body.phoneTools !== undefined && body.phoneTools !== false) fail('INVALID_REQUEST', 400);
+    // Sessions may pin a working directory other than the bridge project —
+    // a user with several workspaces picks where the session lives (the
+    // desktop apps group their recents by the session's cwd). Own tasks are
+    // not adoption claims, so any existing absolute dir is allowed.
+    if (body.cwd !== undefined
+        && (typeof body.cwd !== 'string' || !isAbsolute(body.cwd) || !existsSync(body.cwd))) {
+      fail('INVALID_REQUEST', 400);
+    }
     // Adopt an existing vendor-CLI session (codex rollout / claude transcript /
     // gemini chat): the task carries the imported messages as provenance and
     // the submitted instruction runs as the first real turn — the adoption
@@ -3376,6 +3387,10 @@ const routes = async (method, seg, taskId, body, query, req) => {
       createdAt: now(), updatedAt: now(),
       instruction: body.instruction, output: '',
       publicMessages: adoptedMessages ?? [], inputRequests: {},
+      // The phone picks the workspace the session belongs to at create
+      // time — but an adoption's own cwd wins: --resume only finds the
+      // transcript under the project it was born in.
+      ...(body.cwd ? { cwd: resolve(body.cwd) } : {}),
       ...(adoption ? { adoption, ...(adoption.cwd ? { cwd: adoption.cwd } : {}) } : {}),
       ...(body.model !== undefined ? { model: body.model } : {}),
       ...(body.effort !== undefined ? { effort: body.effort } : {}),

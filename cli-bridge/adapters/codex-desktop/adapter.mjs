@@ -351,7 +351,9 @@ export default {
         WRAPPER, '--codex', BIN,
         '--prompt', prompt,
         ...(sessionId ? ['--session', sessionId] : []),
-        ...(ctx?.projectDir ? ['--cwd', ctx.projectDir] : []),
+        // The task's own cwd (phone-picked workspace at create) wins over
+        // the bridge project — the app groups recents by thread cwd.
+        ...((task?.cwd || ctx?.projectDir) ? ['--cwd', task?.cwd || ctx?.projectDir] : []),
         '--sandbox', sandbox,
         ...(mode === 'phone' ? ['--approval', 'on-request'] : []),
         ...(Object.keys(cfg).length ? ['--config-json', JSON.stringify(cfg)] : []),

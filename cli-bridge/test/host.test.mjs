@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, readFileSync, readdirSync, chmodSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
@@ -754,6 +754,29 @@ test('claude-desktop rides the managed claude lanes', async () => {
     argv = h.argvLines()[2];
     assert.ok(argv.includes('--settings'), 'hook lane injects the payload file');
     assert.equal(argv[argv.indexOf('--disallowedTools') + 1], 'AskUserQuestion');
+  } finally { h.close(); }
+});
+
+// A phone user with several workspaces picks where a new session lives:
+// body.cwd lands on the task and the desktop thread is started under it —
+// the app groups its recents by that cwd.
+test('task cwd pins the session to a caller workspace', async () => {
+  const h = await serve({}, null, 'codex-desktop');
+  try {
+    const other = mkdtempSync(join(tmpdir(), 'cb-otherproj-'));
+    const t = await h.launch('other project turn', { cwd: other });
+    assert.equal(t.status, 200, t.text);
+    await wait(() => h.argvLines().length >= 1);
+    const argv = h.argvLines()[0];
+    assert.equal(argv[argv.indexOf('--cwd') + 1], other,
+      'thread starts under the picked workspace');
+    assert.equal((await h.facts(t.body.taskId)).cwd, resolve(other),
+      'task records the pinned cwd');
+
+    const bad = await h.launch('nowhere', { cwd: join(other, 'missing-xyz') });
+    assert.equal(bad.status, 400, 'non-existent cwd is rejected');
+    const rel = await h.launch('relative', { cwd: 'somewhere/else' });
+    assert.equal(rel.status, 400, 'non-absolute cwd is rejected');
   } finally { h.close(); }
 });
 
