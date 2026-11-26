@@ -56,9 +56,9 @@ async function serve(env = {}, executableOverride = null, engine = 'claude') {
   });
   let stderr = '';
   child.stderr.on('data', (d) => { stderr += d; });
-  const call = async (path, body) => {
+  const call = async (path, body, override) => {
     const r = await fetch(`http://127.0.0.1:${port}${path}`, {
-      method: body ? 'POST' : 'GET',
+      method: override ?? (body ? 'POST' : 'GET'),
       headers: { authorization: 'Bearer ' + TOKEN,
         ...(body ? { 'content-type': 'application/json' } : {}) },
       body: body ? JSON.stringify(body) : undefined,
@@ -800,6 +800,42 @@ test('workspaces listing: bridge project first, pinned cwds follow', async () =>
       { projectId: 'workspace', engineId: 'codex-desktop' });
     assert.equal(pre.status, 200, pre.text);
     assert.deepEqual(pre.body.workspaces, after, 'preflight advertises the same listing');
+  } finally { h.close(); }
+});
+
+// Escape-pod terminals: a raw host shell the phone drives over the bridge —
+// spawn, stdin writes, polled seq'd output, close. Pipe-mode (no PTY), so
+// the contract is command output, not full-screen TUI fidelity.
+test('terminal escape pod: spawn, input, polled output, close', async () => {
+  const h = await serve();
+  try {
+    const created = await h.call('/local/v1/terminals', {});
+    assert.equal(created.status, 200, created.text);
+    const id = created.body.terminalId;
+    assert.ok(id.startsWith('term-'));
+    assert.equal(created.body.cwd, h.project, 'pod lands in the bridge project dir');
+
+    const nl = process.platform === 'win32' ? '\r\n' : '\n';
+    const sent = await h.call(`/local/v1/terminals/${id}/input`, { data: `echo pod-ok-7f3${nl}` });
+    assert.equal(sent.status, 200, sent.text);
+    await wait(async () => {
+      const ev = await h.call(`/local/v1/terminals/${id}/events?since=0`);
+      return ev.body.items.some((c) => c.data.includes('pod-ok-7f3'));
+    });
+
+    // Incremental read: since=<seen> returns only newer chunks.
+    const all = (await h.call(`/local/v1/terminals/${id}/events?since=0`)).body.items;
+    const maxSeq = Math.max(...all.map((c) => c.seq));
+    const none = await h.call(`/local/v1/terminals/${id}/events?since=${maxSeq}`);
+    assert.equal(none.body.items.length, 0, 'since filter is incremental');
+
+    const listed = await h.call('/local/v1/terminals');
+    assert.ok(listed.body.items.some((x) => x.terminalId === id && x.alive === true));
+
+    const dead = await h.call(`/local/v1/terminals/${id}/close`, {});
+    assert.equal(dead.status, 200, dead.text);
+    const inputAfterKill = await h.call(`/local/v1/terminals/${id}/input`, { data: 'x' });
+    assert.equal(inputAfterKill.status, 400, 'closed pod refuses input');
   } finally { h.close(); }
 });
 
