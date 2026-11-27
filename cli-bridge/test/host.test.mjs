@@ -12,6 +12,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
+import { createServer as createHttpServer } from 'node:http';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const HOST = join(ROOT, '..', 'host.mjs');
@@ -914,5 +915,63 @@ test('phoneTools opt-out: no mcp argv, no note, facts report off vs attached', a
     assert.ok(argv2.includes('--mcp-config'));
     assert.match(argv2[argv2.indexOf('-p') + 1], /mcp__files__ask_user/);
     assert.equal((await h.facts(on.body.taskId)).phoneTools, 'attached');
+  } finally { h.close(); }
+});
+
+// Agent mail: the task-scoped /mail/* leaf is a pure passthrough to the
+// member API — files.key opens it, the member credential rides in host env,
+// and an absent upstream link reports MAIL_CHANNEL_OFF instead of a hang.
+test('mail proxy: files.key scoped passthrough, member token stays in env', async () => {
+  const seen = [];
+  const upstream = createHttpServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      seen.push({ method: req.method, url: req.url,
+        auth: req.headers.authorization, body: raw });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(req.url.includes('/send')
+        ? { messageId: 'm1', from: 'a-x@agent.steercrew.com', to: 'bob@gmail.com' }
+        : { addresses: [{ address: 'a-x@agent.steercrew.com' }] }));
+    });
+  });
+  const uport = await new Promise((r) => upstream.listen(0, '127.0.0.1',
+    () => r(upstream.address().port)));
+  const h = await serve({ PAC_MEMBER_API: 'http://127.0.0.1:' + uport,
+    PAC_MEMBER_TOKEN: 'member-secret' });
+  try {
+    const t = await h.launch('mail me');
+    assert.equal(t.status, 200, t.text);
+    const send = await h.call(`/local/v1/tasks/${t.body.taskId}/mail/send`,
+      { to: 'bob@gmail.com', subject: 'done', body: 'report attached' });
+    assert.equal(send.status, 200, send.text);
+    assert.equal(send.body.messageId, 'm1');
+    assert.equal(seen[0].url, '/api/daily/v1/member/mail/send');
+    assert.equal(seen[0].auth, 'Bearer member-secret');
+    assert.deepEqual(JSON.parse(seen[0].body),
+      { to: 'bob@gmail.com', subject: 'done', body: 'report attached' });
+
+    // files.key — the credential the spawned CLI's MCP children actually
+    // hold — opens the same leaf; a random bearer does not.
+    const filesKey = readFileSync(join(h.state, 'files.key'), 'utf8').trim();
+    const viaFilesKey = await fetch(
+      `http://127.0.0.1:${h.port}/local/v1/tasks/${t.body.taskId}/mail/addresses`,
+      { headers: { authorization: 'Bearer ' + filesKey } });
+    assert.equal(viaFilesKey.status, 200);
+    const denied = await fetch(
+      `http://127.0.0.1:${h.port}/local/v1/tasks/${t.body.taskId}/mail/addresses`,
+      { headers: { authorization: 'Bearer nope' } });
+    assert.equal(denied.status, 401);
+  } finally { h.close(); upstream.close(); }
+});
+
+test('mail proxy: no member link answers MAIL_CHANNEL_OFF', async () => {
+  const h = await serve({ PAC_MEMBER_API: '', PAC_MEMBER_TOKEN: '' });
+  try {
+    const t = await h.launch('mail me');
+    assert.equal(t.status, 200, t.text);
+    const r = await h.call(`/local/v1/tasks/${t.body.taskId}/mail/addresses`);
+    assert.equal(r.status, 503);
+    assert.equal(r.body.code, 'MAIL_CHANNEL_OFF');
   } finally { h.close(); }
 });
