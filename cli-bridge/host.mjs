@@ -2834,8 +2834,69 @@ const harvestGeneratedImages = (t) => {
   }
 };
 
+// Models also deliver by *mentioning* a file — an absolute path in prose or a
+// file:// / markdown link. Whatever the turn's assistant text surfaces and
+// the filesystem backs (exists, written during this turn, passes the usual
+// scans) is as deliberate a hand-off as files_stage. Loose mentions stay
+// uncaptured: an old file the model merely names never matches the mtime
+// window, and system internals are excluded by path root.
+const TEXT_PATH_RE = /(?:file:\/\/)?(\/(?:[^\n"'`<>(){}\[\]\/]+\/)+[^\n"'`<>(){}\[\]\/]+\.[A-Za-z0-9]{1,10})/g;
+const TEXT_PATH_EXCLUDE_ROOTS = ['/etc/', '/usr/', '/bin/', '/sbin/', '/System/', '/Library/',
+  '/dev/', '/proc/', '/private/var/', '/var/', '/opt/homebrew/', '/node_modules/', '/.git/'];
+const TEXT_PATH_EXCLUDE_DIRS = /\/(node_modules|\.git|\.idea|\.vscode|__pycache__|\.venv|venv)\//;
+const TEXT_PATH_EXCLUDE_FILES = /^\.|\.(lock|log|tmp|bak|swp|pyc|o|dSYM)$/i;
+const TEXT_MIME_BY_EXT = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+  svg: 'image/svg+xml', pdf: 'application/pdf', md: 'text/markdown', txt: 'text/plain',
+  html: 'text/html', htm: 'text/html', csv: 'text/csv', json: 'application/json',
+  zip: 'application/zip', mp4: 'video/mp4', mov: 'video/quicktime',
+  mp3: 'audio/mpeg', wav: 'audio/wav', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+};
+
+const textFileRefs = (t) => {
+  const refs = new Map();
+  const text = t.publicMessages.filter((m) => m.role === 'assistant').map((m) => m.text).join('\n');
+  for (const m of text.matchAll(TEXT_PATH_RE)) {
+    let p = m[1]?.replace(/[\)\]\.,;:'"`]+$/, '');
+    // Filenames/dirs may contain spaces — walk the candidate back to the
+    // longest prefix that actually exists before giving up.
+    while (p && !existsSync(p)) {
+      const i = p.lastIndexOf(' ');
+      if (i <= 0) { p = null; break; }
+      p = p.slice(0, i).replace(/[\)\]\.,;:'"`]+$/, '');
+    }
+    if (!p || p.length > 400 || TEXT_PATH_EXCLUDE_ROOTS.some((r) => p.startsWith(r))
+        || TEXT_PATH_EXCLUDE_DIRS.test(p) || TEXT_PATH_EXCLUDE_FILES.test(basename(p))) continue;
+    if (!refs.has(p)) refs.set(p, p);
+  }
+  return [...refs.values()].slice(0, 8);
+};
+
+const alreadyStaged = (t, real) => {
+  try {
+    const sha = hashBytes(readFileSync(real));
+    return Object.values(ledger.files).some((f) => f.taskId === t.taskId && f.sha256 === sha);
+  } catch { return false; }
+};
+
+const harvestTextFileRefs = (t) => {
+  for (const ref of textFileRefs(t)) {
+    try {
+      const real = realpathSync(ref);
+      const s = lstatSync(real);
+      if (!s.isFile() || s.mtimeMs < (t.imageHarvestAfterMs ?? 0) - 5000 || alreadyStaged(t, real)) continue;
+      const ext = basename(real).split('.').pop()?.toLowerCase() ?? '';
+      const row = fileMeta(stageResolved(t, real, basename(real), TEXT_MIME_BY_EXT[ext]));
+      postFileCard(t, row);
+    } catch { continue; }
+  }
+};
+
 const sealTurnFiles = (t) => {
   harvestGeneratedImages(t);
+  harvestTextFileRefs(t);
   if (t.cwd && t.cwd !== PROJECT_DIR) return;
   try { sealArtifacts(t, true); }
   catch { /* file inventory failure must not change the execution verdict */ }
