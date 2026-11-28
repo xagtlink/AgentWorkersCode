@@ -375,6 +375,10 @@ export default {
         addMessage('assistant', '已排入 Codex 桌面会话队列…');
         return null;
       }
+      if (row.type === 'turn_started') {
+        addMessage('assistant', '桌面已开始执行，正在生成回答…');
+        return null;
+      }
       if (row.type === 'delta' && typeof row.text === 'string' && row.text) {
         growLive(task, row.text);
         return null;

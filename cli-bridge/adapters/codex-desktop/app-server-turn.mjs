@@ -5,6 +5,7 @@
 // dispatch by the cli-bridge host; emits the acp-turn JSONL contract:
 //   {"type":"init","session_id":...}
 //   {"type":"queued"}
+//   {"type":"turn_started"}
 //   {"type":"delta","text":...}
 //   {"type":"result","subtype":"success"|"error"|"queued"|"locked","result":...,"session_id"}
 //
@@ -176,6 +177,7 @@ const run = async () => {
   const streamed = new Map(); // itemId -> chars emitted
   let lastAgent = '';
   let terminalAt = 0;
+  let turnSeen = false;
   while (Date.now() < deadline) {
     let turns;
     try {
@@ -185,6 +187,7 @@ const run = async () => {
     const turn = findTurn(turns, clientId);
     if (turn) {
       stopRewakes();
+      if (!turnSeen) { turnSeen = true; emit({ type: 'turn_started' }); }
       for (const it of turn.items ?? []) {
         if (it.type === 'agentMessage' && typeof it.text === 'string') {
           const seen = streamed.get(it.id) ?? 0;
