@@ -2834,6 +2834,40 @@ const harvestGeneratedImages = (t) => {
   }
 };
 
+// The transcript poll doubles as a session-level sweep: a turn the desktop
+// app runs itself has no bridge task to seal, and an interrupted turn can
+// still flush its image after the wrapper already sealed. Cards anchor to the
+// session's newest task — filePoolVisible lists them in the session pool —
+// and dedup runs against every sibling's staged bytes so the per-task sha
+// check in alreadyStaged can't double-post across task boundaries.
+const imageSweepAt = new Map();
+const sweepSessionImages = (engine, sessionId) => {
+  if (!GENERATED_HARVEST_ENGINES.has(engine)) return;
+  const key = engine + ':' + sessionId;
+  if (Date.now() - (imageSweepAt.get(key) ?? 0) < 10_000) return;
+  imageSweepAt.set(key, Date.now());
+  const t = Object.values(ledger.tasks)
+    .filter((x) => x.nativeSessionId === sessionId)
+    .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0];
+  if (!t) return;
+  const dir = join(homedir(), '.codex', 'generated_images', sessionId);
+  let names;
+  try { names = readdirSync(dir); } catch { return; }
+  const cutoff = Date.now() - FILES_TTL_MS;
+  for (const name of names) {
+    if (!GENERATED_IMAGE_RE.test(name)) continue;
+    const real = join(dir, name);
+    try {
+      const s = lstatSync(real);
+      if (!s.isFile() || s.mtimeMs < cutoff) continue;
+      const sha = hashBytes(readFileSync(real));
+      if (Object.values(ledger.files).some((f) => filePoolVisible(t, f) && f.sha256 === sha)) continue;
+      const row = fileMeta(stageResolved(t, real, name, GENERATED_IMAGE_MIME[name.slice(name.lastIndexOf('.') + 1).toLowerCase()]));
+      postFileCard(t, row);
+    } catch { /* a half-written or racing file retries on the next poll */ }
+  }
+};
+
 // Models also deliver by *mentioning* a file — an absolute path in prose or a
 // file:// / markdown link. Whatever the turn's assistant text surfaces and
 // the filesystem backs (exists, written during this turn, passes the usual
@@ -3174,6 +3208,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
     const file = !STORES[engine] ? vendorFile(engine, id) : undefined;
     const stored = await STORES[engine]?.row(id);
     if (!file && !stored) fail('SESSION_NOT_FOUND', 404);
+    sweepSessionImages(engine, id);
     // Store adapters carry cwd on the session row itself; file engines read
     // it out of the transcript. A missing cwd fails the project check.
     if (projectId !== null
