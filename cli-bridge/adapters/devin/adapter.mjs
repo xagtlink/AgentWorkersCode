@@ -57,12 +57,15 @@ const transcript = (id) => {
   const handle = db();
   if (!handle) return null;
   try {
-    return handle.prepare(
+    const rows = handle.prepare(
       `SELECT chat_message FROM message_nodes WHERE session_id = ? ORDER BY created_at`).all(id)
       .map((r) => { try { const m = JSON.parse(r.chat_message);
         return { role: m.role, text: String(m.content ?? '') }; }
       catch { return null; } })
       .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && m.text.trim());
+    // The CLI sometimes double-writes a node — collapse consecutive
+    // identical messages so adopted transcripts don't show every line twice.
+    return rows.filter((m, i) => i === 0 || m.role !== rows[i - 1].role || m.text !== rows[i - 1].text);
   } catch { return null; }
   finally { try { handle.close(); } catch {} }
 };
