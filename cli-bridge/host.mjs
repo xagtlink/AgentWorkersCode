@@ -1493,6 +1493,9 @@ const ledger = existsSync(LEDGER)
 if (!ledger.storeId) ledger.storeId = randomUUID();
 if (!ledger.tasks) ledger.tasks = {};
 if (!ledger.requests) ledger.requests = {};
+// Per-session posture: a follow-up launch on the same native session carries
+// no accessMode of its own — the session's last pick rides here instead.
+if (!ledger.sessionModes) ledger.sessionModes = {};
 if (!ledger.sessionQuestions) ledger.sessionQuestions = {};
 if (!ledger.materialUploads) ledger.materialUploads = {};
 // The files.key credential lets a spawned CLI's MCP child reach the single
@@ -2160,12 +2163,15 @@ const MCP_FILES_SOURCE = `#!/usr/bin/env node
 // pac-files MCP server (stdio JSON-RPC, newline-delimited). Spawned by the
 // vendor CLI — offers files_stage(path) so an agent can hand a workspace file
 // to the user's phone and return immediately (delivery is the bridge's job).
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 
 const PORT = Number(process.env.PAC_BRIDGE_PORT ?? 0);
 const TASK = process.env.PAC_TASK_ID ?? '';
 const STORE = process.env.PAC_STORE_ID ?? '';
 const KEYFILE = process.env.PAC_FILES_KEY_FILE ?? '';
+const ACCESS_MODE = process.env.PAC_ACCESS_MODE ?? '';
+const WS_ROOT = process.env.PAC_WORKSPACE_ROOT ?? '';
 
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
 const reply = (id, result) => send({ jsonrpc: '2.0', id, result });
@@ -2305,6 +2311,42 @@ const permTitle = (tool, input) => {
   if (tool === 'WebSearch') return '搜索 ' + s(input?.query);
   return tool + (cmd || path ? ' ' + (cmd || path) : '');
 };
+// Posture mirror of agent_pre_tool.py: 'open' abstains, 'workspace' confines
+// writes to the project, anything else falls through to the phone card below.
+const SECRET_DIRS = new Set(['.ssh', '.gnupg', '.aws', '.azure', '.kube']);
+const HOME_DIR = process.env.HOME ?? '';
+const realish = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
+const violatesWorkspace = (p, root, home) => {
+  if (p === root || p.startsWith(root + '/')) return false;
+  if (!(p === home || p.startsWith(home + '/'))) return false;
+  const top = p.slice(home.length).replace(/^\\/+/, '').split('/')[0] ?? '';
+  if (SECRET_DIRS.has(top)) return true;
+  return !top.startsWith('.');
+};
+const wsPath = (tok, root) => realish(tok.startsWith('/') ? tok : join(root, tok));
+const workspaceOk = (input) => {
+  if (!WS_ROOT) return true;
+  const root = realish(WS_ROOT), home = realish(HOME_DIR || '/');
+  const bad = (v) => typeof v === 'string' && v.trim()
+    && violatesWorkspace(wsPath(v.trim().replace(/^~/, HOME_DIR), root), root, home);
+  for (const k of ['file_path', 'path', 'old_path', 'new_path', 'notebook_path']) {
+    if (bad(input?.[k])) return false;
+  }
+  if (Array.isArray(input?.files) && input.files.some(bad)) return false;
+  const cmd = Array.isArray(input?.command) ? input.command.join(' ') : input?.command;
+  if (typeof cmd === 'string') {
+    for (const raw of cmd.split(/\\s+/)) {
+      let tok = raw.replace(/^["']+|["']+$/g, '');
+      while (/^\\d|^[><]/.test(tok)) tok = tok.slice(1);
+      if (tok.includes('=') && !/^[/~.]/.test(tok)) tok = tok.split('=', 2)[1] ?? '';
+      if (!tok || tok.includes('://') || tok.startsWith('/dev')) continue;
+      if (!(/^[/~.]|\\/|\\$\\{?HOME\\}?/.test(tok))) continue;
+      const x = tok.replace(/\\$\\{?HOME\\}?/g, HOME_DIR).replace(/^~/, HOME_DIR);
+      if (violatesWorkspace(wsPath(x, root), root, home)) return false;
+    }
+  }
+  return true;
+};
 const permissionPrompt = async (args) => {
   const tool = String(args?.tool_name ?? '');
   const input = args?.input ?? {};
@@ -2334,6 +2376,15 @@ const permissionPrompt = async (args) => {
       return { behavior: 'deny', message: 'no deliverable answers' };
     }
     return { behavior: 'allow', updatedInput: { ...input, answers } };
+  }
+  // Launch-picked posture: 'open' auto-allows tool permissions, 'workspace'
+  // allows only calls confined to the project. AskUserQuestion above still
+  // cards the phone in every mode — it is a question, not a permission.
+  if (ACCESS_MODE === 'open') return { behavior: 'allow' };
+  if (ACCESS_MODE === 'workspace') {
+    return workspaceOk(input)
+      ? { behavior: 'allow' }
+      : { behavior: 'deny', message: 'workspace mode: path escapes the project' };
   }
   const approve = '允许';
   const rid = await postCard('item/requestApproval', permTitle(tool, input), [approve, '拒绝']);
@@ -2596,6 +2647,10 @@ const filesMcpArgv = (t) => {
     PAC_TASK_ID: t.taskId,
     PAC_STORE_ID: ledger.storeId,
     PAC_FILES_KEY_FILE: FILES_KEY_FILE,
+    // The prompt lane enforces the launch-picked posture itself — AGENT_LINK_MODE
+    // only reaches hook-channel children, the MCP server needs its own copy.
+    PAC_ACCESS_MODE: t?.accessMode ?? '',
+    PAC_WORKSPACE_ROOT: spawnCwd(t),
   };
   if (ENGINE === 'codex') {
     const esc = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
@@ -3656,11 +3711,17 @@ const routes = async (method, seg, taskId, body, query, req) => {
       ...(adoption ? { adoption, ...(adoption.cwd ? { cwd: adoption.cwd } : {}) } : {}),
       ...(body.model !== undefined ? { model: body.model } : {}),
       ...(body.effort !== undefined ? { effort: body.effort } : {}),
-      ...(body.accessMode !== undefined ? { accessMode: body.accessMode } : {}),
+      // Posture is a session-level pick: an explicit launch choice wins and is
+      // remembered; a bare follow-up inherits the session's last pick so it
+      // doesn't silently fall back to phone-carding.
+      ...(body.accessMode !== undefined ? { accessMode: body.accessMode }
+        : adoptId && ledger.sessionModes[adoptId]
+          ? { accessMode: ledger.sessionModes[adoptId] } : {}),
       ...(body.phoneTools === false ? { phoneTools: false } : {}),
       baseline: [...inventory()].map(([p, v]) => ({ p, s: v.s, m: v.m })),
     };
     ledger.tasks[t.taskId] = t;
+    if (adoptId && body.accessMode) ledger.sessionModes[adoptId] = body.accessMode;
     ledger.requests[body.requestKey] = {
       requestKey: body.requestKey, taskId: t.taskId, operation: 'LAUNCH',
       state: 'ACCEPTED', result: { taskId: t.taskId, engineId: ENGINE, engineVersion, state: 'ACCEPTED' },
@@ -4060,7 +4121,10 @@ const routes = async (method, seg, taskId, body, query, req) => {
       // late callbacks would land inside the new turn.
       if (intent === 'RESUME' && (t.state !== 'PAUSED' || live.has(t.taskId))) fail('NATIVE_ACTION_UNSUPPORTED', 409);
       if (intent === 'PAUSE') pauseTask(t); else if (intent === 'STOP') stopTask(t);
-      else if (intent === 'ACCESS_MODE') t.accessMode = body.accessMode;
+      else if (intent === 'ACCESS_MODE') {
+        t.accessMode = body.accessMode;
+        if (t.nativeSessionId) ledger.sessionModes[t.nativeSessionId] = body.accessMode;
+      }
       // Control ops settle in the pi vocabulary the phone's admission check
       // requires (APPLIED/REJECTED/FAILED_NO_EFFECT) — 'SUCCEEDED' never
       // matched and left the pending op unresolved.
