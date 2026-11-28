@@ -2775,8 +2775,19 @@ const stagePathForTask = (t, body) => {
   return f;
 };
 
+// Staged deliverables belong to the vendor session, not the spawning task —
+// continued/adopted tasks resume the same nativeSessionId and their /files
+// view must list every sibling's staged files, or a card staged under an
+// earlier task is unreachable once the session moves on.
+const filePoolVisible = (t, f) => {
+  if (f.taskId === t.taskId) return true;
+  const sid = t.nativeSessionId;
+  return !!sid && Object.values(ledger.tasks)
+    .some((other) => other.taskId === f.taskId && other.nativeSessionId === sid);
+};
+
 const listedTaskFiles = (t) => Object.values(ledger.files)
-  .filter((f) => f.taskId === t.taskId && !fileExpired(f) && existsSync(f.staged));
+  .filter((f) => filePoolVisible(t, f) && !fileExpired(f) && existsSync(f.staged));
 
 const sessionFiles = (t) => {
   const artifacts = t.artifactManifest?.items ?? [];
@@ -3857,7 +3868,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
         // pulls alongside the FILE_CARD events feed.
         sweepFiles();
         return { schemaVersion: 'worker-local-files/1', taskId: t.taskId,
-          items: Object.values(ledger.files).filter((f) => f.taskId === t.taskId)
+          items: Object.values(ledger.files).filter((f) => filePoolVisible(t, f))
             .map(fileMeta).sort((a, b) => b.stagedAt.localeCompare(a.stagedAt)) };
       }
       if (sub === 'metrics') return { cost: null, costCoverage: 'UNKNOWN', usageCoverage: 'NATIVE_TASK_TOTAL', configuredModel: 'vendor-cli' };
@@ -3911,7 +3922,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
         && /^file-[a-f0-9]{64}$/.test(rest[3])) {
       sweepFiles();
       const f = ledger.files[rest[3]];
-      if (!f || f.taskId !== t.taskId || !existsSync(f.staged)) fail('FILE_NOT_FOUND', 404);
+      if (!f || !filePoolVisible(t, f) || !existsSync(f.staged)) fail('FILE_NOT_FOUND', 404);
       if (fileExpired(f)) fail('FILE_EXPIRED', 410);
       return fileMeta(f);
     }
@@ -3920,7 +3931,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
       const f = ledger.files[rest[3]];
       const digest = rest[5], rawOffset = rest[6];
       const offset = Number(rawOffset);
-      if (!f || f.taskId !== t.taskId || !existsSync(f.staged)) fail('FILE_NOT_FOUND', 404);
+      if (!f || !filePoolVisible(t, f) || !existsSync(f.staged)) fail('FILE_NOT_FOUND', 404);
       if (fileExpired(f)) fail('FILE_EXPIRED', 410);
       if (f.sha256 !== digest
           || !/^(0|[1-9][0-9]*)$/.test(rawOffset) || !Number.isSafeInteger(offset)
