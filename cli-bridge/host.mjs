@@ -1963,6 +1963,16 @@ const runSideQuestion = (t, q) => {
   });
   liveQuestions.set(q.questionId, child);
   const chunks = [];
+  let lastProgressFlush = 0;
+  const flushProgress = () => {
+    const partial = (chunks.join('\n')
+      || probe.publicMessages.filter((m) => m.role === 'assistant').map((m) => m.text).join('\n'))
+      .slice(0, 8000);
+    if (partial === (q.progress ?? '')) return;
+    q.progress = partial;
+    const at = Date.now();
+    if (at - lastProgressFlush >= 1500) { lastProgressFlush = at; save(); }
+  };
   const collect = (role, text) => { if (role === 'assistant' && text.trim()) chunks.push(text); };
   let stderr = '';
   // A missing CLI (e.g. asking on a read-only bridge with no engines
@@ -1979,6 +1989,7 @@ const runSideQuestion = (t, q) => {
       if (!line.trim()) continue;
       let row; try { row = JSON.parse(line); } catch { continue; }
       eng.onEvent(row, probe, collect);
+      flushProgress();
     }
     if (buf.length > (1 << 20)) buf = buf.slice(-(1 << 20));
   });
@@ -1997,6 +2008,7 @@ const runSideQuestion = (t, q) => {
       .filter((m) => m.role === 'assistant' && m.textComplete !== false)
       .map((m) => m.text).join('\n');
     q.answer = (chunks.join('\n') || sealed).slice(0, 8000);
+    delete q.progress;
     if (!q.answer) {
       const tail = stderr.trim().split('\n').filter(Boolean).slice(-10).join('\n');
       q.answer = tail || '(没有回答)';
@@ -3321,6 +3333,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
           sessionId, questionId: q.questionId, engine: q.engine,
           question: q.question, answer: q.answer, state: q.state,
           askedAt: q.askedAt, answeredAt: q.answeredAt,
+          ...(q.progress ? { progress: q.progress } : {}),
           ...(q.model ? { model: q.model } : {}) });
       }
       items.sort((a, b) => (b.askedAt ?? '').localeCompare(a.askedAt ?? ''));
@@ -3792,6 +3805,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
           items: (t.sideQuestions ?? []).map((q) => ({
             questionId: q.questionId, engine: q.engine, question: q.question,
             answer: q.answer, state: q.state, askedAt: q.askedAt, answeredAt: q.answeredAt,
+            ...(q.progress ? { progress: q.progress } : {}),
             ...(q.model ? { model: q.model } : {}) })) };
       }
       fail('NOT_FOUND', 404);
