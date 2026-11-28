@@ -2816,6 +2816,15 @@ const sessionFiles = (t) => {
 const GENERATED_HARVEST_ENGINES = new Set(['codex', 'codex-desktop']);
 const GENERATED_IMAGE_RE = /^exec-[0-9a-f-]{8,}\.(png|jpe?g|webp)$/i;
 const GENERATED_IMAGE_MIME = { png: 'image/png', webp: 'image/webp', jpg: 'image/jpeg', jpeg: 'image/jpeg' };
+// exec-{uuid}.png means nothing on a phone card — the write time is the only
+// human signal the engine leaves, so the card name carries it down to the
+// second (same-second collisions are a non-case for one generation call).
+const generatedImageName = (name, mtimeMs) => {
+  const d = new Date(mtimeMs);
+  const p = (n) => String(n).padStart(2, '0');
+  return `生成图片-${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
+    + name.slice(name.lastIndexOf('.'));
+};
 
 const harvestGeneratedImages = (t) => {
   const sid = t.nativeSessionId;
@@ -2828,7 +2837,7 @@ const harvestGeneratedImages = (t) => {
     try {
       const s = lstatSync(real);
       if (!s.isFile() || s.mtimeMs < (t.imageHarvestAfterMs ?? 0) - 5000) continue;
-      const row = fileMeta(stageResolved(t, real, name, GENERATED_IMAGE_MIME[name.slice(name.lastIndexOf('.') + 1).toLowerCase()]));
+      const row = fileMeta(stageResolved(t, real, generatedImageName(name, s.mtimeMs), GENERATED_IMAGE_MIME[name.slice(name.lastIndexOf('.') + 1).toLowerCase()]));
       postFileCard(t, row);
     } catch { /* a stale or half-written file must not change the turn verdict */ }
   }
@@ -2861,8 +2870,14 @@ const sweepSessionImages = (engine, sessionId) => {
       const s = lstatSync(real);
       if (!s.isFile() || s.mtimeMs < cutoff) continue;
       const sha = hashBytes(readFileSync(real));
-      if (Object.values(ledger.files).some((f) => filePoolVisible(t, f) && f.sha256 === sha)) continue;
-      const row = fileMeta(stageResolved(t, real, name, GENERATED_IMAGE_MIME[name.slice(name.lastIndexOf('.') + 1).toLowerCase()]));
+      const dup = Object.values(ledger.files).find((f) => filePoolVisible(t, f) && f.sha256 === sha);
+      if (dup) {
+        // Entries staged before the rename still carry exec-*.png — the
+        // session files list reads the live record, so fix the name in place.
+        if (GENERATED_IMAGE_RE.test(dup.name)) { dup.name = generatedImageName(name, s.mtimeMs); save(); }
+        continue;
+      }
+      const row = fileMeta(stageResolved(t, real, generatedImageName(name, s.mtimeMs), GENERATED_IMAGE_MIME[name.slice(name.lastIndexOf('.') + 1).toLowerCase()]));
       postFileCard(t, row);
     } catch { /* a half-written or racing file retries on the next poll */ }
   }
