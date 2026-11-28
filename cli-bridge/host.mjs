@@ -3011,7 +3011,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
         || wait !== undefined && (after === undefined || !Number.isSafeInteger(wait) || wait < 1 || wait > 8)
         || liveSeq !== undefined && (!Number.isSafeInteger(liveSeq) || liveSeq < 0)) fail('INVALID_REQUEST', 400);
     const file = !STORES[engine] ? vendorFile(engine, id) : undefined;
-    const stored = STORES[engine]?.row(id);
+    const stored = await STORES[engine]?.row(id);
     if (!file && !stored) fail('SESSION_NOT_FOUND', 404);
     // Store adapters carry cwd on the session row itself; file engines read
     // it out of the transcript. A missing cwd fails the project check.
@@ -3369,10 +3369,10 @@ const routes = async (method, seg, taskId, body, query, req) => {
       // vendor handle), then this bridge's own vendor root.
       let sessionEngine = null, transcript = null, sessionCwdValue = null;
       for (const [storeEngine, store] of Object.entries(STORES)) {
-        const row = store.row(body.sessionId);
+        const row = await store.row(body.sessionId);
         if (row) {
           sessionEngine = storeEngine;
-          transcript = store.transcript(row.id) ?? [];
+          transcript = (await store.transcript(row.id)) ?? [];
           sessionCwdValue = row.cwd ?? null;
           break;
         }
