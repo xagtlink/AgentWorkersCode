@@ -209,8 +209,7 @@ const run = async () => {
     }
     await new Promise((r) => setTimeout(r, POLL_MS));
   }
-  done('queued',
-    '消息已排到 Codex 桌面版队列——桌面版空闲或下次打开时会自动处理。');
+  done('queued', '已排入 Codex 桌面会话队列，暂未确认原会话开始处理。');
 };
 
 run().catch((e) => {

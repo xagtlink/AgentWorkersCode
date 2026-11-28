@@ -1300,11 +1300,6 @@ const externalSessionOwner = (id, cwd) => {
   const mine = ownDescendants();
   return claimFor(id, cwd, liveCliProcesses(true).filter(p => p.engine === ENGINE && !mine.has(p.pid)));
 };
-// Engines whose session storage rejects concurrent writers — codex keeps a
-// per-thread writer lock (~/.codex/thread-writer-locks) and a second resume
-// dies at thread/resume. Claude's JSONL transcript is append-only.
-const EXCLUSIVE_WRITER_ENGINES = new Set(['codex', 'codex-desktop']);
-
 /** Managed TUIs: Agent Link opens `resume` inside tmux sessions named
  * `agentlink-<sessionId>` so a phone message can be typed straight into the
  * running terminal instead of spawning a competing writer. Injection uses a
@@ -1522,6 +1517,10 @@ const save = () => {
 // the child was already dead, so the row stays parked across restarts.
 for (const t of Object.values(ledger.tasks)) {
   if (!TERMINAL.has(t.state) && t.state !== 'PAUSED') { t.state = 'FAILED'; t.reasonCode = 'HOST_RESTARTED'; t.quiescent = true; }
+  const current = ledger.requests[t.currentCommandId];
+  if (current?.result?.executionState === 'RUNNING') {
+    current.result = { ...current.result, executionState: 'UNKNOWN', reasonCode: 'HOST_RESTARTED' };
+  }
   // A PAUSED row could have been mid-kill when the host died — its child is
   // certainly gone now, so the parked session is truly quiescent.
   if (t.state === 'PAUSED') t.quiescent = true;
@@ -1804,6 +1803,17 @@ const dispatch = (t, instruction, requestKey, displayText) => {
   // newer dispatch (pause→resume raced the old exit) must observe only —
   // never rewrite the new round's tracking, messages or terminal state.
   const turnId = t.nativeTurnId;
+  const request = ledger.requests[requestKey];
+  const followUp = request?.operation === 'NATIVE_FOLLOW_UP' ? request : null;
+  if (followUp) followUp.result = { executionState: 'RUNNING', nativeTurnId: turnId };
+  const finishFollowUp = (executionState) => {
+    if (!followUp) return;
+    const reply = t.publicMessages.filter(m => m.nativeTurnId === turnId && m.role === 'assistant' && !m.kind)
+      .at(-1)?.text;
+    followUp.result = { nativeTurnId: turnId, nativeSessionId: t.nativeSessionId, executionState,
+      summary: (reply || (executionState === 'SUCCEEDED' ? t.output : '') || '').slice(0, 4000),
+      reasonCode: t.reasonCode };
+  };
   const ownsTurn = () => t.nativeTurnId === turnId;
   let lastActivity = Date.now();
   let quietMarkedFor = 0;
@@ -1855,15 +1865,17 @@ const dispatch = (t, instruction, requestKey, displayText) => {
     sealOpenRows(t);
     t.quiescent = true;
     t.updatedAt = now();
-    if (t.state === 'CANCELLED' || t.state === 'PAUSED') { sealTurnFiles(t); save(); return; }
+    if (t.state === 'CANCELLED' || t.state === 'PAUSED') { finishFollowUp(t.state); sealTurnFiles(t); save(); return; }
     if (!t.output) {
-      t.output = t.publicMessages.filter((m) => m.role === 'assistant').map((m) => m.text).join('\n');
+      t.output = t.publicMessages.filter((m) => m.role === 'assistant' && m.nativeTurnId === turnId).map((m) => m.text).join('\n');
     }
     if (t.stalled) {
       const note = `引擎超过 ${Math.round(STALL_MS / 60000)} 分钟无输出，已按配置的执行期限终止`;
       t.state = 'FAILED'; t.reasonCode = 'ENGINE_STALLED';
       if (!t.output) t.output = note;
       addMessage(t, 'assistant', note, undefined, 'FAILED');
+    } else if (t.pendingVerdict === 'QUEUED') {
+      t.state = 'FAILED'; t.reasonCode = 'NATIVE_TURN_UNCONFIRMED';
     } else if (t.pendingVerdict === 'SUCCEEDED' || (code === 0 && t.pendingVerdict !== 'FAILED')) {
       t.state = 'SUCCEEDED'; t.reasonCode = '';
     } else {
@@ -1873,6 +1885,7 @@ const dispatch = (t, instruction, requestKey, displayText) => {
       if (tail && !t.output) t.output = tail;
       if (tail && !t.publicMessages.some((m) => m.role === 'assistant')) addMessage(t, 'assistant', tail, undefined, 'FAILED');
     }
+    finishFollowUp(t.pendingVerdict === 'QUEUED' ? 'UNKNOWN' : t.state);
     t.pendingVerdict = undefined;
     sealTurnFiles(t);
     save();
@@ -3390,6 +3403,8 @@ const routes = async (method, seg, taskId, body, query, req) => {
   if (method === 'GET' && rest[0] === 'tasks' && rest.length === 1) {
     return { ...identity(), items: Object.values(ledger.tasks).map((t) => ({
       taskId: t.taskId, projectId: t.projectId, engineId: t.engineId,
+      nativeSessionId: t.nativeSessionId ?? null, cwd: t.cwd,
+      displayName: t.instruction.split(/\r?\n/, 1)[0].slice(0, 128),
       engineVersion, state: t.state })) };
   }
   if (method === 'GET' && rest[0] === 'task-requests' && rest.length === 2) {
@@ -3517,6 +3532,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
         // db session): the CLI can resume the native id — preset it and let
         // the first follow-up run the engine's resume path.
         const row = await STORES[source].row(body.adoptSessionId);
+        if (sharedSession && (!row || !inRegisteredProject(row.cwd))) fail('ADOPT_SESSION_NOT_FOUND', 404);
         const imported = row ? (await STORES[source].transcript(row.id))?.slice(-300) : null;
         if (!imported?.length) fail('ADOPT_SESSION_NOT_FOUND', 404);
         adoptId = body.adoptSessionId;
@@ -3571,12 +3587,9 @@ const routes = async (method, seg, taskId, body, query, req) => {
     const tuiTarget = adoptId ? managedTui(adoptId) : null;
     if (adoptId && (Object.values(ledger.tasks).some(t => t.nativeSessionId === adoptId
         && (live.has(t.taskId) || t.quiescent !== true))
-        // Single-writer engines (codex thread-store lock) hard-fail a second
-        // writer — reject up front so the phone queues instead of losing the
-        // turn to a dead spawn. Append-only engines (claude JSONL) tolerate
-        // concurrent turns: rows interleave and each spawned context is
-        // frozen at launch, so an open CLI must NOT block the phone.
-        || (!tuiTarget && EXCLUSIVE_WRITER_ENGINES.has(ENGINE)
+        // Codex CLI resume needs its own writer lock. The Desktop adapter
+        // queues to the running desktop writer, so it can adopt an open thread.
+        || (!tuiTarget && ENGINE === 'codex'
             && externalSessionOwner(adoptId, adoption?.cwd ?? null) !== null))) {
       fail('SHARED_SESSION_BUSY', 409);
     }
@@ -3913,6 +3926,11 @@ const routes = async (method, seg, taskId, body, query, req) => {
         if (bv !== tv) fail('NATIVE_TARGET_CHANGED', 409);
       }
       if (live.has(t.taskId)) fail('TASK_BUSY', 409);
+      const msgTui = t.nativeSessionId ? managedTui(t.nativeSessionId) : null;
+      if (body.requireRoundReceipt === true && t.nativeSessionId && (msgTui
+          || (ENGINE === 'codex' && externalSessionOwner(t.nativeSessionId, t.cwd ?? PROJECT_DIR)))) {
+        fail('TASK_BUSY', 409);
+      }
       ledger.requests[body.requestKey] = {
         requestKey: body.requestKey, taskId: t.taskId, operation: body.kind,
         state: 'ACCEPTED', hash: digest({ c: body.content, k: body.kind, m: body.model ?? null, e: body.effort ?? null, a: (body.materials ?? []).map((x) => x?.materialRef ?? null) }),
@@ -3929,7 +3947,6 @@ const routes = async (method, seg, taskId, body, query, req) => {
       // message into that terminal instead of spawning a second writer. No
       // adoption pack and no [Phone tools] note: the TUI is the same engine's
       // real CLI (its file IS the context) and lacks our MCP servers.
-      const msgTui = t.nativeSessionId ? managedTui(t.nativeSessionId) : null;
       if (msgTui) {
         const typed = mats.length
           ? `The user attached ${mats.length} file(s) to this message, staged locally — `
