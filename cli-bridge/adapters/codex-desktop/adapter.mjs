@@ -191,7 +191,9 @@ const transcript = async (id, mine) => {
       if (p?.type !== 'message' || (p.role !== 'user' && p.role !== 'assistant')) continue;
       const text = (p.content ?? []).filter(c => typeof c?.text === 'string')
         .map(c => c.text).join('\n').trim();
-      if (text && !text.startsWith('<')) out.push({ role: p.role, text });
+      if (text && !text.startsWith('<') && !(p.role === 'user' && text.startsWith('# AGENTS.md'))) {
+        out.push({ role: p.role, text });
+      }
     }
     return out;
   } catch { return null; }
@@ -283,6 +285,7 @@ const growLive = (task, delta) => {
     messageId: msgId(), sequence: String(task.publicMessages.length + 1), revision: '0',
     role: 'assistant', text: delta, textTruncated: false,
     status: 'IN_PROGRESS', occurredAt: at, updatedAt: at, textComplete: false,
+    ...(task.nativeTurnId ? { nativeTurnId: task.nativeTurnId } : {}),
   });
 };
 const sealLive = (task) => {
@@ -361,17 +364,15 @@ export default {
         ...(task?.effort ? ['--effort', task.effort] : []),
       ];
     },
-    /** app-server-turn rows: init carries session_id; 'queued' means the
-     * message was handed to the running app via codex://threads/wake;
-     * deltas grow one live row; result carries the verdict
-     * ('queued' = desktop never consumed it in time — the queue entry
-     * persists and the app drains it on next wake). */
+    /** app-server-turn rows: init carries session_id; 'queued' confirms
+     * the native queue accepted the message. Deltas grow one live row.
+     * A queued result means no matching desktop turn was observed in time. */
     onEvent: (row, task, addMessage) => {
       if (row.type === 'init' && typeof row.session_id === 'string') {
         task.nativeSessionId = row.session_id;
       }
       if (row.type === 'queued') {
-        addMessage('assistant', '已交给 Codex 桌面版处理…');
+        addMessage('assistant', '已排入 Codex 桌面会话队列…');
         return null;
       }
       if (row.type === 'delta' && typeof row.text === 'string' && row.text) {
@@ -379,12 +380,12 @@ export default {
         return null;
       }
       if (row.type === 'result') {
-        sealLive(task);
+        const streamed = sealLive(task);
         if (typeof row.session_id === 'string') task.nativeSessionId = row.session_id;
         if (typeof row.result === 'string' && row.result.trim()) task.output = row.result;
         if (row.subtype === 'queued') {
-          addMessage('assistant', row.result || '消息已排到 Codex 桌面版队列——打开桌面版后会自动处理。');
-          return 'COMPLETED';
+          addMessage('assistant', row.result || '消息还在 Codex 桌面会话队列里，等待原会话处理。');
+          return 'QUEUED';
         }
         if (row.subtype === 'locked') {
           addMessage('assistant', row.result || '这条会话正在 Codex 桌面版里打开，无法从手机写入。', 'FAILED');
@@ -400,9 +401,7 @@ export default {
               : raw || 'Codex 会话执行失败', 'FAILED');
           return 'FAILED';
         }
-        if (!task.publicMessages.some(m => m.role === 'assistant' && m.textComplete === false)
-            && typeof row.result === 'string' && row.result.trim()
-            && !task.publicMessages.some(m => m.role === 'assistant' && m.text === row.result)) {
+        if (!streamed && typeof row.result === 'string' && row.result.trim()) {
           addMessage('assistant', row.result);
         }
         return 'SUCCEEDED';

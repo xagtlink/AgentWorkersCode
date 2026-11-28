@@ -9,6 +9,8 @@
 //                 delaying the host's 'close' after we are killed
 //   sessionId   — session_id to report (default: fresh uuid)
 //   argvLog     — append our argv (one JSON line) to this file
+//   queued      — emit a Codex desktop result with no observed execution
+//   desktopReply — emit a Codex desktop queued, delta, and success sequence
 //   reply       — assistant text to emit (default 'fixture reply')
 //   deltas      — emit stream_event text_delta rows, deltaMs apart, before
 //                 the sealed assistant row (mimics --include-partial-messages)
@@ -35,6 +37,17 @@ const session = conf.sessionId || randomUUID();
 // gains a resumable native id (engine emitted none).
 const sid = conf.noSession ? undefined : session;
 const emit = (row) => process.stdout.write(JSON.stringify(row) + '\n');
+if (conf.queued) {
+  emit({ type: 'queued' });
+  emit({ type: 'result', subtype: 'queued', session_id: sid });
+  process.exit(0);
+}
+if (conf.desktopReply) {
+  emit({ type: 'queued' });
+  emit({ type: 'delta', text: conf.desktopReply });
+  emit({ type: 'result', subtype: 'success', session_id: sid, result: conf.desktopReply });
+  process.exit(0);
+}
 const done = () => {
   emit({ type: 'assistant', message: { content: [{ type: 'text', text: conf.reply ?? 'fixture reply' }] } });
   emit({ type: 'result', subtype: 'success', is_error: false, session_id: sid, result: 'fixture done' });

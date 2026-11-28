@@ -722,6 +722,51 @@ test('codex-desktop honors off and protocol lanes, hook lane unchanged', async (
   } finally { h.close(); }
 });
 
+test('codex-desktop follow-up keeps its execution unknown when only queued', async () => {
+  const h = await serve({}, null, 'codex-desktop');
+  try {
+    const run = await h.launch('initial turn');
+    assert.equal(run.status, 200, run.text);
+    const id = run.body.taskId;
+    await h.terminal(id);
+    const facts = await h.facts(id);
+    const requestKey = 'desktop-queued-follow-up';
+    h.setConf({ queued: true, sessionId: facts.nativeSessionId });
+    const queued = await h.call(`/local/v1/tasks/${id}/messages`, {
+      requestKey, kind: 'NATIVE_FOLLOW_UP', content: 'queued turn', ...pins(facts),
+    });
+    assert.equal(queued.status, 200, queued.text);
+    await h.terminal(id);
+    const lookup = await h.call(`/local/v1/tasks/${id}/interaction-requests/${requestKey}`);
+    assert.equal(lookup.status, 200, lookup.text);
+    assert.equal(lookup.body.result.executionState, 'UNKNOWN');
+    assert.equal(lookup.body.result.reasonCode, 'NATIVE_TURN_UNCONFIRMED');
+    assert.equal((await h.facts(id)).state, 'FAILED');
+  } finally { h.close(); }
+});
+
+test('codex-desktop follow-up receipt returns the streamed answer for its round', async () => {
+  const h = await serve({}, null, 'codex-desktop');
+  try {
+    const run = await h.launch('initial turn');
+    assert.equal(run.status, 200, run.text);
+    const id = run.body.taskId;
+    await h.terminal(id);
+    const facts = await h.facts(id);
+    const requestKey = 'desktop-completed-follow-up';
+    h.setConf({ desktopReply: 'B finished the check', sessionId: facts.nativeSessionId });
+    const sent = await h.call(`/local/v1/tasks/${id}/messages`, {
+      requestKey, kind: 'NATIVE_FOLLOW_UP', content: 'check the result', ...pins(facts),
+    });
+    assert.equal(sent.status, 200, sent.text);
+    await h.terminal(id);
+    const lookup = await h.call(`/local/v1/tasks/${id}/interaction-requests/${requestKey}`);
+    assert.equal(lookup.status, 200, lookup.text);
+    assert.equal(lookup.body.result.executionState, 'SUCCEEDED');
+    assert.equal(lookup.body.result.summary, 'B finished the check');
+  } finally { h.close(); }
+});
+
 // The desktop adapter spawns the same headless -p, so it shares the claude
 // managed lanes: protocol is the default (vendor prompt tool on the files
 // MCP, nothing banned, note stays honest), 'off' silences into the deny

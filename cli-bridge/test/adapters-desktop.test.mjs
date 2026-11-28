@@ -33,6 +33,8 @@ const CODEX_META = (id, cwd, originator) => JSON.stringify({
 const codexRollout = (id, cwd, originator, userText) => [
   CODEX_META(id, cwd, originator),
   JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user',
+    content: [{ type: 'input_text', text: '# AGENTS.md instructions for the test workspace' }] } }),
+  JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user',
     content: [{ type: 'input_text', text: userText }] } }),
   JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'assistant',
     content: [{ type: 'output_text', text: 'ack ' + userText }] } }),
@@ -81,19 +83,19 @@ test('codex-desktop claims only Codex Desktop rollouts', async () => {
   assert.ok(ad.claims.test(CODEX_META('x', '/w', 'Codex Desktop')));
   assert.ok(!ad.claims.test(CODEX_META('x', '/w', 'codex_exec')));
 
-  const list = ad.store.sessions({});
+  const list = await ad.store.sessions({});
   assert.equal(list.length, 1);
   assert.equal(list[0].id, 'aaaaaaaa-0000-4000-8000-000000000001');
   assert.equal(list[0].cwd, '/w/desk');
   assert.equal(list[0].title, 'desktop first');
 
-  const t = ad.store.transcript('aaaaaaaa-0000-4000-8000-000000000001');
+  const t = await ad.store.transcript('aaaaaaaa-0000-4000-8000-000000000001');
   assert.deepEqual(t, [
     { role: 'user', text: 'desktop first' },
     { role: 'assistant', text: 'ack desktop first' },
   ]);
-  assert.equal(ad.store.transcript('bbbbbbbb-0000-4000-8000-000000000002'), null);
-  assert.equal(ad.store.row('bbbbbbbb-0000-4000-8000-000000000002'), undefined);
+  assert.equal(await ad.store.transcript('bbbbbbbb-0000-4000-8000-000000000002'), null);
+  assert.equal(await ad.store.row('bbbbbbbb-0000-4000-8000-000000000002'), undefined);
 });
 
 test('codex-desktop spawn argv: app-server wrapper new + resume', async () => {
