@@ -1776,6 +1776,7 @@ const dispatch = (t, instruction, requestKey, displayText) => {
   if (!t.cwd || t.cwd === PROJECT_DIR) {
     t.baseline = [...inventory()].map(([p, v]) => ({ p, s: v.s, m: v.m }));
   }
+  t.imageHarvestAfterMs = Date.now();
   const argv = engine.argv(instruction, t.nativeSessionId, t, SPAWN_CTX);
   const child = spawn(resolved.cmd, [...resolved.pre, ...argv], {
     cwd: spawnCwd(t),
@@ -2737,6 +2738,12 @@ const stagePathForTask = (t, body) => {
   try { real = realpathSync(candidate); } catch { fail('FILE_NOT_FOUND', 404); }
   const rel = relative(root, real);
   if (rel === '' || rel === '..' || rel.startsWith('..' + sep)) fail('FILE_OUTSIDE_WORKSPACE', 403);
+  return stageResolved(t, real, body?.name, body?.mime);
+};
+
+// Shared tail for stagePathForTask and the generated-image harvester: `real`
+// is an already-validated realpath, so this owns probe scan → copy → ledger.
+const stageResolved = (t, real, nameIn, mimeIn) => {
   const s = lstatSync(real);
   if (!s.isFile() || s.size <= 0) fail('FILE_NOT_FOUND', 404);
   if (s.size > FILES_STAGE_MAX) fail('FILE_TOO_LARGE', 413);
@@ -2765,9 +2772,9 @@ const stagePathForTask = (t, body) => {
     save();
     return existing;
   }
-  const name = typeof body?.name === 'string' && body.name.trim() && !/[/\\\x00-\x1f]/.test(body.name)
-    ? body.name.trim().slice(0, 160) : basename(real);
-  const mime = typeof body?.mime === 'string' && body.mime ? body.mime.slice(0, 100) : 'application/octet-stream';
+  const name = typeof nameIn === 'string' && nameIn.trim() && !/[/\\\x00-\x1f]/.test(nameIn)
+    ? nameIn.trim().slice(0, 160) : basename(real);
+  const mime = typeof mimeIn === 'string' && mimeIn ? mimeIn.slice(0, 100) : 'application/octet-stream';
   const f = { id, taskId: t.taskId, name, size: s.size, mime, sha256,
     sourcePath: real, staged, stagedAtMs: Date.now(),
     expiresAtMs: Date.now() + FILES_TTL_MS, storage: 'pc' };
@@ -2801,7 +2808,34 @@ const sessionFiles = (t) => {
   };
 };
 
+// Codex-family image generation writes ~/.codex/generated_images/{sessionId}/
+// {execId}.{ext} — outside every workspace, so the files MCP can't stage it
+// and continued threads don't even carry the tool. Whatever this turn left
+// there is a deliverable: stage it into the session's file pool with the same
+// card a files_stage call would post.
+const GENERATED_HARVEST_ENGINES = new Set(['codex', 'codex-desktop']);
+const GENERATED_IMAGE_RE = /^exec-[0-9a-f-]{8,}\.(png|jpe?g|webp)$/i;
+const GENERATED_IMAGE_MIME = { png: 'image/png', webp: 'image/webp', jpg: 'image/jpeg', jpeg: 'image/jpeg' };
+
+const harvestGeneratedImages = (t) => {
+  const sid = t.nativeSessionId;
+  if (!sid || !GENERATED_HARVEST_ENGINES.has(t.engineId)) return;
+  let names;
+  try { names = readdirSync(join(homedir(), '.codex', 'generated_images', sid)); } catch { return; }
+  for (const name of names) {
+    if (!GENERATED_IMAGE_RE.test(name)) continue;
+    const real = join(homedir(), '.codex', 'generated_images', sid, name);
+    try {
+      const s = lstatSync(real);
+      if (!s.isFile() || s.mtimeMs < (t.imageHarvestAfterMs ?? 0) - 5000) continue;
+      const row = fileMeta(stageResolved(t, real, name, GENERATED_IMAGE_MIME[name.slice(name.lastIndexOf('.') + 1).toLowerCase()]));
+      postFileCard(t, row);
+    } catch { /* a stale or half-written file must not change the turn verdict */ }
+  }
+};
+
 const sealTurnFiles = (t) => {
+  harvestGeneratedImages(t);
   if (t.cwd && t.cwd !== PROJECT_DIR) return;
   try { sealArtifacts(t, true); }
   catch { /* file inventory failure must not change the execution verdict */ }
