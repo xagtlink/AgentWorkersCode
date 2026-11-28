@@ -3208,6 +3208,13 @@ const routes = async (method, seg, taskId, body, query, req) => {
     for (const engine of selected ? [selected] : engines) {
       const pageLimit = !paged && STORES[engine] ? 30 : limit;
       const records = [];
+      // own: vendor session id → this bridge's taskId — history rows carry
+      // it so the phone can fetch task facts (model/授权模式) for the info
+      // sheet without guessing which task owns the session. Store-based
+      // engines need it too: without taskId the phone can't bind the session
+      // to a task ref, so staged deliverables and input cards never surface.
+      const own = new Map(Object.values(ledger.tasks)
+        .filter(t => t.nativeSessionId).map(t => [t.nativeSessionId, t.taskId]));
       if (STORES[engine]) {
         // Store adapters may be async (head-read scans) — await accepts
         // both promises and plain values from sync adapters.
@@ -3215,15 +3222,11 @@ const routes = async (method, seg, taskId, body, query, req) => {
         for (const { rawAt, ...item } of found) {
           // Same project gate as the file branch — store rows carry cwd.
           if (shared && !inRegisteredProject(item.cwd)) continue;
-          if (matches(item)) records.push({ item: { ...item, engine, source: engine }, at: rawAt });
+          if (matches(item)) records.push({ item: { ...item, engine, source: engine,
+            ...(own.has(item.id) ? { source: 'phone', taskId: own.get(item.id) } : {}) }, at: rawAt });
           if (records.length > pageLimit) break;
         }
       } else {
-        // own: vendor session id → this bridge's taskId — history rows carry
-        // it so the phone can fetch task facts (model/授权模式) for the info
-        // sheet without guessing which task owns the session.
-        const own = new Map(Object.values(ledger.tasks)
-          .filter(t => t.nativeSessionId).map(t => [t.nativeSessionId, t.taskId]));
         const phoneIds = new Set(own.keys());
         try {
           const parent = join(STATE_DIR, '..');
