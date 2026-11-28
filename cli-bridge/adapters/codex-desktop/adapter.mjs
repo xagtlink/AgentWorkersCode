@@ -48,7 +48,7 @@ const APP_BINS = [
 ];
 const BIN = APP_BINS.find((p) => existsSync(p)) || 'codex';
 // Matches the host's catalog-valid default for ChatGPT-account codex.
-const DEFAULT_MODEL = 'gpt-5.6-sol';
+const DEFAULT_MODEL = 'gpt-6.2-sol';
 
 const decode = (file) => file.endsWith('.zst')
   ? zstdDecompressSync(readFileSync(file)).toString('utf8')
