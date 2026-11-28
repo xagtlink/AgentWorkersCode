@@ -236,7 +236,7 @@ const registerMeta = (task, cliSessionId, cwd) => {
     gitAnchors: gitAnchors(cwd),
     lastFocusedAt: now, createdAt: now, lastActivityAt: now, lastTurnEdgeAt: now,
     model: task?.model ?? '',
-    effort: task?.effort ?? 'high',
+    effort: task?.effort ?? 'medium',
     isArchived: false,
     title, titleSource: 'auto',
     permissionMode: 'bypassPermissions',
