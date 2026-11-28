@@ -166,9 +166,29 @@ const run = async () => {
 
   emit({ type: 'queued' });
   wake();
-  // A re-wake covers the cold-launch delivery race — but ONLY while no
-  // turn has appeared: waking mid-turn interrupts the running turn.
-  const rewakes = [setTimeout(wake, 5000), setTimeout(wake, 15000)];
+  // A re-wake covers the cold-launch delivery race — but waking while the
+  // desktop is mid-turn interrupts it. Rewake only when the queue still
+  // holds OUR item: a drained queue means the desktop consumed the message
+  // (turn may simply not be visible in turns/list yet).
+  let turnSeen = false;
+  const queueHasOurs = async () => {
+    try {
+      const r = await call('thread/queue/list', { threadId: sessionId });
+      return (r.data ?? []).some((it) =>
+        it.clientUserMessageId === clientId || it.clientId === clientId);
+    } catch { return true; } // queue read unavailable → keep old rewake behavior
+  };
+  const rewakeIfQueued = () => {
+    (async () => {
+      if (turnSeen || !await queueHasOurs()) return;
+      try {
+        const r = await call('thread/turns/list', { threadId: sessionId });
+        if ((r.data ?? []).some((t) => t.status === 'inProgress')) return;
+      } catch { return; }
+      wake();
+    })();
+  };
+  const rewakes = [setTimeout(rewakeIfQueued, 5000), setTimeout(rewakeIfQueued, 15000)];
   const stopRewakes = () => rewakes.forEach(clearTimeout);
 
   // Poll shared store until the desktop picks up our queued message and runs
@@ -177,7 +197,6 @@ const run = async () => {
   const streamed = new Map(); // itemId -> chars emitted
   let lastAgent = '';
   let terminalAt = 0;
-  let turnSeen = false;
   while (Date.now() < deadline) {
     let turns;
     try {
