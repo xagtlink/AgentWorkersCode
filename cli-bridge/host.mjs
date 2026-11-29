@@ -26,6 +26,7 @@ import { homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { zstdDecompressSync, createZstdDecompress } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
+import { terminalSessions } from './adapters/terminal/session.mjs';
 
 const args = process.argv.slice(2);
 const cmd = args[0];
@@ -3310,30 +3311,8 @@ const projects = () => {
   return out;
 };
 
-// Escape-pod terminals: a raw host shell over stdio pipes — no PTY dep, so
-// full-screen TUIs are out but every command-line command works. Output is
-// a seq'd ring buffer the client polls; input lands on stdin verbatim (a
-// phone keyboard row writes control bytes like \x03 the same as text).
-const terminals = new Map();
-const TERM_RING_MAX = 256;
-const TERM_BYTES_MAX = 512 * 1024;
-const termPush = (t, data) => {
-  t.chunks.push({ seq: ++t.seq, at: new Date().toISOString(), data });
-  t.bytes += Buffer.byteLength(data);
-  while (t.chunks.length > TERM_RING_MAX || (t.bytes > TERM_BYTES_MAX && t.chunks.length > 1)) {
-    t.bytes -= Buffer.byteLength(t.chunks[0].data);
-    t.chunks.shift();
-  }
-};
-const termSpawn = () => {
-  if (process.platform === 'win32') {
-    const proc = spawn('cmd.exe', ['/Q'], { cwd: PROJECT_DIR, windowsHide: true });
-    proc.stdin.write('chcp 65001>nul\r\nprompt $P$G \r\n');
-    return { proc, shell: 'cmd' };
-  }
-  const shell = process.env.SHELL || '/bin/sh';
-  return { proc: spawn(shell, ['-i'], { cwd: PROJECT_DIR }), shell };
-};
+const terminals = terminalSessions(PROJECT_DIR, fail);
+if (cmd === 'serve') terminals.start();
 
 const identity = () => ({
   schemaVersion: 'worker-host/1', storeId: ledger.storeId, storeGuard: 'HEADER_V1',
@@ -3368,7 +3347,7 @@ function reserveUpdate(path, body) {
     updateReservation = undefined;
     return { ...response, state: 'released' };
   }
-  const occupied = live.size > 0 || liveQuestions.size > 0 || Object.values(ledger.tasks).some(task =>
+  const occupied = live.size > 0 || liveQuestions.size > 0 || terminals.busy() || Object.values(ledger.tasks).some(task =>
     task.quiescent !== true || (!TERMINAL.has(task.state) && task.state !== 'PAUSED'));
   if (occupied) {
     updateReservation = undefined;
@@ -4038,49 +4017,10 @@ const routes = async (method, seg, taskId, body, query, req) => {
     if (!body || body.projectId !== PROJECT_ID || body.engineId !== ENGINE) fail('INVALID_SCOPE', 400);
     return preflight();
   }
-  // Escape-pod terminals: raw host shells, born in the bridge project dir.
-  if (rest[0] === 'terminals' && rest.length >= 1) {
-    if (method === 'POST' && rest.length === 1) {
-      const id = 'term-' + randomUUID();
-      const { proc, shell } = termSpawn();
-      const t = { id, proc, shell, cwd: PROJECT_DIR, createdAt: new Date().toISOString(),
-        alive: true, exitCode: null, seq: 0, chunks: [], bytes: 0 };
-      const onOut = (data) => termPush(t, data.toString('utf8'));
-      proc.stdout.on('data', onOut);
-      proc.stderr.on('data', onOut);
-      proc.on('exit', (code) => { t.alive = false; t.exitCode = code; termPush(t, `\n[exit ${code === null ? '?' : code}]\n`); });
-      proc.on('error', (error) => { t.alive = false; termPush(t, `\n[spawn failed: ${error.message}]\n`); });
-      terminals.set(id, t);
-      // Dead terminals keep their scrollback for reconnect reads; cap them so
-      // a forgotten-pod pile can't grow the bridge's heap without bound.
-      const dead = [...terminals.values()].filter((x) => !x.alive);
-      for (const x of dead.slice(0, Math.max(0, dead.length - 16))) terminals.delete(x.id);
-      return { terminalId: id, shell, cwd: t.cwd, createdAt: t.createdAt };
-    }
-    if (method === 'GET' && rest.length === 1) {
-      return { items: [...terminals.values()].map((t) => ({
-        terminalId: t.id, shell: t.shell, cwd: t.cwd, createdAt: t.createdAt,
-        alive: t.alive, ...(t.exitCode !== null ? { exitCode: t.exitCode } : {}) })) };
-    }
-    const t = terminals.get(rest[1]);
-    if (!t) fail('TERMINAL_NOT_FOUND', 404);
-    if (method === 'POST' && rest.length === 3 && rest[2] === 'close') {
-      t.alive = false;
-      try { t.proc.kill(); } catch {}
-      return { closed: true };
-    }
-    if (method === 'GET' && rest.length === 3 && rest[2] === 'events') {
-      const since = Number(query.get('since') ?? 0);
-      return { items: t.chunks.filter((c) => c.seq > since),
-        alive: t.alive, ...(t.exitCode !== null ? { exitCode: t.exitCode } : {}) };
-    }
-    if (method === 'POST' && rest.length === 3 && rest[2] === 'input') {
-      if (!t.alive || !body || typeof body.data !== 'string'
-          || Buffer.byteLength(body.data, 'utf8') > 16384) fail('INVALID_REQUEST', 400);
-      t.proc.stdin.write(body.data);
-      return { accepted: true };
-    }
-    fail('OPERATION_NOT_ALLOWED', 403);
+  if (rest[0] === 'terminals') {
+    const scoped = query.has('principal');
+    if (scoped && (query.get('projectId') !== PROJECT_ID || query.get('engineId') !== ENGINE)) fail('INVALID_SCOPE', 400);
+    return terminals.handle(method, rest.slice(1), body, query);
   }
   if (method === 'POST' && rest[0] === 'tasks' && rest.length === 1) {
     // Empty instruction creates a draft task: PREPARING + quiescent, no
