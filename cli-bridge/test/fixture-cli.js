@@ -37,8 +37,36 @@ const session = conf.sessionId || randomUUID();
 // gains a resumable native id (engine emitted none).
 const sid = conf.noSession ? undefined : session;
 const emit = (row) => process.stdout.write(JSON.stringify(row) + '\n');
+if (argv.includes('app-server') && conf.codex) {
+  require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+    const m = JSON.parse(line);
+    if (m.method === 'initialize') return emit({ id: m.id, result: {} });
+    if (['thread/start','thread/resume'].includes(m.method)) {
+      return emit({ id: m.id, result: { thread: { id: m.params.threadId ?? sid },
+        cwd: m.params.cwd, approvalPolicy: m.params.approvalPolicy, approvalsReviewer: m.params.approvalsReviewer,
+        sandbox: { type: m.params.sandbox === 'workspace-write' ? 'workspaceWrite' : 'unexpected' } } });
+    }
+    if (m.method === 'turn/start') {
+      emit({ id: m.id, result: {} });
+      return emit({ id: 70, method: 'item/commandExecution/requestApproval', params: {
+        threadId: sid, command: 'write QA marker', cwd: process.cwd() } });
+    }
+    if (m.id === 70) {
+      emit({ method: 'item/completed', params: { threadId: sid, item: { id: 'answer', type: 'agentMessage', text: m.result.decision } } });
+      emit({ method: 'turn/completed', params: { threadId: sid, turn: { status: 'completed' } } });
+    }
+  });
+  return;
+}
 if (conf.codex) {
   emit({ type: 'thread.started', thread_id: sid });
+  if (conf.codexError) {
+    const message = JSON.stringify({ type: 'error', status: 400, error: conf.codexError });
+    emit({ type: 'error', message });
+    emit({ type: 'turn.failed', error: { message } });
+    console.error('Reading additional input from stdin...');
+    process.exit(1);
+  }
   emit({ type: 'item.completed', item: { type: 'agent_message',
     text: process.env.XAGT_BOT_TOKEN?.startsWith('xbot-') ? 'Bot tool available' : 'No Bot tool' } });
   emit({ type: 'turn.completed' });
