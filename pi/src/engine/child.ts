@@ -301,7 +301,11 @@ async function init(config: any) {
   session.subscribe(event => {
     if (event.type === 'message_end' && event.message.role === 'assistant') {
       const message = event.message as any;
-      send({ type: 'assistant', text: message.content.filter((p: any) => p.type === 'text').map((p: any) => p.text).join(''), usage: message.usage, failed: message.stopReason === 'error', errorCode: message.stopReason === 'error' ? 'MODEL_REQUEST_FAILED' : null });
+      const failed = message.stopReason === 'error';
+      const cloudCode = typeof message.errorMessage === 'string'
+        ? message.errorMessage.match(/CLOUD_MODEL_CODE:(CREDIT_EXHAUSTED|MODEL_POOL_EXHAUSTED|MODEL_CALL_UNCONFIRMED)\b/)?.[1]
+        : undefined;
+      send({ type: 'assistant', text: message.content.filter((p: any) => p.type === 'text').map((p: any) => p.text).join(''), usage: message.usage, failed, errorCode: failed ? cloudCode ?? 'MODEL_REQUEST_FAILED' : null });
     } else if (event.type === 'message_end' && event.message.role === 'user') {
       const content = event.message.content;
       const requestKey = directPrompt?.waitingUser ? directPrompt.requestKey : undefined;
