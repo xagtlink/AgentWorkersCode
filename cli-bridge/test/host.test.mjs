@@ -1167,7 +1167,8 @@ test('Bot coordinator gets only its MCP on Codex launch and exposes the user goa
   const h = await serve({}, null, 'codex');
   try {
     const sid = randomUUID();
-    h.setConf({ codex: true, sessionId: sid });
+    const botRpcLog = join(h.state, 'bot-rpc.jsonl');
+    h.setConf({ codex: true, sessionId: sid, botRpcLog });
     const script = join(h.project, 'xagt-mcp.mjs');
     writeFileSync(script, '');
     mkdirSync(join(h.project, 'hooks'));
@@ -1186,9 +1187,7 @@ test('Bot coordinator gets only its MCP on Codex launch and exposes the user goa
       tool => `mcp_servers.link_bot.tools.xagt_bot_${tool}.approval_mode="approve"`,
     );
     assert.deepEqual(h.argvLines()[0].filter(arg => arg.startsWith('mcp_servers.link_bot.') && arg.includes('approval_mode')), botApprovals);
-    assert.equal(h.argvLines()[0][h.argvLines()[0].indexOf('-s') + 1], 'workspace-write');
     assert.ok(h.argvLines()[0].some(arg => arg.startsWith('mcp_servers.link_bot.command=')));
-    assert.ok(h.argvLines()[0].some(arg => arg.includes('Use selected sessions')));
     assert.ok(!h.argvLines()[0].some(arg => arg.includes(token)));
     const receipt = await h.call('/local/v1/tasks/' + launched.body.taskId + '/messages', {
       ...pins(facts), kind: 'NATIVE_FOLLOW_UP', requestKey: 'bot-follow-up', content: 'Next turn'
@@ -1197,8 +1196,16 @@ test('Bot coordinator gets only its MCP on Codex launch and exposes the user goa
     await h.terminal(launched.body.taskId);
     assert.ok(h.argvLines().at(-1).some(arg => arg.startsWith('mcp_servers.link_bot.command=')));
     assert.deepEqual(h.argvLines().at(-1).filter(arg => arg.startsWith('mcp_servers.link_bot.') && arg.includes('approval_mode')), botApprovals);
-    assert.ok(h.argvLines().at(-1).includes('sandbox_mode="workspace-write"'));
-    assert.ok(!h.argvLines().at(-1).some(arg => arg.includes('Use selected sessions')));
+    const calls = readFileSync(botRpcLog, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(calls.map(call => call.method), ['thread/start', 'turn/start', 'thread/resume', 'turn/start']);
+    const [start, firstTurn, resume, secondTurn] = calls;
+    for (const call of [start, resume]) {
+      assert.equal(call.params.sandbox, 'workspace-write');
+      assert.equal(call.params.approvalPolicy, 'on-request');
+    }
+    assert.equal(resume.params.threadId, sid);
+    assert.match(firstTurn.params.input[0].text, /Use selected sessions/);
+    assert.equal(secondTurn.params.input[0].text, 'Next turn');
   } finally { h.close(); }
 });
 

@@ -40,6 +40,9 @@ const emit = (row) => process.stdout.write(JSON.stringify(row) + '\n');
 if (argv.includes('app-server') && conf.codex) {
   require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
     const m = JSON.parse(line);
+    if (conf.botRpcLog && ['thread/start', 'thread/resume', 'turn/start'].includes(m.method)) {
+      appendFileSync(conf.botRpcLog, JSON.stringify(m) + '\n');
+    }
     if (m.method === 'initialize') return emit({ id: m.id, result: {} });
     if (['thread/start','thread/resume'].includes(m.method)) {
       return emit({ id: m.id, result: { thread: { id: m.params.threadId ?? sid },
@@ -48,6 +51,11 @@ if (argv.includes('app-server') && conf.codex) {
     }
     if (m.method === 'turn/start') {
       emit({ id: m.id, result: {} });
+      if (conf.botRpcLog) {
+        const text = process.env.XAGT_BOT_TOKEN?.startsWith('xbot-') ? 'Bot tool available' : 'No Bot tool';
+        emit({ method: 'item/completed', params: { threadId: sid, item: { id: 'answer', type: 'agentMessage', text } } });
+        return emit({ method: 'turn/completed', params: { threadId: sid, turn: { status: 'completed' } } });
+      }
       return emit({ id: 70, method: 'item/commandExecution/requestApproval', params: {
         threadId: sid, command: 'write QA marker', cwd: process.cwd() } });
     }
