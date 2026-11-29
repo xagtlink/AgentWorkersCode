@@ -37,6 +37,13 @@ const session = conf.sessionId || randomUUID();
 // gains a resumable native id (engine emitted none).
 const sid = conf.noSession ? undefined : session;
 const emit = (row) => process.stdout.write(JSON.stringify(row) + '\n');
+if (conf.codex) {
+  emit({ type: 'thread.started', thread_id: sid });
+  emit({ type: 'item.completed', item: { type: 'agent_message',
+    text: process.env.XAGT_BOT_TOKEN?.startsWith('xbot-') ? 'Bot tool available' : 'No Bot tool' } });
+  emit({ type: 'turn.completed' });
+  process.exit(0);
+}
 if (conf.queued) {
   emit({ type: 'queued' });
   emit({ type: 'result', subtype: 'queued', session_id: sid });
