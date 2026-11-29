@@ -36,6 +36,7 @@ const codexRollout = (id, cwd, originator, userText) => [
     content: [{ type: 'input_text', text: '# AGENTS.md instructions for the test workspace' }] } }),
   JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user',
     content: [{ type: 'input_text', text: userText }] } }),
+  JSON.stringify({ type: 'turn_context', payload: { model: 'desktop-model', effort: 'high' } }),
   JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'assistant',
     content: [{ type: 'output_text', text: 'ack ' + userText }] } }),
 ].join('\n') + '\n';
@@ -166,12 +167,13 @@ test('codex-desktop fresh thread injects files MCP; resumed thread does not', as
   assert.doesNotMatch(cont[cont.indexOf('--prompt') + 1], /files\.ask_user/);
 });
 
-test('claude-desktop argv wires files mcp-config and denies AskUserQuestion', async () => {
+test('claude-desktop argv wires files mcp-config and the default native permission prompt', async () => {
   const ad = await loadAdapter('claude-desktop', fakeHome());
   const ctx = { model: '', skip: '', files: filesCtx() };
   const task = { taskId: 't1' };
   const argv = ad.spawn.argv('go', 'SID-3', task, ctx);
-  assert.equal(argv[argv.indexOf('--disallowedTools') + 1], 'AskUserQuestion');
+  assert.equal(argv[argv.indexOf('--permission-prompt-tool') + 1], 'mcp__files__permission_prompt');
+  assert.ok(!argv.includes('--dangerously-skip-permissions'));
   const cfg = JSON.parse(readFileSync(argv[argv.indexOf('--mcp-config') + 1], 'utf8'));
   assert.equal(cfg.mcpServers.files.command, '/node');
   assert.equal(cfg.mcpServers.files.env.PAC_TASK_ID, 't1');
@@ -311,6 +313,8 @@ test('bridge history partitions shared codex/claude stores via claims', async ()
     const tx2 = await codexDesk.call('/local/v1/history/sessions/aaaaaaaa-0000-4000-8000-000000000001?engine=codex-desktop');
     assert.equal(tx2.status, 200);
     assert.equal(tx2.body.items.length, 2);
+    assert.equal(tx2.body.actualModel, 'desktop-model');
+    assert.equal(tx2.body.actualEffort, 'high');
   } finally {
     codex.kill(); codexDesk.kill(); claude.kill(); claudeDesk.kill();
   }

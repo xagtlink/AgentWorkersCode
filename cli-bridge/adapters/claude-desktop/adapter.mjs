@@ -374,7 +374,7 @@ export default {
   spawn: {
     bin: 'claude',
     argv: (instruction, sessionId, task, ctx) => {
-      const inj = sessionHook();
+      const inj = !task?.botExecution && sessionHook();
       const injFile = inj && hookPayloadFile(inj);
       // Turns are fresh `claude -p` processes (even on --resume), so the
       // files MCP config lands on every dispatch — the phone card channel
@@ -397,7 +397,7 @@ export default {
         '-p', prompt, '--output-format', 'stream-json', '--verbose',
         '--include-partial-messages',
         ...(injFile ? ['--settings', injFile] : []),
-        ...(protocol
+        ...(task?.botExecution ? ctx.botClaudePermissions(task, files) : protocol
           ? ['--permission-prompt-tool', 'mcp__files__permission_prompt']
           : [
             ...(ctx?.skip === 'off' ? [] : ['--dangerously-skip-permissions']),

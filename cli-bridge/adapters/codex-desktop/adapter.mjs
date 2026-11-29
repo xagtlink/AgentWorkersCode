@@ -170,17 +170,20 @@ const sessions = async ({ id, limit, before, mine } = {}) => {
   return limit !== undefined ? out.slice(0, limit) : out;
 };
 
-const transcript = async (id, mine) => {
-  let file;
+const sessionFile = async (id, mine) => {
   for (const f of files()) {
     try {
       const head = await headText(f);
       const m = meta(head);
       const hit = (typeof m.id === 'string' && m.id === id)
         || (basename(f).match(/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/i) ?? [])[1] === id;
-      if (hit && (isDesktop(head) || mine?.has(id) === true)) { file = f; break; }
+      if (hit && (isDesktop(head) || mine?.has(id) === true)) return f;
     } catch { /* keep looking */ }
   }
+};
+
+const transcript = async (id, mine) => {
+  const file = await sessionFile(id, mine);
   if (!file) return null;
   try {
     const out = [];
@@ -327,6 +330,7 @@ export default {
   // visible in the Codex app's recents after its next list refresh —
   // and each dispatch is queued to the running app via the wake deeplink.
   spawn: {
+    nativeCli: BIN,
     bin: process.execPath,
     argv: (instruction, sessionId, task, ctx) => {
       // Channel parity with the host: 'protocol' cannot card anyone on
@@ -335,9 +339,9 @@ export default {
       // on-request with nobody answering. An installed global hook entry
       // still counts as an answerer.
       const takenOver = approvalChannel() === 'hook' || globalEntryPresent();
-      const mode = ctx?.skip === 'on' ? 'open'
+      const mode = task?.accessMode ?? (ctx?.skip === 'on' ? 'open'
         : ctx?.skip === 'off' ? 'workspace'
-        : takenOver ? agentMode() : 'workspace';
+        : takenOver ? agentMode() : 'workspace');
       const inj = sessionHook();
       const sandbox = mode === 'workspace' ? 'workspace-write' : 'danger-full-access';
       // Fresh threads carry the files MCP in their start config; attached or
@@ -416,6 +420,7 @@ export default {
   store: {
     sessions,
     transcript,
+    sessionFile,
     row: async (id, mine) => (await sessions({ id, limit: 1, mine }))[0],
   },
 };

@@ -254,6 +254,32 @@ const hookPayloadFile = (engine, inj) => {
 /** TOML basic-string escape for -c inline overrides. */
 const tomlStr = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 
+// A phone-created Bot asks its own gateway even when owner-run CLI interception is off.
+const botHookPath = (entry) => join(dirname(entry.script), 'hooks', 'agent_pre_tool.py');
+// Agent Link can also be registered in the user's hooks.json. Its ordinary
+// phone hook uses the host-wide gateway; this Bot has its own device-bound lane.
+const botGlobalHookStates = () => {
+  const registered = hookIntent('codex')?.command;
+  if (!registered) return {};
+  const file = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'hooks.json');
+  let groups;
+  try { groups = JSON.parse(readFileSync(file, 'utf8')).hooks; } catch { return {}; }
+  const states = {};
+  for (const [event, key] of [['PreToolUse','pre_tool_use'], ['PermissionRequest','permission_request']]) {
+    (groups?.[event] ?? []).forEach((group, g) => group.hooks?.forEach((hook, h) => {
+      if (hook.command === registered) states[file + ':' + key + ':' + g + ':' + h] = { enabled: false };
+    }));
+  }
+  return states;
+};
+const quoteHookArg = value => process.platform === 'win32'
+    ? '"' + value.replaceAll('"', '""') + '"' : "'" + value.replaceAll("'", "'\\''") + "'";
+const botWorkspaceHook = (entry) => {
+  return { command: [process.env.AGENT_LINK_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
+    botHookPath(entry), 'codex', '--bot-workspace'].map(quoteHookArg).join(' '),
+    events: ['PreToolUse'], timeout: 270 };
+};
+
 /** codex inline TOML: hooks={PreToolUse=[{matcher="*",hooks=[{...}]}],...} —
  * verified against codex 0.146: fires without touching ~/.codex/hooks.json or
  * the [hooks.state] trust table (bypass-hook-trust covers the injected
@@ -357,13 +383,26 @@ const friendlyCliError = (text) => {
 
 // ---- stock-CLI engine adapters -------------------------------------------------
 
+const executionToolHook = () => ({ command: [process.execPath, mcpFilesEntry(), '--bot-tool-hook'].map(quoteHookArg).join(' '),
+  events: ['PreToolUse'], timeout: 300 });
+
+const botClaudePermissions = (task, files) => {
+  if (task.accessMode === 'open') return ['--dangerously-skip-permissions'];
+  if (!files.length) fail('BOT_APPROVAL_RUNTIME_UNAVAILABLE', 409);
+  const sandbox = { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: true, failIfUnavailable: true };
+  const hooks = task.accessMode === 'phone' ? { PreToolUse: [{ matcher: '*', hooks: [{
+    type: 'command', command: executionToolHook().command, timeout: 300,
+  }] }] } : {};
+  return ['--permission-mode', 'acceptEdits', '--settings', JSON.stringify({ sandbox, hooks }),
+    '--permission-prompt-tool', 'mcp__files__permission_prompt'];
+};
 const ENGINES = {
   claude: {
     argv: (instruction, sessionId, task) => {
       // Session injection: our settings payload rides --settings; nothing is
       // written to ~/.claude/settings.json from here (it is also the file
       // other tools import — a global entry there leaks into their sessions).
-      const inj = sessionHook('claude');
+      const inj = !task?.botExecution && sessionHook('claude');
       const injFile = inj && hookPayloadFile('claude', inj);
       // Protocol channel routes approval + AskUserQuestion through the vendor
       // prompt tool on our files MCP — the permission layer must stay live so
@@ -371,7 +410,7 @@ const ENGINES = {
       // only works when the files MCP actually rides this turn; without it the
       // prompt tool is unreachable and we keep the bypass posture.
       const mcp = filesMcpArgv(task);
-      const protocol = approvalChannel('claude') === 'protocol' && mcp.length > 0;
+      const protocol = !task?.botExecution && approvalChannel('claude') === 'protocol' && mcp.length > 0;
       const model = task?.model ?? (task?.sharedSession && sessionId ? undefined : MODEL);
       return [
         '-p', instruction, '--output-format', 'stream-json', '--verbose',
@@ -379,7 +418,7 @@ const ENGINES = {
         // in place so the phone sees text arriving between polls.
         '--include-partial-messages',
         ...(injFile ? ['--settings', injFile] : []),
-        ...(protocol
+        ...(task?.botExecution ? botClaudePermissions(task, mcp) : protocol
           ? ['--permission-prompt-tool', 'mcp__files__permission_prompt']
           : [
             ...(SKIP === 'off' ? [] : ['--dangerously-skip-permissions']),
@@ -549,7 +588,7 @@ const ENGINES = {
         ...(sessionId
           ? ['exec', 'resume', sessionId, instruction, '--json', '--skip-git-repo-check',
              '-c', `sandbox_mode="${sandbox}"`]
-          : ['exec', instruction, '--json', '-C', PROJECT_DIR,
+          : ['exec', instruction, '--json', '-C', task?.botMcp || task?.botExecution ? (task.cwd ?? PROJECT_DIR) : PROJECT_DIR,
              '-s', sandbox, '--skip-git-repo-check']),
         ...(inj ? ['-c', 'features={hooks=true}', '-c', codexHooksToml(inj)] : []),
         // on-request keeps policy-flagged prompts routable to the
@@ -655,8 +694,15 @@ const ENGINES = {
       if (row.type === 'turn.completed') return 'SUCCEEDED';
       if (row.type === 'turn.failed' || row.type === 'error') {
         const raw = row.error?.message ?? row.message ?? task.output ?? '';
-        const friendly = friendlyCliError(raw);
-        if (friendly) addMessage('assistant', friendly);
+        const modelUnavailable = [row.error?.code, row.error?.subreason, raw].some(value =>
+          typeof value === 'string' && /\b(?:model_not_found|model_not_in_accessible_catalog|model is not supported when using Codex)\b/i.test(value));
+        const friendly = modelUnavailable
+          ? '当前 Codex 账号无法使用所选模型。请在会话的「模型设置」中选择账号支持的模型，然后重发消息。'
+          : friendlyCliError(raw);
+        if (friendly && (!modelUnavailable || !task.publicMessages.some(message =>
+          message.nativeTurnId === task.nativeTurnId && message.text === friendly && message.status === 'FAILED'))) {
+          addMessage('assistant', friendly, modelUnavailable ? 'FAILED' : undefined);
+        }
         return 'FAILED';
       }
       return null;
@@ -998,10 +1044,9 @@ const vendorFile = (engine, id) => {
     && !fileClaimedBy(engine, decodeSession(file))
   ) : undefined;
 };
-// A shared resume can run on a bridge whose configured model differs from
-// the session. Read the last model that actually ran on the main transcript.
+// Use the main transcript's latest model and effort from the same record.
 function recordedSessionModel(file, engine) {
-  if (!file) return undefined;
+  if (!file || !['codex', 'codex-desktop', 'claude', 'claude-desktop'].includes(engine)) return {};
   const bytes = 4 * 1024 * 1024;
   try {
     let data;
@@ -1020,14 +1065,23 @@ function recordedSessionModel(file, engine) {
     for (let i = lines.length - 1; i >= 0; --i) {
       let row;
       try { row = JSON.parse(lines[i]); } catch { continue; }
-      const model = engine === 'codex'
-        ? (row.type === 'turn_context' ? row.payload?.model : undefined)
-        : (row.type === 'assistant' && !row.isSidechain ? row.message?.model : undefined);
-      if (typeof model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,299}$/.test(model)) return model;
+      const codex = engine === 'codex' || engine === 'codex-desktop';
+      const record = codex
+        ? (row?.type === 'turn_context' ? row.payload : undefined)
+        : (row?.type === 'assistant' && !row.isSidechain ? row.message : undefined);
+      const model = record?.model;
+      if (typeof model !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,299}$/.test(model)) continue;
+      const effort = codex ? record.effort : row.perTurnEffort ?? row.effort;
+      return { actualModel: model,
+        ...(typeof effort === 'string' && /^[a-z][a-z0-9_-]{0,39}$/i.test(effort) ? { actualEffort: effort } : {}) };
     }
   } catch { /* Vendor resume handles a missing or changing transcript. */ }
-  return undefined;
+  return {};
 }
+
+const modelSessionFile = (engine, id) => STORES[engine]
+  ? STORES[engine].sessionFile?.(id)
+  : vendorFile(engine, id);
 
 /** SQLite-backed session stores — one row per vendor. sessions() pages and
  * searches like the file-based historyFiles path; transcript() returns
@@ -1115,7 +1169,7 @@ const loadAdapters = async () => {
           sessions: (o) => raw.sessions({ ...o, mine: ownSpawnedIds() }),
           transcript: (sessionId) => raw.transcript(sessionId, ownSpawnedIds()),
           row: (sessionId) => raw.row(sessionId, ownSpawnedIds()),
-          ...(typeof raw.sessionFile === 'function' ? { sessionFile: (sessionId) => raw.sessionFile(sessionId) } : {}),
+          ...(typeof raw.sessionFile === 'function' ? { sessionFile: (sessionId) => raw.sessionFile(sessionId, ownSpawnedIds()) } : {}),
         };
       }
       if (ad?.spawn && typeof ad.spawn.argv === 'function' && typeof ad.spawn.onEvent === 'function'
@@ -1493,12 +1547,14 @@ const resolved = EXECUTABLE ? resolvePath(EXECUTABLE) : engine ? resolveBin(engi
 // adapters the same files-MCP binding the host wires for codex/claude —
 // function-valued so it reads live ledger state when a spawn actually runs.
 const SPAWN_CTX = {
-  model: MODEL, stateDir: STATE_DIR, projectDir: PROJECT_DIR, skip: SKIP,
+  model: MODEL, stateDir: STATE_DIR, projectDir: PROJECT_DIR, skip: SKIP, botClaudePermissions,
   files: {
     dir: () => MCP_DIR,
     entry: () => mcpFilesEntry(),
     node: () => process.execPath,
     env: (taskId) => ({
+      ...(ledger.tasks[taskId]?.botExecution ? { PAC_BOT_EXECUTION: '1',
+        PAC_ACCESS_MODE: ledger.tasks[taskId].accessMode ?? 'workspace', PAC_WORKSPACE_ROOT: spawnCwd(ledger.tasks[taskId]) } : {}),
       PAC_BRIDGE_PORT: String(PORT), PAC_TASK_ID: taskId,
       PAC_STORE_ID: ledger.storeId, PAC_FILES_KEY_FILE: FILES_KEY_FILE,
     }),
@@ -1762,7 +1818,9 @@ CHILD_ENV.AGENT_LINK_TASK = '1';
 const childEnv = (t) => {
   const m = t?.accessMode;
   return m === 'workspace' || m === 'phone' || m === 'open'
-    ? { ...CHILD_ENV, AGENT_LINK_MODE: m } : CHILD_ENV;
+    ? { ...CHILD_ENV, AGENT_LINK_MODE: m,
+        ...(t.botExecution && m === 'phone' ? SPAWN_CTX.files.env(t.taskId) : {}),
+        ...(t.botExecution && m !== 'open' && ['claude','claude-desktop'].includes(ENGINE) ? { AGENT_LINK_NATIVE_PROMPT: '1' } : {}) } : CHILD_ENV;
 };
 // A task/adopted session's recorded cwd may have been deleted since — spawn
 // with a missing cwd fails ENOENT and looks like "engine unavailable".
@@ -1817,12 +1875,27 @@ const dispatch = (t, instruction, requestKey, displayText) => {
   }
   t.imageHarvestAfterMs = Date.now();
   const prompt = t.botMcp && !t.nativeSessionId ? t.botMcp.instructions + '\n\n' + instruction : instruction;
-  const argv = engine.argv(prompt, t.nativeSessionId, t, SPAWN_CTX);
-  const child = spawn(resolved.cmd, [...resolved.pre, ...argv], {
-    cwd: spawnCwd(t),
-    env: { ...childEnv(t), ...(t.botMcp ? { XAGT_BOT_TOKEN: t.botMcp.token } : {}) },
-    stdio: ['ignore', 'pipe', 'pipe'],
+  const executionApproval = t.botExecution && ['codex', 'codex-desktop'].includes(ENGINE) && t.accessMode !== 'open';
+  const phoneBot = (t.botMcp && t.accessMode !== 'open') || executionApproval;
+  const cwd = t.botMcp ? t.cwd ?? PROJECT_DIR : spawnCwd(t);
+  const argv = phoneBot ? [join(dirname(fileURLToPath(import.meta.url)), 'adapters', 'codex', 'bot-turn.mjs')]
+    : [...resolved.pre, ...engine.argv(prompt, t.nativeSessionId, t, SPAWN_CTX)];
+  const child = spawn(phoneBot ? process.execPath : resolved.cmd, argv, {
+    cwd,
+    env: { ...childEnv(t), ...(t.botMcp ? { XAGT_BOT_TOKEN: t.botMcp.token, AGENT_LINK_BOT_GATEWAY: t.botMcp.origin } : {}) },
+    stdio: [phoneBot ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
+  if (phoneBot) {
+    child.stdin.on('error', () => {}); // close/error is handled with the other spawn failures below
+    const cli = ENGINE === 'codex-desktop' ? resolveBin(engine.nativeCli) : resolved;
+    child.stdin.end(JSON.stringify({ command: cli.cmd, argv: [...cli.pre, 'app-server',
+      ...(ENGINE === 'codex-desktop' ? [] : ['--stdio']),
+      ...(t.botMcp || t.accessMode === 'phone' ? ['-c', 'features.hooks=true', '-c',
+        codexHooksToml(t.botMcp ? botWorkspaceHook(t.botMcp) : executionToolHook())] : []),
+      ...filesMcpArgv(t), ...botMcpArgv(t), ...(t.effort ? ['-c', 'model_reasoning_effort=' + JSON.stringify(t.effort)] : [])],
+      ...(executionApproval ? { executionCard: { module: mcpFilesEntry(), env: SPAWN_CTX.files.env(t.taskId) } } : {}),
+      cwd, prompt, hookStates: botGlobalHookStates(), sessionId: t.nativeSessionId, model: t.model ?? (MODEL || cliConfiguredModel() || CODEX_DEFAULT_MODEL) }));
+  }
   live.set(t.taskId, child);
   t.state = 'RUNNING';
   t.launchState = 'RUNNING';
@@ -1897,7 +1970,7 @@ const dispatch = (t, instruction, requestKey, displayText) => {
       if (!line.trim()) continue;
       let row;
       try { row = JSON.parse(line); } catch { continue; }
-      const verdict = engine.onEvent(row, t, (role, text, status) => addMessage(t, role, text, requestKey, status));
+      const verdict = (executionApproval ? ENGINES.codex : engine).onEvent(row, t, (role, text, status) => addMessage(t, role, text, requestKey, status));
       if (verdict) t.pendingVerdict = verdict;
       t.updatedAt = now();
     }
@@ -2257,6 +2330,7 @@ const MCP_FILES_SOURCE = `#!/usr/bin/env node
 // to the user's phone and return immediately (delivery is the bridge's job).
 import { readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const PORT = Number(process.env.PAC_BRIDGE_PORT ?? 0);
 const TASK = process.env.PAC_TASK_ID ?? '';
@@ -2439,12 +2513,16 @@ const workspaceOk = (input) => {
   }
   return true;
 };
+export const requestToolApproval = async title => {
+  if (!title || title.length > 512) return null;
+  return waitAnswer(await postCard('item/requestApproval', title, ['允许', '拒绝']));
+};
 const permissionPrompt = async (args) => {
   const tool = String(args?.tool_name ?? '');
   const input = args?.input ?? {};
   // A permission prompt for OUR OWN tools would deadlock the lane.
   if (tool.startsWith('mcp__files__')) return { behavior: 'allow' };
-  if (!coopOn()) return { behavior: 'allow' };
+  if (process.env.PAC_BOT_EXECUTION !== '1' && !coopOn()) return { behavior: 'allow' };
   if (tool === 'AskUserQuestion') {
     const questions = Array.isArray(input?.questions) ? input.questions : [];
     if (!questions.length) return { behavior: 'deny', message: 'empty questions' };
@@ -2473,16 +2551,14 @@ const permissionPrompt = async (args) => {
   // allows only calls confined to the project. AskUserQuestion above still
   // cards the phone in every mode — it is a question, not a permission.
   if (ACCESS_MODE === 'open') return { behavior: 'allow' };
-  if (ACCESS_MODE === 'workspace') {
+  if (ACCESS_MODE === 'workspace' && process.env.PAC_BOT_EXECUTION !== '1') {
     return workspaceOk(input)
       ? { behavior: 'allow' }
       : { behavior: 'deny', message: 'workspace mode: path escapes the project' };
   }
-  const approve = '允许';
-  const rid = await postCard('item/requestApproval', permTitle(tool, input), [approve, '拒绝']);
-  const a = await waitAnswer(rid);
-  if (a === approve) return { behavior: 'allow', updatedInput: { ...input } };
-  return { behavior: 'deny', message: a === null ? 'approval timed out' : 'rejected on the phone' };
+  const answer = await requestToolApproval(permTitle(tool, input));
+  if (answer === '允许') return { behavior: 'allow', updatedInput: { ...input } };
+  return { behavior: 'deny', message: answer === null ? 'approval timed out' : 'rejected on the phone' };
 };
 
 const TOOLS = [{
@@ -2701,8 +2777,28 @@ const handle = async (msg) => {
   return failure(id, -32601, 'method not found: ' + method);
 };
 
+// The phone posture gates even calls that a native permission prompt would auto-allow.
+async function approveBotTool() {
+  let decision = 'deny';
+  try {
+    let raw = '';
+    for await (const chunk of process.stdin) raw += chunk;
+    const event = JSON.parse(raw);
+    const tool = event.tool_name || event.toolName;
+    const input = event.tool_input || event.toolInput || {};
+    if (!tool || event.hook_event_name !== 'PreToolUse') throw new Error('invalid tool event');
+    // These tools already ask the phone, as does Codex's explicit native escalation.
+    if (tool === 'AskUserQuestion' || /(?:^|__)files__ask_user$/.test(tool)
+        || input.sandbox_permissions === 'require_escalated' || tool === 'request_permissions') return;
+    const title = permTitle(tool, { ...input, command: input.command || input.cmd });
+    if (await requestToolApproval(title) === '允许') decision = 'allow';
+  } catch { /* a missing decision denies this invocation */ }
+  send({hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: decision}});
+}
 let buf = '';
-process.stdin.on('data', (d) => {
+if (process.argv[1] === fileURLToPath(import.meta.url) && process.argv[2] === '--bot-tool-hook') {
+  await approveBotTool();
+} else if (process.argv[1] === fileURLToPath(import.meta.url)) process.stdin.on('data', (d) => {
   buf += d;
   let i;
   while ((i = buf.indexOf('\\n')) >= 0) {
@@ -2742,9 +2838,10 @@ const filesMcpArgv = (t) => {
     // The prompt lane enforces the launch-picked posture itself — AGENT_LINK_MODE
     // only reaches hook-channel children, the MCP server needs its own copy.
     PAC_ACCESS_MODE: t?.accessMode ?? '',
+    ...(t.botExecution ? { PAC_BOT_EXECUTION: '1' } : {}),
     PAC_WORKSPACE_ROOT: spawnCwd(t),
   };
-  if (ENGINE === 'codex') {
+  if (ENGINE === 'codex' || (ENGINE === 'codex-desktop' && t.botExecution)) {
     const esc = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
     return [
       '-c', `mcp_servers.files.command="${esc(process.execPath)}"`,
@@ -3164,6 +3261,11 @@ const botMcpArgv = (task) => {
     '-c', 'mcp_servers.link_bot.args=[' + quoted(entry.script) + ']',
     '-c', 'mcp_servers.link_bot.env.XAGT_GATEWAY_URL=' + quoted(entry.origin),
     '-c', 'mcp_servers.link_bot.env_vars=["XAGT_BOT_TOKEN"]',
+    // These calls use the task's scoped gateway credential. The gateway checks
+    // the session and target, and spawn creates a phone approval before launch.
+    ...['sessions', 'delegate', 'spawn', 'status', 'read_file'].flatMap(tool => [
+      '-c', `mcp_servers.link_bot.tools.xagt_bot_${tool}.approval_mode="approve"`,
+    ]),
   ];
 };
 
@@ -3178,7 +3280,8 @@ const preflight = () => {
     workingCopyPolicy: 'COMMITTED_BASE_ONLY',
     executionModes: ['WORKSPACE_TASK'], policyPreset: null,
     models: modelCatalog(),
-    ...(ENGINE === 'codex' ? { botMcp: true } : {}),
+    ...(ENGINE === 'codex' ? { botMcp: true, botWorkspaceApproval: true } : {}),
+    botWorkspaces: projects().filter(inRegisteredProject),
     // Workspace dirs the create form offers for the session's cwd pick.
     workspaceRoot: PROJECT_DIR,
     workspaces: projects(),
@@ -3542,6 +3645,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
       schemaVersion: 'worker-vendor-transcript/1', sessionId: id, engine,
       ...(projectId !== null ? { projectId } : {}),
       ...(live ? { live: true } : {}),
+      ...(before === undefined ? recordedSessionModel(file ?? await STORES[engine]?.sessionFile?.(id), engine) : {}),
       items: [...messages.slice(start, end).map((m, index) => {
         const cap = m.kind === 'thinking' ? 1200 : 4000;
         // The one-time [Phone tools] note rides inside the spawned instruction
@@ -4054,7 +4158,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
         // the first follow-up run the engine's resume path.
         const row = await STORES[source].row(body.adoptSessionId);
         if (sharedSession && (!row || !inRegisteredProject(row.cwd))) fail('ADOPT_SESSION_NOT_FOUND', 404);
-        if (sharedSession) originalFile = STORES[source].sessionFile?.(body.adoptSessionId);
+        if (sharedSession && ENGINE === 'claude-desktop') originalFile = await STORES[source].sessionFile?.(body.adoptSessionId);
         const imported = row ? (await STORES[source].transcript(row.id))?.slice(-300) : null;
         if (!imported?.length) fail('ADOPT_SESSION_NOT_FOUND', 404);
         adoptId = body.adoptSessionId;
@@ -4098,6 +4202,10 @@ const routes = async (method, seg, taskId, body, query, req) => {
         || !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(botMcp.origin) || !/^xbot-[a-zA-Z0-9_-]{43}$/.test(botMcp.token))) {
       fail('BOT_MCP_UNAVAILABLE', 409);
     }
+    if (botMcp && body.accessMode !== 'open' && !existsSync(botHookPath(botMcp))) {
+      fail('BOT_APPROVAL_RUNTIME_UNAVAILABLE', 409);
+    }
+    if (botMcp && body.cwd !== undefined && (!inRegisteredProject(body.cwd) || !projects().includes(body.cwd))) fail('BOT_TARGET_OUT_OF_SCOPE', 403);
     const launchSelection = { ...(botMcp ? { bot: hashBytes(botMcp.token) } : {}),
       ...(body.botExecution === true ? { botExecution: true } : {}), i: body.instruction, p: body.projectId, e: body.engineId, m: body.model, f: body.effort,
       ...(body.accessMode !== undefined ? { am: body.accessMode } : {}),
@@ -4122,7 +4230,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
       fail('MODEL_OVERRIDE_REQUIRES_IDLE', 409);
     }
     const chosenModel = sharedSession && resumeId
-      ? ENGINE === 'codex-desktop' ? undefined : body.model ?? recordedSessionModel(originalFile, ENGINE)
+      ? ENGINE === 'codex-desktop' ? undefined : body.model ?? recordedSessionModel(originalFile, ENGINE).actualModel
       : body.model;
     if (adoptId && !forkHandoff && (Object.values(ledger.tasks).some(t => t.nativeSessionId === adoptId
         && (live.has(t.taskId) || t.quiescent !== true))
@@ -4255,7 +4363,11 @@ const routes = async (method, seg, taskId, body, query, req) => {
       if (method === 'GET' && leaf === 'thread') return memberMail('GET', '/thread', undefined, query);
       fail('NOT_FOUND', 404);
     }
-    if (method === 'GET' && rest.length === 2) return facts(t);
+    if (method === 'GET' && rest.length === 2) {
+      const model = t.nativeSessionId
+        ? recordedSessionModel(await modelSessionFile(t.engineId, t.nativeSessionId), t.engineId) : {};
+      return { ...facts(t), ...model };
+    }
     if (method === 'GET' && rest.length === 3) {
       if (sub === 'output') {
         const text = t.output || t.publicMessages.filter((m) => m.role === 'assistant').map((m) => m.text).join('\n');

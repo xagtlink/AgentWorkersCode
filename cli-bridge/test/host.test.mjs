@@ -140,7 +140,9 @@ test('shared Codex history stays in the registered workspace and supports increm
     for (const [id, cwd] of [[inside, h.project], [outside, h.home]]) {
       writeFileSync(join(sessions, `rollout-${id}.jsonl`), [
         { type: 'session_meta', payload: { cwd } },
+        { type: 'turn_context', payload: { model: 'old-model', effort: 'low' } },
         { payload: { type: 'message', role: 'user', content: [{ text: 'first' }] } },
+        { type: 'turn_context', payload: { model: 'current-model', effort: 'xhigh' } },
         { payload: { type: 'message', role: 'assistant', content: [{ text: 'second' }] } },
       ].map(row => JSON.stringify(row)).join('\n'));
     }
@@ -150,6 +152,10 @@ test('shared Codex history stays in the registered workspace and supports increm
     assert.deepEqual(listed.body.items.map(item => item.id), [inside]);
     const delta = await h.call(`/local/v1/history/sessions/${inside}?${query}&after=1`);
     assert.deepEqual(delta.body.items.map(item => [item.id, item.text]), [['2', 'second']]);
+    assert.equal(delta.body.actualModel, 'current-model');
+    assert.equal(delta.body.actualEffort, 'xhigh');
+    const older = await h.call(`/local/v1/history/sessions/${inside}?${query}&before=2`);
+    assert.equal(older.body.actualModel, undefined);
     assert.equal((await h.call(`/local/v1/history/sessions/${outside}?${query}`)).status, 404);
     assert.equal((await h.launch('reject out of scope', { sharedSession: true, adoptSessionId: outside })).status, 404);
     assert.equal((await h.call('/local/v1/history?engine=codex&projectId=other&limit=20')).status, 400);
@@ -214,7 +220,7 @@ test('shared resumes use the recorded model unless the phone picked one', async 
         mkdirSync(dir, { recursive: true });
         writeFileSync(join(dir, `rollout-${id}.jsonl`), [
           { type: 'session_meta', payload: { id, cwd: h.project } },
-          { type: 'turn_context', payload: { model: 'original-model' } },
+          { type: 'turn_context', payload: { model: 'original-model', effort: 'medium' } },
         ].map(row => JSON.stringify(row)).join('\n'));
       } else {
         const dir = join(h.home, '.claude', 'projects', 'fixture');
@@ -222,8 +228,8 @@ test('shared resumes use the recorded model unless the phone picked one', async 
         writeFileSync(join(dir, `${id}.jsonl`), [
           { type: 'user', cwd: h.project, entrypoint: engine === 'claude-desktop' ? 'claude-desktop-3p' : 'cli',
             message: { content: 'Original conversation' } },
-          { type: 'assistant', cwd: h.project, message: { model: 'original-model', content: 'Original reply' } },
-          { type: 'assistant', isSidechain: true, message: { model: 'subagent-model', content: 'Other model' } },
+          { type: 'assistant', cwd: h.project, effort: 'medium', message: { model: 'original-model', content: 'Original reply' } },
+          { type: 'assistant', isSidechain: true, effort: 'high', message: { model: 'subagent-model', content: 'Other model' } },
         ].map(row => JSON.stringify(row)).join('\n'));
       }
       for (const [model, expected] of [[undefined, 'original-model'], ['explicit-model', 'explicit-model']]) {
@@ -233,9 +239,14 @@ test('shared resumes use the recorded model unless the phone picked one', async 
         const facts = await h.facts(r.body.taskId);
         assert.equal(facts.nativeSessionId, id);
         assert.equal(facts.configuredModel, expected);
+        assert.equal(facts.actualModel, 'original-model');
+        assert.equal(facts.actualEffort, 'medium');
         const argv = h.argvLines().at(-1);
         assert.equal(argv[argv.indexOf('--model') + 1], expected, engine);
       }
+      const transcript = await h.call(`/local/v1/history/sessions/${id}?engine=${engine}&projectId=workspace`);
+      assert.equal(transcript.body.actualModel, 'original-model');
+      assert.equal(transcript.body.actualEffort, 'medium');
       if (engine === 'claude-desktop') {
         const catalog = await h.call('/local/v1/task-preflights', { projectId: 'workspace', engineId: engine });
         assert.ok(catalog.body.models.some(model => model.modelRef === 'sonnet'));
@@ -1160,7 +1171,7 @@ test('Bot coordinator gets only its MCP on Codex launch and exposes the user goa
     const script = join(h.project, 'xagt-mcp.mjs');
     writeFileSync(script, '');
     const token = 'xbot-' + 'a'.repeat(43);
-    const launched = await h.launch('User goal', { botMcp: {
+    const launched = await h.launch('User goal', { accessMode: 'workspace', botMcp: {
       node: process.execPath, script, origin: 'http://127.0.0.1:1234', token, instructions: 'Use selected sessions',
     } });
     assert.equal(launched.status, 200, launched.text);
@@ -1169,6 +1180,11 @@ test('Bot coordinator gets only its MCP on Codex launch and exposes the user goa
     assert.equal(facts.nativeSessionId, sid);
     assert.equal(facts.output, 'Bot tool available');
     assert.equal(facts.goal, 'User goal');
+    const botApprovals = ['sessions', 'delegate', 'spawn', 'status', 'read_file'].map(
+      tool => `mcp_servers.link_bot.tools.xagt_bot_${tool}.approval_mode="approve"`,
+    );
+    assert.deepEqual(h.argvLines()[0].filter(arg => arg.startsWith('mcp_servers.link_bot.') && arg.includes('approval_mode')), botApprovals);
+    assert.equal(h.argvLines()[0][h.argvLines()[0].indexOf('-s') + 1], 'workspace-write');
     assert.ok(h.argvLines()[0].some(arg => arg.startsWith('mcp_servers.link_bot.command=')));
     assert.ok(h.argvLines()[0].some(arg => arg.includes('Use selected sessions')));
     assert.ok(!h.argvLines()[0].some(arg => arg.includes(token)));
@@ -1178,8 +1194,68 @@ test('Bot coordinator gets only its MCP on Codex launch and exposes the user goa
     assert.equal(receipt.status, 200, receipt.text);
     await h.terminal(launched.body.taskId);
     assert.ok(h.argvLines().at(-1).some(arg => arg.startsWith('mcp_servers.link_bot.command=')));
+    assert.deepEqual(h.argvLines().at(-1).filter(arg => arg.startsWith('mcp_servers.link_bot.') && arg.includes('approval_mode')), botApprovals);
+    assert.ok(h.argvLines().at(-1).includes('sandbox_mode="workspace-write"'));
     assert.ok(!h.argvLines().at(-1).some(arg => arg.includes('Use selected sessions')));
   } finally { h.close(); }
+});
+
+test('a phone-approved Bot starts and resumes the same scoped app-server thread', async () => {
+  const h = await serve({}, null, 'codex');
+  const sid = randomUUID();
+  let decision = 'APPROVED';
+  const requests = [];
+  const gateway = createHttpServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push(JSON.parse(body));
+    res.end(JSON.stringify({ result: { state: decision } }));
+  });
+  await new Promise(resolve => gateway.listen(0, '127.0.0.1', resolve));
+  try {
+    h.setConf({ codex: true, sessionId: sid });
+    const script = join(h.state, 'xagt-mcp.mjs');
+    writeFileSync(script, '');
+    mkdirSync(join(h.state, 'hooks'));
+    writeFileSync(join(h.state, 'hooks', 'agent_pre_tool.py'), '');
+    const botMcp = { node: process.execPath, script, instructions: 'Coordinate', token: 'xbot-' + 'x'.repeat(43),
+      origin: 'http://127.0.0.1:' + gateway.address().port };
+    const denied = await h.launch('unlisted path', { accessMode: 'phone', cwd: h.home, botMcp });
+    assert.equal(denied.status, 403);
+    const launched = await h.launch('ask first', { accessMode: 'phone', cwd: h.project, botMcp });
+    assert.equal(launched.status, 200, launched.text);
+    const id = launched.body.taskId;
+    await h.terminal(id);
+    const facts = await h.facts(id);
+    assert.equal(facts.nativeSessionId, sid);
+    assert.equal(facts.output, 'accept');
+    decision = 'DENIED';
+    const follow = await h.call('/local/v1/tasks/' + id + '/messages',
+      { ...pins(facts), kind: 'NATIVE_FOLLOW_UP', requestKey: 'second-write', content: 'ask again' });
+    assert.equal(follow.status, 200);
+    await h.terminal(id);
+    assert.equal((await h.facts(id)).output, 'decline');
+    assert.deepEqual(requests.map(row => [row.operation, row.threadId]), Array(2).fill(['workspace_approval',sid]));
+    assert.notEqual(requests[0].arguments.requestKey, requests[1].arguments.requestKey);
+  } finally { gateway.close(); h.close(); }
+});
+
+test('phone-mode Codex execution sends the native decision to its own phone task', async () => {
+  const h = await serve({}, null, 'codex');
+  try {
+    h.setConf({ codex: true, sessionId: randomUUID() });
+    const launched = await h.launch('Child permission', { botExecution: true, accessMode: 'phone' });
+    assert.equal(launched.status, 200, launched.text);
+    const task = launched.body.taskId;
+    const route = '/local/v1/tasks/' + task + '/input-requests';
+    const question = await wait(async () => (await h.call(route)).body.items?.[0]);
+    assert.equal(question.method, 'item/requestApproval');
+    assert.deepEqual(question.options, ['允许', '拒绝']);
+    await h.call(route + '/' + question.inputRequestId + '/responses', { response: { decision: '拒绝' } });
+    await h.terminal(task);
+    assert.equal((await h.facts(task)).output, 'decline');
+    assert.ok(!h.argvLines().flat().some(arg => String(arg).includes('mcp_servers.link_bot')));
+  } finally { await h.close(); }
 });
 
 test('Bot execution launch records completion on its original launch request', async () => {
@@ -1213,5 +1289,39 @@ test('Bot execution launch records completion on its original launch request', a
     assert.equal(repeated.body.fileId, firstFile.body.fileId);
     assert.equal(repeated.body.sha256, firstFile.body.sha256);
     assert.deepEqual(repeated.body.nativeTurnIds, [firstFile.body.nativeTurnId, repeated.body.nativeTurnId]);
+  } finally { h.close(); }
+});
+
+test('Codex reports an inaccessible model once and can retry in the same conversation', async () => {
+  const h = await serve({ CLI_BRIDGE_MODEL: 'fixture-supported-model' }, null, 'codex');
+  try {
+    const sessionId = randomUUID();
+    h.setConf({ codex: true, sessionId, codexError: {
+      code: 'model_not_found', subreason: 'model_not_in_accessible_catalog',
+      message: "The 'fixture-unavailable-model' model is not supported when using Codex with a ChatGPT account.",
+    } });
+    const created = await h.launch('Run the fixture');
+    assert.equal(created.status, 200, created.text);
+    const path = '/local/v1/tasks/' + created.body.taskId;
+    await h.terminal(created.body.taskId);
+    const failed = await h.facts(created.body.taskId);
+    assert.equal(failed.state, 'FAILED');
+    const messages = (await h.call(path + '/messages')).body.items.filter(message => message.role === 'assistant');
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].status, 'FAILED');
+    assert.match(messages[0].text, /当前 Codex 账号无法使用所选模型/);
+    assert.equal(failed.output, messages[0].text);
+
+    h.setConf({ codex: true, sessionId });
+    const retry = await h.call(path + '/messages', {
+      ...pins(failed), kind: 'NATIVE_FOLLOW_UP', requestKey: 'retry-model', content: 'Retry the fixture',
+    });
+    assert.equal(retry.status, 200, retry.text);
+    await h.terminal(created.body.taskId);
+    const resumed = await h.facts(created.body.taskId);
+    assert.equal(resumed.state, 'SUCCEEDED');
+    assert.equal(resumed.nativeSessionId, sessionId);
+    const argv = h.argvLines().at(-1);
+    assert.equal(argv[argv.indexOf('--model') + 1], 'fixture-supported-model');
   } finally { h.close(); }
 });
