@@ -16,6 +16,7 @@
  * requires bearer auth; non-identity routes pin X-Worker-Local-Store.
  */
 import http from 'node:http';
+import { opendir, lstat, realpath } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, readdirSync, lstatSync, realpathSync, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync, statSync, createReadStream } from 'node:fs';
@@ -3274,6 +3275,152 @@ function reserveUpdate(path, body) {
   return { ...response, state: 'held', expiresAt: updateReservation.expiresAt };
 }
 
+// Only relative file names cross the phone link. The index is lazy and local to
+// the actual working directory. Larger-than-cache listings are searched as streams.
+const fileIndexes = new Map();
+const skippedDirectories = new Set(['.git', 'node_modules', '.build', 'DerivedData', '__pycache__']);
+const validFileName = name => name.length > 0 && Buffer.byteLength(name) <= 1024
+  && !/[\x00-\x1f\x7f\\]/.test(name) && !name.startsWith('/') && !/^[A-Za-z]:/.test(name)
+  && !name.split('/').some(p => !p || p === '..' || p === '.' || p === '.git');
+
+async function* workspaceFileBatches(root) {
+  let dir = root;
+  while (!existsSync(join(dir, '.git')) && dirname(dir) !== dir) dir = dirname(dir);
+  if (existsSync(join(dir, '.git'))) {
+    const child = spawn('git', ['-c', 'core.fsmonitor=false', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '.'],
+      { cwd: root, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    const done = new Promise(resolve => {
+      child.once('error', () => resolve(false));
+      child.once('close', code => resolve(code === 0));
+    });
+    child.stdout.setEncoding('utf8');
+    let rest = '';
+    try {
+      for await (const chunk of child.stdout) {
+        const paths = (rest + chunk).split('\0');
+        rest = paths.pop();
+        yield paths.filter(validFileName);
+      }
+      if (!await done) fail('FILE_SEARCH_UNAVAILABLE', 503);
+    } finally { if (child.exitCode === null) child.kill(); }
+    return;
+  }
+  const pending = [''];
+  let batch = [];
+  while (pending.length) {
+    const prefix = pending.pop();
+    const absolute = join(root, prefix);
+    if (absolute === STATE_DIR || await realpath(absolute).catch(() => null) !== absolute) continue;
+    const directory = await opendir(absolute).catch(() => null);
+    if (!directory) continue;
+    for await (const entry of directory) {
+      const name = prefix ? prefix + '/' + entry.name : entry.name;
+      if (!validFileName(name)) continue;
+      if (entry.isDirectory() && !entry.name.startsWith('.') && !skippedDirectories.has(entry.name)) pending.push(name);
+      if (entry.isFile()) batch.push(name);
+      if (batch.length === 1024) { yield batch; batch = []; }
+    }
+  }
+  if (batch.length) yield batch;
+}
+
+async function buildFileIndex(root) {
+  const batches = [];
+  let bytes = 0;
+  for await (const batch of workspaceFileBatches(root)) {
+    for (const path of batch) bytes += 32 + 2 * path.length;
+    if (bytes > 64 * 1024 * 1024) return null;
+    batches.push(batch);
+  }
+  return batches;
+}
+
+async function searchWorkspaceFiles(root, query) {
+  let entry = fileIndexes.get(root);
+  if (!entry || Date.now() > entry.expires) {
+    entry = { loaded: buildFileIndex(root), expires: Infinity };
+    fileIndexes.set(root, entry);
+    if (fileIndexes.size > 2) fileIndexes.delete(fileIndexes.keys().next().value);
+    try { await entry.loaded; } catch (error) { fileIndexes.delete(root); throw error; }
+    entry.expires = Date.now() + 10_000;
+  }
+  const index = await entry.loaded;
+  const needle = query.normalize('NFC').toLowerCase();
+  const buckets = [[], [], [], []];
+  const limit = 24;
+  for await (const batch of index ?? workspaceFileBatches(root)) {
+    const candidates = [[], [], [], []];
+    for (const path of batch) {
+      const folded = path.normalize('NFC').toLowerCase();
+      if (!folded.includes(needle)) continue;
+      const name = folded.slice(folded.lastIndexOf('/') + 1);
+      const tier = name === needle || folded === needle ? 0 : name.startsWith(needle) ? 1
+        : name.includes(needle) ? 2 : 3;
+      if (buckets[tier].length < limit) candidates[tier].push(path);
+    }
+    for (const [tier, matches] of candidates.entries()) {
+      const chosen = buckets[tier];
+      for (let i = 0; chosen.length < limit && i < matches.length; i += limit) {
+        // A stale tracked name or a replaced parent symlink must not hide
+        // valid matches later in the listing, or become a path outside root.
+        const valid = await Promise.all(matches.slice(i, i + limit).map(async path => {
+          const file = join(root, path);
+          if (await realpath(file).catch(() => null) !== file) return null;
+          return (await lstat(file).catch(() => null))?.isFile() ? path : null;
+        }));
+        for (const path of valid) {
+          if (path && !chosen.includes(path)) chosen.push(path);
+          if (chosen.length === limit) break;
+        }
+      }
+    }
+    if (buckets[0].length === limit) break;
+    if (index) await new Promise(resolve => setImmediate(resolve));
+  }
+  return buckets.flat().slice(0, limit);
+}
+
+// A scoped transcript read already resolved the vendor session's cwd. Reuse
+// that observation while typing; do not walk the vendor's history per key.
+const mentionSessionRoots = new Map();
+function rememberMentionRoot(id, cwd) {
+  if (mentionSessionRoots.size >= 64 && !mentionSessionRoots.has(id)) {
+    mentionSessionRoots.delete(mentionSessionRoots.keys().next().value);
+  }
+  mentionSessionRoots.set(id, { cwd, expires: Date.now() + 10_000 });
+}
+
+async function workspaceFileSearch(project, query) {
+  const needle = query.get('q') ?? '';
+  const sessionId = query.get('sessionId');
+  const taskId = query.get('taskId');
+  if (!engine || project !== PROJECT_ID || query.get('engine') !== ENGINE
+      || !needle.trim() || Buffer.byteLength(needle) > 256 || /[\x00-\x1f\x7f]/.test(needle)
+      || sessionId !== null && taskId !== null) fail('INVALID_REQUEST', 400);
+  let cwd = PROJECT_DIR;
+  if (taskId !== null) {
+    const t = task(taskId);
+    if (t.projectId !== project || t.engineId !== ENGINE) fail('LOCAL_BINDING_MISMATCH', 409);
+    cwd = t.cwd ?? PROJECT_DIR;
+  } else if (sessionId !== null) {
+    if (!sharedSessionsSupported || !validSessionID(sessionId)) fail('SESSION_NOT_FOUND', 404);
+    const recent = mentionSessionRoots.get(sessionId);
+    if (recent && recent.expires > Date.now()) cwd = recent.cwd;
+    else if (STORES[ENGINE]) cwd = (await STORES[ENGINE].row(sessionId))?.cwd;
+    else {
+      const root = SESSION_ROOTS[ENGINE]?.();
+      const file = root && historyFiles(ENGINE, root).find(f => sessionID(f) === sessionId && lstatSync(f, { throwIfNoEntry: false })?.isFile());
+      const head = file && await sessionHead(file);
+      cwd = head && !fileClaimedBy(ENGINE, head) && sessionCwd(file, head);
+    }
+  }
+  if (!inRegisteredProject(cwd)) fail('FILE_SEARCH_WORKSPACE_UNAVAILABLE', 409);
+  const root = await realpath(cwd);
+  if (sessionId && !(mentionSessionRoots.get(sessionId)?.expires > Date.now())) rememberMentionRoot(sessionId, root);
+  return { schemaVersion: 'workspace-file-search/1', projectId: project, engineId: ENGINE, sessionId, taskId,
+    paths: await searchWorkspaceFiles(root, needle) };
+}
+
 // ---- HTTP ---------------------------------------------------------------------
 
 const routes = async (method, seg, taskId, body, query, req) => {
@@ -3291,6 +3438,9 @@ const routes = async (method, seg, taskId, body, query, req) => {
   }
   if (method !== 'GET' && currentUpdateReservation()) fail('UPDATE_RESERVED', 409);
   if (method === 'GET' && rest[0] === 'identity') return identity();
+  if (method === 'GET' && rest[0] === 'projects' && rest.length === 3 && rest[2] === 'file-search') {
+    return workspaceFileSearch(rest[1], query);
+  }
   if (method === 'GET' && rest[0] === 'projects' && rest.length === 1) {
     return { ...identity(), items: [{ projectId: PROJECT_ID, displayName: opt['project-name'] ?? PROJECT_ID,
       availability: 'AVAILABLE', headRevision: null, hasUncommittedChanges: false, kind: 'WORKSPACE' }] };
@@ -3339,8 +3489,11 @@ const routes = async (method, seg, taskId, body, query, req) => {
     sweepSessionImages(engine, id);
     // Store adapters carry cwd on the session row itself; file engines read
     // it out of the transcript. A missing cwd fails the project check.
-    if (projectId !== null
-        && !inRegisteredProject(file ? sessionCwd(file) : (stored?.cwd ?? ''))) fail('SESSION_NOT_FOUND', 404);
+    if (projectId !== null) {
+      const cwd = file ? sessionCwd(file) : stored?.cwd;
+      if (!inRegisteredProject(cwd)) fail('SESSION_NOT_FOUND', 404);
+      rememberMentionRoot(id, cwd);
+    }
     let messages = file ? transcriptMessages(file) : await STORES[engine].transcript(id);
     if (!messages) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
     // A spawned session's delta-grown tail rides outside the numeric file
