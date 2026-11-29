@@ -1,0 +1,9 @@
+# Exact historical fingerprints for tree imports with different commit IDs.
+# Each finding matches a previously reviewed baseline line byte for byte.
+# The workflow still scans new commits with the regular rules and baseline.
+703c4d3ef795e5ef5fc2fa21f961294d2ec0ff3d:Run-NativeWorker.ps1:internal-paths:16
+703c4d3ef795e5ef5fc2fa21f961294d2ec0ff3d:codex/scripts/start.ps1:internal-paths:9
+7d2699af45561c25c15eba99513c241b601d3462:Run-NativeWorker.ps1:internal-paths:16
+7d2699af45561c25c15eba99513c241b601d3462:codex/scripts/start.ps1:internal-paths:9
+a1a48bed7f9cbd660e89b12918ae59e6606fb076:Run-NativeWorker.ps1:internal-paths:16
+a1a48bed7f9cbd660e89b12918ae59e6606fb076:codex/scripts/start.ps1:internal-paths:9
