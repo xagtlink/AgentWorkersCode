@@ -55,9 +55,10 @@ const CODEX_DEFAULT_MODEL = 'gpt-5.6-sol';
 const PI_DEFAULT_MODEL = 'deepseek-v4.1-flash';
 // The model the wrapped CLI is ACTUALLY configured with — the catalog must
 // show what the vendor CLI will really run, not a hardcoded guess.
+const isClaudeEngine = ENGINE === "claude" || ENGINE === "claude-desktop";
 const cliConfiguredModel = () => {
   try {
-    if (ENGINE === 'claude')
+    if (isClaudeEngine)
       return JSON.parse(readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8'))?.model || null;
     if (ENGINE === 'codex')
       return readFileSync(join(homedir(), '.codex', 'config.toml'), 'utf8')
@@ -90,7 +91,7 @@ const liveModels = () => {
           imageInput: (m.input_modalities ?? []).includes('image'),
           ...(m.default_reasoning_level ? { defaultEffort: m.default_reasoning_level } : {}),
           efforts: (m.supported_reasoning_levels ?? []).map(e => e.effort).filter(Boolean) }));
-    } else if (ENGINE === 'claude') {
+    } else if (isClaudeEngine) {
       // Mirror the CLI's own /model menu: a fixed alias list where each row
       // resolves through ANTHROPIC_DEFAULT_<ALIAS>_MODEL (or settings.model
       // for 'default'). Whatever alias the CLI offers, the phone offers.
@@ -119,11 +120,12 @@ const modelCatalog = () => {
   const configured = cliConfiguredModel();
   const live = liveModels();
   let entries = live?.length ? [...live] : (() => {
-    const defaults = { claude: [configured ?? 'sonnet'], codex: [configured ?? CODEX_DEFAULT_MODEL], pi: [MODEL || PI_DEFAULT_MODEL],
+    const defaults = { codex: [configured ?? CODEX_DEFAULT_MODEL], pi: [MODEL || PI_DEFAULT_MODEL],
       gemini: ['gemini-3-pro-preview', 'gemini-3-flash-preview', 'gemini-2.5-flash'] };
-    const efforts = { codex: ['minimal', 'low', 'medium', 'high', 'xhigh'],
-      claude: ['low', 'medium', 'high', 'xhigh', 'max'] }[ENGINE];
-    return (defaults[ENGINE] ?? []).map(name => ({ modelRef: name, displayName: name, imageInput: false, ...(efforts ? { efforts } : {}) }));
+    const efforts = isClaudeEngine ? ['low', 'medium', 'high', 'xhigh', 'max']
+      : ENGINE === 'codex' ? ['minimal', 'low', 'medium', 'high', 'xhigh'] : undefined;
+    const names = isClaudeEngine ? [configured ?? 'sonnet'] : (defaults[ENGINE] ?? []);
+    return names.map(name => ({ modelRef: name, displayName: name, imageInput: false, ...(efforts ? { efforts } : {}) }));
   })();
   let extra = [];
   try { const parsed = JSON.parse(process.env.CLI_BRIDGE_MODELS ?? '[]'); if (Array.isArray(parsed)) extra = parsed; } catch { /* malformed catalog ignored */ }
@@ -369,6 +371,7 @@ const ENGINES = {
       // prompt tool is unreachable and we keep the bypass posture.
       const mcp = filesMcpArgv(task);
       const protocol = approvalChannel('claude') === 'protocol' && mcp.length > 0;
+      const model = task?.model ?? (task?.sharedSession && sessionId ? undefined : MODEL);
       return [
         '-p', instruction, '--output-format', 'stream-json', '--verbose',
         // Token-level deltas: stream_event rows grow one live assistant row
@@ -385,7 +388,7 @@ const ENGINES = {
             // the only card channel is ours.
             '--disallowedTools', 'AskUserQuestion',
           ]),
-        ...(task?.model ?? MODEL ? ['--model', task?.model ?? MODEL] : []),
+        ...(model ? ['--model', model] : []),
         ...(task?.effort ? ['--effort', task.effort] : []),
         ...(sessionId ? ['--resume', sessionId] : []),
         ...mcp,
@@ -539,6 +542,8 @@ const ENGINES = {
       // silently killed the global hook; argv injection is immune to it).
       const inj = sessionHook('codex');
       const sandbox = mode === 'open' ? 'danger-full-access' : 'workspace-write';
+      const model = task?.model ?? (task?.sharedSession && sessionId ? undefined
+        : MODEL || cliConfiguredModel() || CODEX_DEFAULT_MODEL);
       return [
         ...(sessionId
           ? ['exec', 'resume', sessionId, instruction, '--json', '--skip-git-repo-check',
@@ -551,7 +556,7 @@ const ENGINES = {
         // headless exec cannot answer trust prompts and we own the hooks.
         ...(mode === 'phone' ? ['-c', 'approval_policy="on-request"'] : []),
         '--dangerously-bypass-hook-trust',
-        '--model', (task?.model ?? MODEL) || cliConfiguredModel() || CODEX_DEFAULT_MODEL,
+        ...(model ? ['--model', model] : []),
         ...(task?.effort ? ['-c', `model_reasoning_effort=${task.effort}`] : []),
         ...filesMcpArgv(task),
       ];
@@ -991,6 +996,37 @@ const vendorFile = (engine, id) => {
     && !fileClaimedBy(engine, decodeSession(file))
   ) : undefined;
 };
+// A shared resume can run on a bridge whose configured model differs from
+// the session. Read the last model that actually ran on the main transcript.
+function recordedSessionModel(file, engine) {
+  if (!file) return undefined;
+  const bytes = 4 * 1024 * 1024;
+  try {
+    let data;
+    if (file.endsWith('.zst')) {
+      data = decodeSession(file).slice(-bytes);
+    } else {
+      const fd = openSync(file, 'r');
+      try {
+        const end = statSync(file).size;
+        const buffer = Buffer.alloc(Math.min(end, bytes));
+        const n = readSync(fd, buffer, 0, buffer.length, Math.max(0, end - bytes));
+        data = buffer.toString('utf8', 0, n);
+      } finally { closeSync(fd); }
+    }
+    const lines = data.trimEnd().split('\n');
+    for (let i = lines.length - 1; i >= 0; --i) {
+      let row;
+      try { row = JSON.parse(lines[i]); } catch { continue; }
+      const model = engine === 'codex'
+        ? (row.type === 'turn_context' ? row.payload?.model : undefined)
+        : (row.type === 'assistant' && !row.isSidechain ? row.message?.model : undefined);
+      if (typeof model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,299}$/.test(model)) return model;
+    }
+  } catch { /* Vendor resume handles a missing or changing transcript. */ }
+  return undefined;
+}
+
 /** SQLite-backed session stores — one row per vendor. sessions() pages and
  * searches like the file-based historyFiles path; transcript() returns
  * {role,text}[]; row() fetches one session's listing record for adopt/ask.
@@ -1077,6 +1113,7 @@ const loadAdapters = async () => {
           sessions: (o) => raw.sessions({ ...o, mine: ownSpawnedIds() }),
           transcript: (sessionId) => raw.transcript(sessionId, ownSpawnedIds()),
           row: (sessionId) => raw.row(sessionId, ownSpawnedIds()),
+          ...(typeof raw.sessionFile === 'function' ? { sessionFile: (sessionId) => raw.sessionFile(sessionId) } : {}),
         };
       }
       if (ad?.spawn && typeof ad.spawn.argv === 'function' && typeof ad.spawn.onEvent === 'function'
@@ -1928,11 +1965,57 @@ const liveQuestions = new Map(); // questionId -> ChildProcess
  * their session debris out of /local/v1/history. */
 const SIDE_QUESTION_MARK = 'You are answering a side question';
 
+// A thread belongs to exactly one source collection. Capture the source only on
+// the first turn; later turns add that thread's own exchanges to the prompt.
+const questionSource = (messages) => (messages ?? []).slice(-30)
+  .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.text.slice(0, 2000)}`)
+  .join('\n\n').slice(-16000);
+
+function questionThread(rows, parentId, engine) {
+  if (parentId === undefined) return null;
+  if (typeof parentId !== 'string' || !validSessionID(parentId)) fail('INVALID_REQUEST', 400);
+  const parent = rows.find((row) => row.questionId === parentId);
+  if (!parent?.threadId) fail('QUESTION_PARENT_NOT_FOUND', 404);
+  const turns = rows.filter((row) => row.threadId === parent.threadId);
+  const root = turns[0];
+  if (root.questionId !== parent.threadId || turns.at(-1) !== parent || parent.state === 'RUNNING'
+      || root.engine !== engine) fail('QUESTION_THREAD_CHANGED', 409);
+  return { root, turns };
+}
+
+function appendQuestion(rows, question) {
+  const all = [...rows, question];
+  const identities = [...new Set(all.slice().reverse().map((q) => q.threadId ?? q.questionId))].slice(0, 20);
+  const retained = new Set();
+  for (const id of identities) {
+    const thread = all.filter((q) => (q.threadId ?? q.questionId) === id);
+    retained.add(thread[0]);
+    for (const q of thread.slice(-20)) retained.add(q);
+  }
+  return all.filter((q) => retained.has(q));
+}
+
+// Retrying a failed latest turn keeps its public identity and the root snapshot.
+function questionAttempt(rows, candidate, previous) {
+  const last = previous?.turns.at(-1);
+  if (last?.state !== 'FAILED' || last.question !== candidate.question) {
+    return { question: candidate, rows: appendQuestion(rows, candidate), previous };
+  }
+  Object.assign(last, { state: 'RUNNING', answer: '', answeredAt: '' });
+  delete last.progress;
+  return { question: last, rows, previous: { root: previous.root, turns: previous.turns.slice(0, -1) } };
+}
+
+function publicQuestion(q) {
+  const { threadSource, sourceCwd, sourceEngine, ...visible } = q;
+  return visible;
+}
+
 /** One detached CLI turn answering a side question. Uses the chosen engine's
  * own argv builder and bin resolution; `model:''` on the stub task defeats
  * `?? MODEL` so cross-engine questions never inherit this bridge's model pin
  * (a claude bridge asking codex must not pass -m sonnet). */
-const runSideQuestion = (t, q) => {
+const runSideQuestion = (t, q, previous) => {
   const eng = ENGINES[q.engine];
   let bin;
   // Same-engine questions spawn this bridge's own resolved executable —
@@ -1943,14 +2026,15 @@ const runSideQuestion = (t, q) => {
     q.state = 'FAILED'; q.answer = `${q.engine} CLI 不在这台电脑上`; q.answeredAt = now();
     save(); return;
   }
-  const transcript = (t.publicMessages ?? [])
-    .slice(-30)
-    .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.text.slice(0, 2000)}`)
-    .join('\n\n').slice(-16000);
+  const transcript = previous?.root.threadSource ?? q.threadSource;
+  const conversation = (previous?.turns ?? []).flatMap((turn) =>
+    [`User: ${turn.question}`, ...(turn.state === 'SUCCEEDED' || turn.state === 'ANSWERED'
+      ? [`Assistant: ${turn.answer}`] : [])]).join('\n\n').slice(-24000);
   const instruction =
     `${SIDE_QUESTION_MARK} about a separate ${t.engineId} work session. `
     + `Its transcript follows between markers — read-only context; do not continue its work.\n\n`
     + `<<<SESSION-TRANSCRIPT\n${transcript}\nSESSION-TRANSCRIPT>>>\n\n`
+    + (conversation ? `Earlier turns of this side conversation:\n<<<SIDE-CONVERSATION\n${conversation}\nSIDE-CONVERSATION>>>\n\n` : '')
     + `Side question (answer in the question's own language): ${q.question}`;
   // Same-engine questions inherit the task's model choice unless the asker
   // pinned one; foreign engines get only an explicit pick (model:'' skips
@@ -2058,7 +2142,7 @@ const facts = (t) => ({
                   // bridge owns no in-turn input path, so steer is never
                   // supported here (native pi/codex hosts wire their own).
                   steer: false, followUp: t.quiescent === true || TERMINAL.has(t.state) },
-  configuredModel: t.model ?? modelCatalog()[0]?.modelRef ?? 'vendor-cli',
+  configuredModel: t.model ?? (t.sharedSession && t.adoption ? 'vendor-cli' : modelCatalog()[0]?.modelRef) ?? 'vendor-cli',
   // Effective 授权模式 for the info sheet: the launch pick when set, else the
   // same derivation the spawn applies (hooks are healed on before exec, so
   // the spawned posture is phone unless SKIP pins otherwise).
@@ -3360,28 +3444,37 @@ const routes = async (method, seg, taskId, body, query, req) => {
       // to a task ref, so staged deliverables and input cards never surface.
       const own = new Map(Object.values(ledger.tasks)
         .filter(t => t.nativeSessionId).map(t => [t.nativeSessionId, t.taskId]));
+      // The current task is a binding for files and input cards. A resume
+      // points at an existing session and cannot change where it was created.
+      const fromPhone = (task) => task.nativeSessionId && task.nativeSessionId !== task.adoption?.sessionId;
+      const phoneIds = new Set(Object.values(ledger.tasks).filter(fromPhone).map(t => t.nativeSessionId));
+      try {
+        const parent = dirname(STATE_DIR);
+        for (const worker of readdirSync(parent)) {
+          try {
+            const sibling = JSON.parse(readFileSync(join(parent, worker, 'ledger.json'), 'utf8'));
+            for (const t of Object.values(sibling.tasks ?? {})) {
+              if (fromPhone(t)) phoneIds.add(t.nativeSessionId);
+            }
+          } catch { /* Not a readable worker ledger. */ }
+        }
+      } catch { /* Workers parent unavailable. */ }
       if (STORES[engine]) {
         // Store adapters may be async (head-read scans) — await accepts
         // both promises and plain values from sync adapters.
-        const found = await STORES[engine].sessions({ before, limit: needle ? undefined : pageLimit + 1 });
+        // Leave enough slots for the mobile-created rows we omit from the
+        // unscoped desktop directory so they cannot consume a whole page.
+        const scanLimit = pageLimit + 1 + (shared ? 0 : phoneIds.size);
+        const found = await STORES[engine].sessions({ before, limit: needle ? undefined : scanLimit });
         for (const { rawAt, ...item } of found) {
           // Same project gate as the file branch — store rows carry cwd.
           if (shared && !inRegisteredProject(item.cwd)) continue;
-          if (matches(item)) records.push({ item: { ...item, engine, source: engine,
-            ...(own.has(item.id) ? { source: 'phone', taskId: own.get(item.id) } : {}) }, at: rawAt });
+          if (!shared && phoneIds.has(item.id)) continue;
+          if (matches(item)) records.push({ item: { ...item, engine, source: phoneIds.has(item.id) ? 'phone' : engine,
+            ...(own.has(item.id) ? { taskId: own.get(item.id) } : {}) }, at: rawAt });
           if (records.length > pageLimit) break;
         }
       } else {
-        const phoneIds = new Set(own.keys());
-        try {
-          const parent = join(STATE_DIR, '..');
-          for (const worker of readdirSync(parent)) {
-            try {
-              const sibling = JSON.parse(readFileSync(join(parent, worker, 'ledger.json'), 'utf8'));
-              for (const t of Object.values(sibling.tasks ?? {})) if (t.nativeSessionId) phoneIds.add(t.nativeSessionId);
-            } catch { /* Not a readable worker ledger. */ }
-          }
-        } catch { /* Workers parent unavailable. */ }
         const liveOwners = liveCliProcesses().filter(p => p.engine === ENGINE);
         // Two-tier liveness: owners exposing a session id mark exactly that
         // session; id-less owners (fresh interactive runs) mark only the
@@ -3541,17 +3634,15 @@ const routes = async (method, seg, taskId, body, query, req) => {
   // vendor handle, is what the question reads.
   if (rest[0] === 'history' && rest[1] === 'questions') {
     if (method === 'GET' && rest.length === 2) {
+      const filter = query.get('sessionId');
+      if (filter !== null && !validSessionID(filter)) fail('INVALID_REQUEST', 400);
       const items = [];
       for (const [sessionId, rows] of Object.entries(ledger.sessionQuestions)) {
-        for (const q of rows) items.push({
-          sessionId, questionId: q.questionId, engine: q.engine,
-          question: q.question, answer: q.answer, state: q.state,
-          askedAt: q.askedAt, answeredAt: q.answeredAt,
-          ...(q.progress ? { progress: q.progress } : {}),
-          ...(q.model ? { model: q.model } : {}) });
+        if (filter && filter !== sessionId) continue;
+        for (const q of rows) items.push({ sessionId, ...publicQuestion(q) });
       }
       items.sort((a, b) => (b.askedAt ?? '').localeCompare(a.askedAt ?? ''));
-      return { schemaVersion: 'worker-local-questions/1', items: items.slice(0, 100) };
+      return { schemaVersion: 'worker-local-questions/1', items: filter ? items : items.slice(0, 100) };
     }
     if (method === 'GET' && rest.length === 3) {
       const key = rest[2];
@@ -3559,7 +3650,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
       if (request?.operation === 'SESSION_QUESTION') return receipt(request);
       for (const [sessionId, questions] of Object.entries(ledger.sessionQuestions)) {
         const question = questions.find(row => row.questionId === key);
-        if (question) return { ...question, sessionId };
+        if (question) return { ...publicQuestion(question), sessionId };
       }
       fail('NOT_FOUND', 404);
     }
@@ -3569,34 +3660,44 @@ const routes = async (method, seg, taskId, body, query, req) => {
           || typeof body.question !== 'string' || !body.question.trim()) fail('INVALID_REQUEST', 400);
       if (Buffer.byteLength(body.question, 'utf8') > 4096) fail('REQUEST_TOO_LARGE', 413);
       const fingerprint = { s: body.sessionId, q: body.question, e: body.engine ?? null };
-      const hash = digest({ ...fingerprint, model: body.model ?? null });
-      const prior = ledger.requests[body.requestKey];
-      if (prior) {
-        if (prior.operation !== 'SESSION_QUESTION'
-            || (prior.hash !== hash && prior.hash !== digest(fingerprint))) {
+      const legacyHash = digest({ ...fingerprint, model: body.model ?? null });
+      const hash = digest({ ...fingerprint, model: body.model ?? null, effort: body.effort ?? null, parent: body.parentQuestionId ?? null });
+      const replay = (prior) => {
+        if (prior.operation !== 'SESSION_QUESTION' || (prior.hash !== hash
+            && (body.parentQuestionId !== undefined || (prior.hash !== legacyHash && prior.hash !== digest(fingerprint))))) {
           fail('IDEMPOTENCY_PAYLOAD_MISMATCH', 409);
         }
         return receipt(prior);
-      }
+      };
+      if (ledger.requests[body.requestKey]) return replay(ledger.requests[body.requestKey]);
       // Locate the session being asked about: SQLite stores are readable on
       // every bridge (adopt-only sessions answer by transcript, not a live
       // vendor handle), then this bridge's own vendor root.
       let sessionEngine = null, transcript = null, sessionCwdValue = null;
-      for (const [storeEngine, store] of Object.entries(STORES)) {
-        const row = await store.row(body.sessionId);
-        if (row) {
-          sessionEngine = storeEngine;
-          transcript = (await store.transcript(row.id)) ?? [];
-          sessionCwdValue = row.cwd ?? null;
-          break;
+      const priorRows = ledger.sessionQuestions[body.sessionId] ?? [];
+      const parent = priorRows.find(q => q.questionId === body.parentQuestionId);
+      const previousRoot = parent && priorRows.find(q => q.questionId === parent.threadId);
+      if (body.parentQuestionId !== undefined && !previousRoot) fail('QUESTION_PARENT_NOT_FOUND', 404);
+      if (previousRoot) {
+        sessionEngine = previousRoot.sourceEngine ?? ENGINE;
+        sessionCwdValue = previousRoot.sourceCwd;
+      } else {
+        for (const [storeEngine, store] of Object.entries(STORES)) {
+          const row = await store.row(body.sessionId);
+          if (row) {
+            sessionEngine = storeEngine;
+            transcript = (await store.transcript(row.id)) ?? [];
+            sessionCwdValue = row.cwd ?? null;
+            break;
+          }
         }
+        if (sessionEngine === null) {
+          const file = vendorFile(ENGINE, body.sessionId);
+          if (!file) fail('SESSION_NOT_FOUND', 404);
+          sessionEngine = ENGINE; transcript = transcriptMessages(file); sessionCwdValue = sessionCwd(file);
+        }
+        if (!transcript?.length) fail('SESSION_EMPTY', 409);
       }
-      if (sessionEngine === null) {
-        const file = vendorFile(ENGINE, body.sessionId);
-        if (!file) fail('SESSION_NOT_FOUND', 404);
-        sessionEngine = ENGINE; transcript = transcriptMessages(file); sessionCwdValue = sessionCwd(file);
-      }
-      if (!transcript?.length) fail('SESSION_EMPTY', 409);
       const qengine = (body.engine ?? ENGINE) === 'sage-pi' ? 'pi' : (body.engine ?? ENGINE);
       if (!Object.keys(ENGINES).includes(qengine)) fail('INVALID_REQUEST', 400);
       if (body.model !== undefined && (typeof body.model !== 'string' || !body.model.trim()
@@ -3604,25 +3705,33 @@ const routes = async (method, seg, taskId, body, query, req) => {
         fail('MODEL_REF_UNKNOWN', 400);
       }
       if (body.effort !== undefined && typeof body.effort !== 'string') fail('INVALID_REQUEST', 400);
+      if (ledger.requests[body.requestKey]) return replay(ledger.requests[body.requestKey]);
       if (liveQuestions.size >= 4) fail('TASK_BUSY', 409);
-      const q = {
-        questionId: 'q-' + randomUUID(), engine: qengine,
+      const rows = ledger.sessionQuestions[body.sessionId] ?? [];
+      const previous = questionThread(rows, body.parentQuestionId, qengine);
+      const questionId = 'q-' + randomUUID();
+      const candidate = {
+        questionId, engine: qengine, threadId: previous?.root.questionId ?? questionId,
+        ...(previous ? { parentQuestionId: body.parentQuestionId } : {
+          threadSource: questionSource(transcript), sourceCwd: sessionCwdValue, sourceEngine: sessionEngine }),
         question: body.question.slice(0, 4096), answer: '', state: 'RUNNING',
         askedAt: now(), answeredAt: '',
         ...(body.model ? { model: body.model } : {}),
         ...(body.effort ? { effort: body.effort } : {}),
       };
-      ledger.sessionQuestions[body.sessionId] = [...(ledger.sessionQuestions[body.sessionId] ?? []), q].slice(-20);
+      const attempt = questionAttempt(rows, candidate, previous);
+      const q = attempt.question;
+      ledger.sessionQuestions[body.sessionId] = attempt.rows;
       ledger.requests[body.requestKey] = {
         requestKey: body.requestKey, operation: 'SESSION_QUESTION',
-        state: 'SUCCEEDED', result: { questionId: q.questionId, sessionId: body.sessionId },
+        state: 'SUCCEEDED', result: { questionId: q.questionId, sessionId: body.sessionId, threadId: q.threadId },
         hash,
       };
       save();
       // Stub task: the transcript plays publicMessages, engine/cwd label the
       // question and pick the spawn dir. model stays unset — a same-engine
       // question falls to the bridge default, not a phantom pin.
-      runSideQuestion({ engineId: sessionEngine, cwd: sessionCwdValue ?? undefined, publicMessages: transcript }, q);
+      runSideQuestion({ engineId: sessionEngine, cwd: sessionCwdValue ?? undefined, publicMessages: transcript }, q, attempt.previous);
       return receipt(ledger.requests[body.requestKey]);
     }
     fail('NOT_FOUND', 404);
@@ -3733,7 +3842,10 @@ const routes = async (method, seg, taskId, body, query, req) => {
     const sharedSession = body.sharedSession === true;
     if (body.sharedSession !== undefined && (!sharedSession || !sharedSessionsSupported
         || body.adoptEngine !== undefined && body.adoptEngine !== ENGINE)) fail('SHARED_SESSION_UNSUPPORTED', 409);
-    let adoptId = null, adoptedMessages = null, adoption = null;
+    const forkHandoff = body.forkHandoff === true;
+    if (body.forkHandoff !== undefined && (!forkHandoff || sharedSession || body.adoptSessionId === undefined))
+      fail('INVALID_REQUEST', 400);
+    let adoptId = null, adoptedMessages = null, adoption = null, originalFile;
     if (body.adoptSessionId !== undefined) {
       if (typeof body.adoptSessionId !== 'string' || !validSessionID(body.adoptSessionId))
         fail('INVALID_REQUEST', 400);
@@ -3760,6 +3872,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
         // the first follow-up run the engine's resume path.
         const row = await STORES[source].row(body.adoptSessionId);
         if (sharedSession && (!row || !inRegisteredProject(row.cwd))) fail('ADOPT_SESSION_NOT_FOUND', 404);
+        if (sharedSession) originalFile = STORES[source].sessionFile?.(body.adoptSessionId);
         const imported = row ? (await STORES[source].transcript(row.id))?.slice(-300) : null;
         if (!imported?.length) fail('ADOPT_SESSION_NOT_FOUND', 404);
         adoptId = body.adoptSessionId;
@@ -3769,13 +3882,14 @@ const routes = async (method, seg, taskId, body, query, req) => {
           status: m.role === 'user' ? 'CONSUMED' : 'COMPLETED',
           occurredAt: row.at, updatedAt: row.at,
         }));
-        adoption = { from: source, sessionId: adoptId, injected: true,
+        adoption = { from: source, sessionId: adoptId, injected: !forkHandoff,
           messages: imported.slice(-40).map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.text}`) };
         if (row.cwd) adoption.cwd = row.cwd;
       } else {
       if (!Object.keys(SESSION_ROOTS).includes(source)) fail('ADOPT_UNSUPPORTED', 400);
       const file = vendorFile(source, body.adoptSessionId);
       if (!file) fail('ADOPT_SESSION_NOT_FOUND', 404);
+      originalFile = file;
       if (sharedSession && !inRegisteredProject(sessionCwd(file))) fail('ADOPT_SESSION_NOT_FOUND', 404);
       adoptId = body.adoptSessionId;
       const imported = sharedSession ? [] : transcriptMessages(file).filter(m => !m.kind).slice(-300);
@@ -3787,7 +3901,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
         occurredAt: at, updatedAt: at,
       }));
       adoption = { from: source, sessionId: adoptId,
-        injected: source === ENGINE, // same-engine resume needs no transcript pack
+        injected: source === ENGINE && !forkHandoff,
         messages: imported.slice(-40).map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.text}`),
       };
       const cwd = sessionCwd(file);
@@ -3800,7 +3914,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
       ...(sharedSession ? { sharedSession: true } : {}),
       ...(body.materials !== undefined ? { a: (body.materials ?? []).map((x) => x?.materialRef ?? null) } : {}) };
     const launchHash = adoptId
-      ? digest({ ...launchSelection, sessionId: adoptId, source: adoption.from }) : digest(launchSelection);
+      ? digest({ ...launchSelection, sessionId: adoptId, source: adoption.from, ...(forkHandoff ? { forkHandoff } : {}) }) : digest(launchSelection);
     const prior = ledger.requests[body.requestKey];
     if (prior) {
       if (prior.operation !== 'LAUNCH' || prior.hash !== launchHash) {
@@ -3811,8 +3925,15 @@ const routes = async (method, seg, taskId, body, query, req) => {
     // A managed TUI (Agent Link opened this session inside `tmux` as
     // `agentlink-<id>`) takes the message by typed injection — the running
     // CLI owns the turn itself, so its writer lock is not a conflict.
-    const tuiTarget = adoptId ? managedTui(adoptId) : null;
-    if (adoptId && (Object.values(ledger.tasks).some(t => t.nativeSessionId === adoptId
+    const resumeId = adoption?.from === ENGINE && !forkHandoff ? adoptId : null;
+    const tuiTarget = resumeId ? managedTui(resumeId) : null;
+    if (sharedSession && tuiTarget && (body.model !== undefined || body.effort !== undefined)) {
+      fail('MODEL_OVERRIDE_REQUIRES_IDLE', 409);
+    }
+    const chosenModel = sharedSession && resumeId
+      ? ENGINE === 'codex-desktop' ? undefined : body.model ?? recordedSessionModel(originalFile, ENGINE)
+      : body.model;
+    if (adoptId && !forkHandoff && (Object.values(ledger.tasks).some(t => t.nativeSessionId === adoptId
         && (live.has(t.taskId) || t.quiescent !== true))
         // Codex CLI resume needs its own writer lock. The Desktop adapter
         // queues to the running desktop writer, so it can adopt an open thread.
@@ -3857,7 +3978,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
       reasonCode: '', quiescent: !body.instruction.trim(),
       draft: !body.instruction.trim(),
       generation: randomUUID(), segmentId: randomUUID(),
-      nativeSessionId: adoption && adoption.from === ENGINE ? adoptId : null,
+      nativeSessionId: resumeId,
       ...(sharedSession ? { sharedSession: true } : {}),
       nativeTurnId: null, currentCommandId: body.requestKey,
       createdAt: now(), updatedAt: now(),
@@ -3868,7 +3989,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
       // transcript under the project it was born in.
       ...(body.cwd ? { cwd: resolve(body.cwd) } : {}),
       ...(adoption ? { adoption, ...(adoption.cwd ? { cwd: adoption.cwd } : {}) } : {}),
-      ...(body.model !== undefined ? { model: body.model } : {}),
+      ...(chosenModel !== undefined ? { model: chosenModel } : {}),
       ...(body.effort !== undefined ? { effort: body.effort } : {}),
       // Posture is a session-level pick: an explicit launch choice wins and is
       // remembered; a bare follow-up inherits the session's last pick so it
@@ -4022,11 +4143,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
       if (sub === 'metrics') return { cost: null, costCoverage: 'UNKNOWN', usageCoverage: 'NATIVE_TASK_TOTAL', configuredModel: 'vendor-cli' };
       if (sub === 'questions') {
         return { schemaVersion: 'worker-local-questions/1', taskId: t.taskId,
-          items: (t.sideQuestions ?? []).map((q) => ({
-            questionId: q.questionId, engine: q.engine, question: q.question,
-            answer: q.answer, state: q.state, askedAt: q.askedAt, answeredAt: q.answeredAt,
-            ...(q.progress ? { progress: q.progress } : {}),
-            ...(q.model ? { model: q.model } : {}) })) };
+          items: (t.sideQuestions ?? []).map(publicQuestion) };
       }
       fail('NOT_FOUND', 404);
     }
@@ -4230,29 +4347,37 @@ const routes = async (method, seg, taskId, body, query, req) => {
         fail('MODEL_REF_UNKNOWN', 400);
       }
       if (body.effort !== undefined && typeof body.effort !== 'string') fail('INVALID_REQUEST', 400);
+      const legacyHash = digest({ q: body.question, e: qengine });
+      const hash = digest({ q: body.question, e: qengine, m: body.model ?? null, f: body.effort ?? null, parent: body.parentQuestionId ?? null });
       const prior = ledger.requests[body.requestKey];
       if (prior) {
-        if (prior.taskId !== t.taskId || prior.hash !== digest({ q: body.question, e: qengine })) {
+        if (prior.taskId !== t.taskId || (prior.hash !== hash && (body.parentQuestionId !== undefined || prior.hash !== legacyHash))) {
           fail('IDEMPOTENCY_PAYLOAD_MISMATCH', 409);
         }
         return receipt(prior);
       }
       if (liveQuestions.size >= 4) fail('TASK_BUSY', 409);
-      const q = {
-        questionId: 'q-' + randomUUID(), engine: qengine,
+      const rows = t.sideQuestions ?? [];
+      const previous = questionThread(rows, body.parentQuestionId, qengine);
+      const questionId = 'q-' + randomUUID();
+      const candidate = {
+        questionId, engine: qengine, threadId: previous?.root.questionId ?? questionId,
+        ...(previous ? { parentQuestionId: body.parentQuestionId } : { threadSource: questionSource(t.publicMessages) }),
         question: body.question.slice(0, 4096), answer: '', state: 'RUNNING',
         askedAt: now(), answeredAt: '',
         ...(body.model ? { model: body.model } : {}),
         ...(body.effort ? { effort: body.effort } : {}),
       };
-      t.sideQuestions = [...(t.sideQuestions ?? []), q].slice(-20);
+      const attempt = questionAttempt(rows, candidate, previous);
+      const q = attempt.question;
+      t.sideQuestions = attempt.rows;
       ledger.requests[body.requestKey] = {
         requestKey: body.requestKey, taskId: t.taskId, operation: 'QUESTION',
-        state: 'SUCCEEDED', result: { questionId: q.questionId },
-        hash: digest({ q: body.question, e: qengine }),
+        state: 'SUCCEEDED', result: { questionId: q.questionId, threadId: q.threadId },
+        hash,
       };
       save();
-      runSideQuestion(t, q);
+      runSideQuestion(t, q, attempt.previous);
       return receipt(ledger.requests[body.requestKey]);
     }
     if (method === 'POST' && rest.length === 3 && sub === 'commands') {

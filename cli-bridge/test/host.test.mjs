@@ -158,7 +158,67 @@ test('shared Claude history and continuation use the registered workspace and or
     assert.equal(facts.sharedSession, true);
     const args = h.argvLines()[0];
     assert.equal(args[args.indexOf('--resume') + 1], inside);
+    const sharedAfter = await h.call('/local/v1/history?' + query);
+    assert.equal(sharedAfter.body.items[0].source, 'cli');
+    assert.equal(sharedAfter.body.items[0].taskId, continuation.body.taskId);
+    assert.ok((await h.call('/local/v1/history?engine=claude')).body.items.some(row => row.id === inside));
+
+    const newID = randomUUID();
+    h.setConf({ sessionId: newID });
+    const handoff = await h.launch('handle a new conversation', { forkHandoff: true, adoptSessionId: inside });
+    assert.equal(handoff.status, 200, handoff.text);
+    await h.terminal(handoff.body.taskId);
+    assert.equal((await h.facts(handoff.body.taskId)).nativeSessionId, newID);
+    const handoffArgv = h.argvLines()[1];
+    assert.equal(handoffArgv.includes('--resume'), false);
+    assert.match(handoffArgv[handoffArgv.indexOf('-p') + 1], /original assistant turn/);
+    writeClaudeSession(h.home, newID, h.project);
+    const afterHandoff = await h.call('/local/v1/history?' + query);
+    assert.equal(afterHandoff.body.items.find(row => row.id === inside).source, 'cli');
+    assert.equal(afterHandoff.body.items.find(row => row.id === newID).source, 'phone');
+    assert.deepEqual((await h.call('/local/v1/history?engine=claude')).body.items.map(row => row.id).filter(id => id !== outside), [inside]);
   } finally { h.close(); }
+});
+
+test('shared resumes use the recorded model unless the phone picked one', async () => {
+  for (const engine of ['codex', 'claude', 'claude-desktop']) {
+    const h = await serve({ CLI_BRIDGE_MODEL: 'bridge-default', CLI_BRIDGE_MODELS: '["explicit-model"]' }, null, engine);
+    try {
+      const id = randomUUID();
+      h.setConf({ sessionId: id });
+      if (engine === 'codex') {
+        const dir = join(h.home, '.codex', 'sessions');
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, `rollout-${id}.jsonl`), [
+          { type: 'session_meta', payload: { id, cwd: h.project } },
+          { type: 'turn_context', payload: { model: 'original-model' } },
+        ].map(row => JSON.stringify(row)).join('\n'));
+      } else {
+        const dir = join(h.home, '.claude', 'projects', 'fixture');
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, `${id}.jsonl`), [
+          { type: 'user', cwd: h.project, entrypoint: engine === 'claude-desktop' ? 'claude-desktop-3p' : 'cli',
+            message: { content: 'Original conversation' } },
+          { type: 'assistant', cwd: h.project, message: { model: 'original-model', content: 'Original reply' } },
+          { type: 'assistant', isSidechain: true, message: { model: 'subagent-model', content: 'Other model' } },
+        ].map(row => JSON.stringify(row)).join('\n'));
+      }
+      for (const [model, expected] of [[undefined, 'original-model'], ['explicit-model', 'explicit-model']]) {
+        const r = await h.launch('continue the original', { sharedSession: true, adoptSessionId: id, model });
+        assert.equal(r.status, 200, r.text);
+        await h.terminal(r.body.taskId);
+        const facts = await h.facts(r.body.taskId);
+        assert.equal(facts.nativeSessionId, id);
+        assert.equal(facts.configuredModel, expected);
+        const argv = h.argvLines().at(-1);
+        assert.equal(argv[argv.indexOf('--model') + 1], expected, engine);
+      }
+      if (engine === 'claude-desktop') {
+        const catalog = await h.call('/local/v1/task-preflights', { projectId: 'workspace', engineId: engine });
+        assert.ok(catalog.body.models.some(model => model.modelRef === 'sonnet'));
+      }
+    } finally { h.close(); }
+  }
 });
 
 // §5 — plain CLI never had in-turn input: declare it, refuse the op, and
@@ -1018,5 +1078,52 @@ test('mail proxy: no member link answers MAIL_CHANNEL_OFF', async () => {
     const r = await h.call(`/local/v1/tasks/${t.body.taskId}/mail/addresses`);
     assert.equal(r.status, 503);
     assert.equal(r.body.code, 'MAIL_CHANNEL_OFF');
+  } finally { h.close(); }
+});
+
+test('side thread follows only its own answers and freezes the source transcript', async () => {
+  const h = await serve();
+  try {
+    const source = randomUUID();
+    writeClaudeSession(h.home, source, h.project);
+    const endpoint = '/local/v1/history/questions';
+    const ask = (key, question, parentQuestionId, sessionId = source) =>
+      h.call(endpoint, { requestKey: key, question, sessionId, parentQuestionId, engine: 'claude' });
+    h.setConf({ reply: 'answer-to-the-first-question' });
+    const first = await ask('thread-root', 'first private question');
+    assert.equal(first.status, 200, first.text);
+    const root = first.body.result.questionId;
+    const answered = async (id) => wait(async () => {
+      const result = await h.call(endpoint + '/' + id);
+      return result.body.state === 'SUCCEEDED';
+    });
+    await answered(root);
+    const foreign = await ask('other-thread', 'unrelated sibling question');
+    await answered(foreign.body.result.questionId);
+    const path = join(h.home, '.claude', 'projects', 'proj-a', 'session-' + source + '.jsonl');
+    writeFileSync(path, readFileSync(path, 'utf8').replaceAll('original user turn', 'source edit after the fork'));
+    const second = await ask('thread-next', 'continue from that answer', root);
+    assert.equal(second.body.result.threadId, root, second.text);
+    await answered(second.body.result.questionId);
+    const prompt = h.argvLines().at(-1).join(' ');
+    for (const expected of ['original user turn', 'first private question', 'answer-to-the-first-question', 'continue from that answer']) assert.ok(prompt.includes(expected), expected);
+    for (const excluded of ['unrelated sibling question', 'source edit after the fork']) assert.ok(!prompt.includes(excluded), excluded);
+    assert.deepEqual((await ask('thread-next', 'continue from that answer', root)).body.result, second.body.result);
+    assert.equal((await ask('thread-next', 'continue from that answer', foreign.body.result.questionId)).status, 409);
+    assert.equal((await ask('stale-thread', 'racing submit', root)).status, 409);
+    assert.equal((await ask('wrong-session', 'wrong source', root, randomUUID())).status, 404);
+    assert.ok(!(await h.call(endpoint)).text.includes('threadSource'));
+    assert.ok(!(await h.call(endpoint + '/' + root)).text.includes('threadSource'));
+
+    const launched = await h.launch('source-task');
+    const task = launched.body.result?.taskId ?? launched.body.taskId;
+    await h.terminal(task);
+    const taskPath = '/local/v1/tasks/' + task + '/questions';
+    const result = await h.call(taskPath, { requestKey: 'task-first', question: 'task branch question', engine: 'claude' });
+    const parent = result.body.result.questionId;
+    await wait(async () => (await h.call(taskPath)).body.items.some(q => q.questionId === parent && q.state === 'SUCCEEDED'));
+    const next = await h.call(taskPath, { requestKey: 'task-next', question: 'continue on the task branch', parentQuestionId: parent, engine: 'claude' });
+    assert.equal(next.body.result.threadId, parent, next.text);
+    assert.equal((await h.call(taskPath, { requestKey: 'task-wrong', question: 'cross source', parentQuestionId: root, engine: 'claude' })).status, 404);
   } finally { h.close(); }
 });

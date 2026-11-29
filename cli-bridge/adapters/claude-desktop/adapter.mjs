@@ -392,6 +392,7 @@ export default {
       const prompt = files.length && task && !task.mcpToolsAnnounced
         ? (task.mcpToolsAnnounced = true, instruction + ctx.files.note())
         : instruction;
+      const model = task?.model ?? (task?.sharedSession && sessionId ? undefined : ctx?.model);
       return [
         '-p', prompt, '--output-format', 'stream-json', '--verbose',
         '--include-partial-messages',
@@ -402,7 +403,7 @@ export default {
             ...(ctx?.skip === 'off' ? [] : ['--dangerously-skip-permissions']),
             '--disallowedTools', 'AskUserQuestion',
           ]),
-        ...(task?.model ?? ctx?.model ? ['--model', task?.model ?? ctx?.model] : []),
+        ...(model ? ['--model', model] : []),
         ...(sessionId ? ['--resume', sessionId] : []),
         ...files,
       ];
@@ -447,6 +448,7 @@ export default {
   store: {
     sessions,
     transcript,
+    sessionFile: transcriptFile,
     row: (id, mine) => sessions({ id, limit: 1, mine })[0],
   },
 };
