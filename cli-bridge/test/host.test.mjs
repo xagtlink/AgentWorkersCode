@@ -1127,3 +1127,68 @@ test('side thread follows only its own answers and freezes the source transcript
     assert.equal((await h.call(taskPath, { requestKey: 'task-wrong', question: 'cross source', parentQuestionId: root, engine: 'claude' })).status, 404);
   } finally { h.close(); }
 });
+
+
+test('Bot coordinator gets only its MCP on Codex launch and exposes the user goal', async () => {
+  const h = await serve({}, null, 'codex');
+  try {
+    const sid = randomUUID();
+    h.setConf({ codex: true, sessionId: sid });
+    const script = join(h.project, 'xagt-mcp.mjs');
+    writeFileSync(script, '');
+    const token = 'xbot-' + 'a'.repeat(43);
+    const launched = await h.launch('User goal', { botMcp: {
+      node: process.execPath, script, origin: 'http://127.0.0.1:1234', token, instructions: 'Use selected sessions',
+    } });
+    assert.equal(launched.status, 200, launched.text);
+    await h.terminal(launched.body.taskId);
+    const facts = await h.facts(launched.body.taskId);
+    assert.equal(facts.nativeSessionId, sid);
+    assert.equal(facts.output, 'Bot tool available');
+    assert.equal(facts.goal, 'User goal');
+    assert.ok(h.argvLines()[0].some(arg => arg.startsWith('mcp_servers.link_bot.command=')));
+    assert.ok(h.argvLines()[0].some(arg => arg.includes('Use selected sessions')));
+    assert.ok(!h.argvLines()[0].some(arg => arg.includes(token)));
+    const receipt = await h.call('/local/v1/tasks/' + launched.body.taskId + '/messages', {
+      ...pins(facts), kind: 'NATIVE_FOLLOW_UP', requestKey: 'bot-follow-up', content: 'Next turn'
+    });
+    assert.equal(receipt.status, 200, receipt.text);
+    await h.terminal(launched.body.taskId);
+    assert.ok(h.argvLines().at(-1).some(arg => arg.startsWith('mcp_servers.link_bot.command=')));
+    assert.ok(!h.argvLines().at(-1).some(arg => arg.includes('Use selected sessions')));
+  } finally { h.close(); }
+});
+
+test('Bot execution launch records completion on its original launch request', async () => {
+  const h = await serve();
+  try {
+    const sid = randomUUID();
+    h.setConf({ sessionId: sid, reply: 'Gave the draft to Codex' });
+    const launch = await h.launch('Draw a sprite', { botExecution: true });
+    assert.equal(launch.status, 200, launch.text);
+    await h.terminal(launch.body.taskId);
+    const response = await h.call('/local/v1/task-requests/' + launch.body.requestKey);
+    assert.equal(response.status, 200, response.text);
+    assert.equal(response.body.result.round.nativeSessionId, sid);
+    assert.equal(response.body.result.round.executionState, 'SUCCEEDED');
+    assert.equal(response.body.result.round.summary, 'Gave the draft to Codex');
+    writeFileSync(join(h.project, 'sprite.png'), Buffer.from([137, 80, 78, 71]));
+    const route = '/local/v1/tasks/' + launch.body.taskId;
+    const firstFile = await h.call(route + '/files', { path: 'sprite.png', mime: 'image/png' });
+    assert.equal(firstFile.status, 200, firstFile.text);
+    assert.equal(firstFile.body.workspacePath, 'sprite.png');
+    assert.equal(firstFile.body.nativeTurnId, response.body.result.round.nativeTurnId);
+
+    const facts = await h.facts(launch.body.taskId);
+    const follow = await h.call(route + '/messages', {
+      ...pins(facts), kind: 'NATIVE_FOLLOW_UP', requestKey: 'restage-sprite', content: 'Confirm the same sprite'
+    });
+    assert.equal(follow.status, 200, follow.text);
+    await h.terminal(launch.body.taskId);
+    const repeated = await h.call(route + '/files', { path: 'sprite.png', mime: 'image/png' });
+    assert.equal(repeated.status, 200, repeated.text);
+    assert.equal(repeated.body.fileId, firstFile.body.fileId);
+    assert.equal(repeated.body.sha256, firstFile.body.sha256);
+    assert.deepEqual(repeated.body.nativeTurnIds, [firstFile.body.nativeTurnId, repeated.body.nativeTurnId]);
+  } finally { h.close(); }
+});

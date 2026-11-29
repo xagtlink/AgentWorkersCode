@@ -559,6 +559,7 @@ const ENGINES = {
         ...(model ? ['--model', model] : []),
         ...(task?.effort ? ['-c', `model_reasoning_effort=${task.effort}`] : []),
         ...filesMcpArgv(task),
+        ...botMcpArgv(task),
       ];
     },
     bin: 'codex',
@@ -1547,7 +1548,7 @@ try { writeFileSync(FILES_KEY_FILE, ledger.filesKey); } catch {}
 
 const save = () => {
   const tmp = LEDGER + '.tmp';
-  writeFileSync(tmp, JSON.stringify(ledger));
+  writeFileSync(tmp, JSON.stringify(ledger), { mode: 0o600 });
   renameSync(tmp, LEDGER);
 };
 
@@ -1814,10 +1815,11 @@ const dispatch = (t, instruction, requestKey, displayText) => {
     t.baseline = [...inventory()].map(([p, v]) => ({ p, s: v.s, m: v.m }));
   }
   t.imageHarvestAfterMs = Date.now();
-  const argv = engine.argv(instruction, t.nativeSessionId, t, SPAWN_CTX);
+  const prompt = t.botMcp && !t.nativeSessionId ? t.botMcp.instructions + '\n\n' + instruction : instruction;
+  const argv = engine.argv(prompt, t.nativeSessionId, t, SPAWN_CTX);
   const child = spawn(resolved.cmd, [...resolved.pre, ...argv], {
     cwd: spawnCwd(t),
-    env: childEnv(t),
+    env: { ...childEnv(t), ...(t.botMcp ? { XAGT_BOT_TOKEN: t.botMcp.token } : {}) },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   live.set(t.taskId, child);
@@ -1846,14 +1848,18 @@ const dispatch = (t, instruction, requestKey, displayText) => {
   const turnId = t.nativeTurnId;
   const request = ledger.requests[requestKey];
   const followUp = request?.operation === 'NATIVE_FOLLOW_UP' ? request : null;
+  const botLaunch = t.botExecution && request?.operation === 'LAUNCH' ? request : null;
   if (followUp) followUp.result = { executionState: 'RUNNING', nativeTurnId: turnId };
+  if (botLaunch) botLaunch.result.round = { executionState: 'RUNNING', nativeTurnId: turnId };
   const finishFollowUp = (executionState) => {
-    if (!followUp) return;
+    if (!followUp && !botLaunch) return;
     const reply = t.publicMessages.filter(m => m.nativeTurnId === turnId && m.role === 'assistant' && !m.kind)
       .at(-1)?.text;
-    followUp.result = { nativeTurnId: turnId, nativeSessionId: t.nativeSessionId, executionState,
+    const result = { nativeTurnId: turnId, nativeSessionId: t.nativeSessionId, executionState,
       summary: (reply || (executionState === 'SUCCEEDED' ? t.output : '') || '').slice(0, 4000),
       reasonCode: t.reasonCode };
+    if (followUp) followUp.result = result;
+    if (botLaunch) botLaunch.result.round = result;
   };
   const ownsTurn = () => t.nativeTurnId === turnId;
   let lastActivity = Date.now();
@@ -2803,6 +2809,9 @@ const fileMeta = (f) => ({
   schemaVersion: 'worker-local-file/1', fileId: f.id, id: f.id, taskId: f.taskId,
   name: f.name, size: f.size, mime: f.mime, sha256: f.sha256,
   state: fileExpired(f) ? 'expired' : 'staged', storage: 'pc',
+  ...(f.nativeTurnId ? { nativeTurnId: f.nativeTurnId } : {}),
+  ...(f.nativeTurnIds?.length > 1 ? { nativeTurnIds: f.nativeTurnIds } : {}),
+  ...(f.workspacePath ? { workspacePath: f.workspacePath } : {}),
   stagedAt: new Date(f.stagedAtMs).toISOString(),
   expiresAt: new Date(f.expiresAtMs).toISOString(),
 });
@@ -2822,12 +2831,12 @@ const stagePathForTask = (t, body) => {
   try { real = realpathSync(candidate); } catch { fail('FILE_NOT_FOUND', 404); }
   const rel = relative(root, real);
   if (rel === '' || rel === '..' || rel.startsWith('..' + sep)) fail('FILE_OUTSIDE_WORKSPACE', 403);
-  return stageResolved(t, real, body?.name, body?.mime);
+  return stageResolved(t, real, body?.name, body?.mime, rel.split(sep).join('/'));
 };
 
 // Shared tail for stagePathForTask and the generated-image harvester: `real`
 // is an already-validated realpath, so this owns probe scan → copy → ledger.
-const stageResolved = (t, real, nameIn, mimeIn) => {
+const stageResolved = (t, real, nameIn, mimeIn, workspacePath) => {
   const s = lstatSync(real);
   if (!s.isFile() || s.size <= 0) fail('FILE_NOT_FOUND', 404);
   if (s.size > FILES_STAGE_MAX) fail('FILE_TOO_LARGE', 413);
@@ -2853,6 +2862,12 @@ const stageResolved = (t, real, nameIn, mimeIn) => {
   if (existing) {
     try { rmSync(staged, { force: true }); } catch {}
     existing.expiresAtMs = Date.now() + FILES_TTL_MS;
+    if (workspacePath) existing.workspacePath = workspacePath;
+    if (t.nativeTurnId && t.nativeTurnId !== existing.nativeTurnId) {
+      const turns = existing.nativeTurnIds ?? (existing.nativeTurnId ? [existing.nativeTurnId] : []);
+      existing.nativeTurnIds = [...turns.filter(id => id !== t.nativeTurnId), t.nativeTurnId].slice(-64);
+      existing.nativeTurnId = t.nativeTurnId;
+    }
     save();
     return existing;
   }
@@ -2860,7 +2875,7 @@ const stageResolved = (t, real, nameIn, mimeIn) => {
     ? nameIn.trim().slice(0, 160) : basename(real);
   const mime = typeof mimeIn === 'string' && mimeIn ? mimeIn.slice(0, 100) : 'application/octet-stream';
   const f = { id, taskId: t.taskId, name, size: s.size, mime, sha256,
-    sourcePath: real, staged, stagedAtMs: Date.now(),
+    sourcePath: real, staged, stagedAtMs: Date.now(), nativeTurnId: t.nativeTurnId, workspacePath,
     expiresAtMs: Date.now() + FILES_TTL_MS, storage: 'pc' };
   ledger.files[id] = f;
   return f;
@@ -3139,6 +3154,18 @@ const currentProvider = () => {
   return host;
 };
 
+const botMcpArgv = (task) => {
+  const entry = task?.botMcp;
+  if (!entry) return [];
+  const quoted = (value) => JSON.stringify(value);
+  return [
+    '-c', 'mcp_servers.link_bot.command=' + quoted(entry.node),
+    '-c', 'mcp_servers.link_bot.args=[' + quoted(entry.script) + ']',
+    '-c', 'mcp_servers.link_bot.env.XAGT_GATEWAY_URL=' + quoted(entry.origin),
+    '-c', 'mcp_servers.link_bot.env_vars=["XAGT_BOT_TOKEN"]',
+  ];
+};
+
 const preflight = () => {
   const provider = currentProvider();
   return {
@@ -3150,7 +3177,9 @@ const preflight = () => {
     workingCopyPolicy: 'COMMITTED_BASE_ONLY',
     executionModes: ['WORKSPACE_TASK'], policyPreset: null,
     models: modelCatalog(),
+    ...(ENGINE === 'codex' ? { botMcp: true } : {}),
     // Workspace dirs the create form offers for the session's cwd pick.
+    workspaceRoot: PROJECT_DIR,
     workspaces: projects(),
     ...(provider ? { provider } : {}),
   };
@@ -3908,7 +3937,16 @@ const routes = async (method, seg, taskId, body, query, req) => {
       if (cwd) adoption.cwd = cwd;
       }
     }
-    const launchSelection = { i: body.instruction, p: body.projectId, e: body.engineId, m: body.model, f: body.effort,
+    const botMcp = body.botMcp;
+    if (botMcp !== undefined && (ENGINE !== 'codex' || sharedSession || body.adoptSessionId !== undefined
+        || !botMcp || typeof botMcp.instructions !== 'string' || Buffer.byteLength(botMcp.instructions) > 4096
+        || typeof botMcp.node !== 'string' || !isAbsolute(botMcp.node) || !existsSync(botMcp.node)
+        || typeof botMcp.script !== 'string' || !isAbsolute(botMcp.script) || basename(botMcp.script) !== 'xagt-mcp.mjs' || !existsSync(botMcp.script)
+        || !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(botMcp.origin) || !/^xbot-[a-zA-Z0-9_-]{43}$/.test(botMcp.token))) {
+      fail('BOT_MCP_UNAVAILABLE', 409);
+    }
+    const launchSelection = { ...(botMcp ? { bot: hashBytes(botMcp.token) } : {}),
+      ...(body.botExecution === true ? { botExecution: true } : {}), i: body.instruction, p: body.projectId, e: body.engineId, m: body.model, f: body.effort,
       ...(body.accessMode !== undefined ? { am: body.accessMode } : {}),
       ...(body.phoneTools === false ? { pt: false } : {}),
       ...(sharedSession ? { sharedSession: true } : {}),
@@ -3998,6 +4036,8 @@ const routes = async (method, seg, taskId, body, query, req) => {
         : adoptId && ledger.sessionModes[adoptId]
           ? { accessMode: ledger.sessionModes[adoptId] } : {}),
       ...(body.phoneTools === false ? { phoneTools: false } : {}),
+      ...(botMcp ? { botMcp } : {}),
+      ...(body.botExecution === true ? { botExecution: true } : {}),
       baseline: [...inventory()].map(([p, v]) => ({ p, s: v.s, m: v.m })),
     };
     ledger.tasks[t.taskId] = t;
