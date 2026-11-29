@@ -1011,12 +1011,12 @@ export class PiHost {
     return op;
   }
   private canReopen(task: Row) {
-    return (this.executionProfile !== RUNNER_PROFILE || task.completedSessionSeal?.runnerCommandsDigest === digest(task.runnerCommands ?? {})) && (task.executionProfile ?? 'native') === this.executionProfile && task.state === 'SUCCEEDED' && task.quiescent === true && task.nativeIdle === true && task.engineVersion === PI_VERSION && (process.platform === 'win32' ? ['WINDOWS_JOB_ACTIVE_ZERO'] : process.platform === 'darwin' ? [this.quiescenceMethod] : []).includes(task.completedSessionSeal?.quiescenceMethod) && (task.executionMode ?? 'WORKSPACE_TASK') === (task.completedSessionSeal?.executionMode ?? 'WORKSPACE_TASK') && task.completedSessionSeal?.nativeSessionId === task.nativeSessionId && !Object.values(task.inputRequests).some((q: any) => ['PENDING', 'DISPATCH_STARTED'].includes(q.state));
+    return (this.executionProfile !== RUNNER_PROFILE || task.completedSessionSeal?.runnerCommandsDigest === digest(task.runnerCommands ?? {})) && (task.executionProfile ?? 'native') === this.executionProfile && task.state === 'SUCCEEDED' && task.quiescent === true && task.nativeIdle === true && task.engineVersion === PI_VERSION && [this.quiescenceMethod].includes(task.completedSessionSeal?.quiescenceMethod) && (task.executionMode ?? 'WORKSPACE_TASK') === (task.completedSessionSeal?.executionMode ?? 'WORKSPACE_TASK') && task.completedSessionSeal?.nativeSessionId === task.nativeSessionId && !Object.values(task.inputRequests).some((q: any) => ['PENDING', 'DISPATCH_STARTED'].includes(q.state));
   }
   private sealCompleted(task: Row) {
     if (task.completedSessionSeal) return;
     if (Object.values(task.runnerCommands ?? {}).some((r: any) => r.status === 'UNKNOWN')) return;
-    if (!task.quiescent || !(process.platform === 'win32' ? ['WINDOWS_JOB_ACTIVE_ZERO'] : process.platform === 'darwin' ? [this.quiescenceMethod] : []).includes(task.stopProof?.method) || task.state !== 'SUCCEEDED' || !task.nativeIdle || !task.nativeSessionFile) return;
+    if (!task.quiescent || ![this.quiescenceMethod].includes(task.stopProof?.method) || task.state !== 'SUCCEEDED' || !task.nativeIdle || !task.nativeSessionFile) return;
     // Unknown effects block later "completed" claims; they do not block a new segment's own ledger.
     if (Object.values(task.effects ?? {}).some((e: any) => e.status === 'UNKNOWN')) return;
     try {
