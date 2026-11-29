@@ -1170,6 +1170,8 @@ test('Bot coordinator gets only its MCP on Codex launch and exposes the user goa
     h.setConf({ codex: true, sessionId: sid });
     const script = join(h.project, 'xagt-mcp.mjs');
     writeFileSync(script, '');
+    mkdirSync(join(h.project, 'hooks'));
+    writeFileSync(join(h.project, 'hooks', 'agent_pre_tool.py'), '');
     const token = 'xbot-' + 'a'.repeat(43);
     const launched = await h.launch('User goal', { accessMode: 'workspace', botMcp: {
       node: process.execPath, script, origin: 'http://127.0.0.1:1234', token, instructions: 'Use selected sessions',
