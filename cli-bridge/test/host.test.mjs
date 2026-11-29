@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, readFileSync, readdirSync, chmodSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
@@ -87,6 +87,29 @@ async function serve(env = {}, executableOverride = null, engine = 'claude') {
   };
   return h;
 }
+
+test('workspace mentions search the registered session cwd and return bounded names only', async () => {
+  const h = await serve();
+  try {
+    const nested = join(h.project, 'worktree');
+    mkdirSync(nested);
+    execFileSync('git', ['init', '-q', h.project]);
+    writeFileSync(join(nested, '.gitignore'), 'Ignored.md\n');
+    for (const name of ['Login.swift', '登录 View.swift', 'Ignored.md']) writeFileSync(join(nested, name), 'private content');
+    writeFileSync(join(h.project, 'WrongRoot.swift'), '');
+    const sessionId = randomUUID();
+    writeClaudeSession(h.home, sessionId, nested);
+    const search = async (q, id = sessionId) => h.call('/local/v1/projects/workspace/file-search?'
+      + new URLSearchParams({ q, engine: 'claude', sessionId: id }));
+    assert.deepEqual((await search('swift')).body.paths.sort(), ['Login.swift', '登录 View.swift'].sort());
+    assert.deepEqual((await search('Ignored')).body.paths, []);
+    assert.equal((await search('登录')).body.sessionId, sessionId);
+    const outside = randomUUID();
+    writeClaudeSession(h.home, outside, h.home);
+    assert.notEqual((await search('Login', outside)).status, 200);
+    assert.equal((await search('')).status, 400);
+  } finally { h.close(); }
+});
 
 const pins = (facts) => ({
   generation: facts.generation, nativeSessionId: facts.nativeSessionId,
