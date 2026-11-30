@@ -1045,39 +1045,67 @@ const vendorFile = (engine, id) => {
     && !fileClaimedBy(engine, decodeSession(file))
   ) : undefined;
 };
-// Use the main transcript's latest model and effort from the same record.
+// Cache only model facts. Polling and list refreshes can read the same native
+// transcript many times between turns.
+const sessionModelCache = new Map();
+const validModelId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,299}$/.test(value);
+
+function latestJsonlModel(data, engine, partialHead) {
+  const codex = engine === 'codex' || engine === 'codex-desktop';
+  const type = codex ? 'turn_context' : 'assistant';
+  const lines = data.split('\n');
+  for (let i = lines.length - 1; i >= (partialHead ? 1 : 0); --i) {
+    if (!lines[i].includes(type)) continue;
+    let row;
+    try { row = JSON.parse(lines[i]); } catch { continue; }
+    if (row?.type !== type || row.isSidechain) continue;
+    const record = codex ? row.payload : row.message;
+    if (!validModelId(record?.model)) continue;
+    const effort = codex ? record.effort : row.perTurnEffort ?? row.effort;
+    return { actualModel: record.model,
+      ...(typeof effort === 'string' && /^[a-z][a-z0-9_-]{0,39}$/i.test(effort) ? { actualEffort: effort } : {}) };
+  }
+  return {};
+}
+
 function recordedSessionModel(file, engine) {
-  if (!file || !['codex', 'codex-desktop', 'claude', 'claude-desktop'].includes(engine)) return {};
-  const bytes = 4 * 1024 * 1024;
+  if (!file) return {};
   try {
-    let data;
-    if (file.endsWith('.zst')) {
-      data = decodeSession(file).slice(-bytes);
+    const stat = statSync(file);
+    const cached = sessionModelCache.get(file);
+    if (cached && cached.mtime === stat.mtimeMs && cached.size === stat.size) return cached.facts;
+    let facts = {};
+    if (engine === 'gemini') {
+      const messages = JSON.parse(decodeSession(file)).messages;
+      const last = messages?.findLast(m => m.type === 'gemini' && validModelId(m.model));
+      if (last) facts = { actualModel: last.model };
+    } else if (file.endsWith('.zst')) {
+      facts = latestJsonlModel(decodeSession(file), engine, false);
     } else {
       const fd = openSync(file, 'r');
       try {
-        const end = statSync(file).size;
-        const buffer = Buffer.alloc(Math.min(end, bytes));
-        const n = readSync(fd, buffer, 0, buffer.length, Math.max(0, end - bytes));
-        data = buffer.toString('utf8', 0, n);
+        // Most turns end near their model record. A long tool result can
+        // put it megabytes back, including across a UTF-8/JSON boundary.
+        for (let window = 65536; ; window *= 4) {
+          const length = Math.min(stat.size, window);
+          const start = stat.size - length;
+          const buf = Buffer.allocUnsafe(length);
+          const n = readSync(fd, buf, 0, length, start);
+          facts = latestJsonlModel(buf.toString('utf8', 0, n), engine, start > 0);
+          if (facts.actualModel || start === 0) break;
+        }
       } finally { closeSync(fd); }
     }
-    const lines = data.trimEnd().split('\n');
-    for (let i = lines.length - 1; i >= 0; --i) {
-      let row;
-      try { row = JSON.parse(lines[i]); } catch { continue; }
-      const codex = engine === 'codex' || engine === 'codex-desktop';
-      const record = codex
-        ? (row?.type === 'turn_context' ? row.payload : undefined)
-        : (row?.type === 'assistant' && !row.isSidechain ? row.message : undefined);
-      const model = record?.model;
-      if (typeof model !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,299}$/.test(model)) continue;
-      const effort = codex ? record.effort : row.perTurnEffort ?? row.effort;
-      return { actualModel: model,
-        ...(typeof effort === 'string' && /^[a-z][a-z0-9_-]{0,39}$/i.test(effort) ? { actualEffort: effort } : {}) };
-    }
-  } catch { /* Vendor resume handles a missing or changing transcript. */ }
-  return {};
+    if (sessionModelCache.size >= 512 && !cached) sessionModelCache.delete(sessionModelCache.keys().next().value);
+    sessionModelCache.set(file, { mtime: stat.mtimeMs, size: stat.size, facts });
+    return facts;
+  } catch { return {}; }
+}
+
+function historyModelFacts(engine, id, file) {
+  if (file) return recordedSessionModel(file, engine);
+  const model = STORES[engine]?.generationModel?.(id);
+  return validModelId(model) ? { actualModel: model } : {};
 }
 
 const modelSessionFile = (engine, id) => STORES[engine]
@@ -1169,6 +1197,7 @@ const loadAdapters = async () => {
         STORES[id] = {
           sessions: (o) => raw.sessions({ ...o, mine: ownSpawnedIds() }),
           transcript: (sessionId) => raw.transcript(sessionId, ownSpawnedIds()),
+          ...(raw.generationModel ? { generationModel: (id) => raw.generationModel(id) } : {}),
           row: (sessionId) => raw.row(sessionId, ownSpawnedIds()),
           ...(typeof raw.sessionFile === 'function' ? { sessionFile: (sessionId) => raw.sessionFile(sessionId, ownSpawnedIds()) } : {}),
         };
@@ -2439,10 +2468,11 @@ const mailList = (items) => items.map((m) =>
 // the same input-request lane the phone already renders and translate the
 // answer back to the {behavior, updatedInput} wire shape.
 const PERM_WAIT_MS = 280000;
-const postCard = async (method, title, options) => {
+const postCard = async (method, title, options, toolRequest) => {
   const requestId = 'ir-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
   await bridge('POST', '/input-requests', {
     inputRequestId: requestId, method, title,
+    ...(toolRequest ? { toolRequest } : {}),
     ...(options?.length ? { options } : {}),
   });
   return requestId;
@@ -2514,9 +2544,11 @@ const workspaceOk = (input) => {
   }
   return true;
 };
-export const requestToolApproval = async title => {
+export const requestToolApproval = async (title, tool, target) => {
   if (!title || title.length > 512) return null;
-  return waitAnswer(await postCard('item/requestApproval', title, ['允许', '拒绝']));
+  const operation = process.env.PAC_BOT_EXECUTION === '1' && tool
+    ? { tool, target: typeof target === 'string' ? target : title, complete: typeof target === 'string' && target.trim().length > 0 } : undefined;
+  return waitAnswer(await postCard('item/requestApproval', title, ['允许', '拒绝'], operation));
 };
 const permissionPrompt = async (args) => {
   const tool = String(args?.tool_name ?? '');
@@ -2557,7 +2589,7 @@ const permissionPrompt = async (args) => {
       ? { behavior: 'allow' }
       : { behavior: 'deny', message: 'workspace mode: path escapes the project' };
   }
-  const answer = await requestToolApproval(permTitle(tool, input));
+  const answer = await requestToolApproval(permTitle(tool, input), tool, input.file_path ?? input.path ?? input.command);
   if (answer === '允许') return { behavior: 'allow', updatedInput: { ...input } };
   return { behavior: 'deny', message: answer === null ? 'approval timed out' : 'rejected on the phone' };
 };
@@ -2792,7 +2824,7 @@ async function approveBotTool() {
     if (tool === 'AskUserQuestion' || /(?:^|__)files__ask_user$/.test(tool)
         || input.sandbox_permissions === 'require_escalated' || tool === 'request_permissions') return;
     const title = permTitle(tool, { ...input, command: input.command || input.cmd });
-    if (await requestToolApproval(title) === '允许') decision = 'allow';
+    if (await requestToolApproval(title, tool, input.file_path ?? input.path ?? input.command ?? input.cmd) === '允许') decision = 'allow';
   } catch { /* a missing decision denies this invocation */ }
   send({hookSpecificOutput: {hookEventName: 'PreToolUse', permissionDecision: decision}});
 }
@@ -3264,7 +3296,7 @@ const botMcpArgv = (task) => {
     '-c', 'mcp_servers.link_bot.env_vars=["XAGT_BOT_TOKEN"]',
     // These calls use the task's scoped gateway credential. The gateway checks
     // the session and target, and spawn creates a phone approval before launch.
-    ...['sessions', 'delegate', 'spawn', 'status', 'read_file', 'schedule'].flatMap(tool => [
+    ...['sessions', 'delegate', 'spawn', 'status', 'read_file', 'schedule', 'answer_approval'].flatMap(tool => [
       '-c', `mcp_servers.link_bot.tools.xagt_bot_${tool}.approval_mode="approve"`,
     ]),
   ];
@@ -3624,7 +3656,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
       schemaVersion: 'worker-vendor-transcript/1', sessionId: id, engine,
       ...(projectId !== null ? { projectId } : {}),
       ...(live ? { live: true } : {}),
-      ...(before === undefined ? recordedSessionModel(file ?? await STORES[engine]?.sessionFile?.(id), engine) : {}),
+      ...(before === undefined ? historyModelFacts(engine, id, file ?? stored?.transcriptPath ?? await STORES[engine]?.sessionFile?.(id)) : {}),
       items: [...messages.slice(start, end).map((m, index) => {
         const cap = m.kind === 'thinking' ? 1200 : 4000;
         // The one-time [Phone tools] note rides inside the spawned instruction
@@ -3731,12 +3763,12 @@ const routes = async (method, seg, taskId, body, query, req) => {
         // unscoped desktop directory so they cannot consume a whole page.
         const scanLimit = pageLimit + 1 + (shared ? 0 : phoneIds.size);
         const found = await STORES[engine].sessions({ before, limit: needle ? undefined : scanLimit });
-        for (const { rawAt, ...item } of found) {
+        for (const { rawAt, transcriptPath, ...item } of found) {
           // Same project gate as the file branch — store rows carry cwd.
           if (shared && !inRegisteredProject(item.cwd)) continue;
           if (!shared && phoneIds.has(item.id)) continue;
           if (matches(item)) records.push({ item: { ...item, engine, source: phoneIds.has(item.id) ? 'phone' : engine,
-            ...(own.has(item.id) ? { taskId: own.get(item.id) } : {}) }, at: rawAt });
+            ...(own.has(item.id) ? { taskId: own.get(item.id) } : {}) }, at: rawAt, file: transcriptPath });
           if (records.length > pageLimit) break;
         }
       } else {
@@ -3795,7 +3827,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
                 live: owner !== null,
                 ...(owner?.stopped ? { paused: true } : {}),
                 ...(own.has(id) ? { taskId: own.get(id) } : {}) };
-              if (matches(item)) records.push({ item, at });
+              if (matches(item)) records.push({ item, at, file });
             } catch { /* A missing or unreadable transcript may disappear during a scan. */ }
             if (records.length > pageLimit) break;
           }
@@ -3803,7 +3835,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
       }
       const visible = records.slice(0, pageLimit);
       const last = visible.at(-1);
-      items.push(...visible.map(row => row.item));
+      items.push(...visible.map(({ item, file }) => ({ ...item, ...historyModelFacts(engine, item.id, file) })));
       pages.push({ engine, ...(records.length > pageLimit && last ? {
         cursor: Buffer.from(JSON.stringify({ engine, q: needle, ...(shared ? { projectId } : {}), at: last.at, id: last.item.id })).toString('base64url'),
       } : {}) });
@@ -4695,7 +4727,27 @@ const routes = async (method, seg, taskId, body, query, req) => {
           ?? rows.sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
         delete t.inputRequests[drop.inputRequestId];
       }
+      let toolReview;
+      if (t.botExecution && m === 'item/requestApproval' && body.toolRequest
+          && options.length === 2 && options[0] === '允许' && options[1] === '拒绝') {
+        const { tool, target } = body.toolRequest;
+        if (typeof tool !== 'string' || !tool || tool.length > 128 || typeof target !== 'string') fail('INVALID_REQUEST', 400);
+        // Only an exact file operation with a resolvable path can be assigned
+        // to a workspace-limited coordinator. Native escalations stay external.
+        let withinWorkspace = false;
+        if (['Read','Write','Edit'].includes(tool) && isAbsolute(target)) {
+          try {
+            const existing = lstatSync(target, { throwIfNoEntry: false });
+            const candidate = existing ? realpathSync(target) : join(realpathSync(dirname(target)), basename(target));
+            const base = realpathSync(spawnCwd(t));
+            withinWorkspace = candidate === base || candidate.startsWith(base + sep);
+          } catch { /* unknown scope remains on the phone */ }
+        }
+        toolReview = { tool, target: target.slice(0, 2048), withinWorkspace: withinWorkspace && target.length <= 2048,
+          complete: body.toolRequest.complete === true && target.length <= 2048, expiresAt: Date.now() + 280_000 };
+      }
       t.inputRequests[body.inputRequestId] = {
+        ...(toolReview ? { toolReview } : {}),
         inputRequestId: body.inputRequestId, method: m,
         title: body.title.slice(0, 512),
         ...(options.length ? { options } : {}),
@@ -4724,11 +4776,24 @@ const routes = async (method, seg, taskId, body, query, req) => {
         };
       }
       if (q.state !== 'PENDING') fail('NATIVE_INPUT_EXPIRED', 409);
+      if (q.toolReview && (q.toolReview.expiresAt <= Date.now() || t.quiescent
+          || q.generation !== t.generation || q.nativeTurnId !== t.nativeTurnId
+          || q.targetCommandId !== t.currentCommandId || (q.nativeSessionId && q.nativeSessionId !== t.nativeSessionId))) {
+        fail('NATIVE_INPUT_EXPIRED', 409);
+      }
+      if (body.botReview && (!t.botExecution || !q.toolReview || !['phone','controller'].includes(body.botReview.actor)
+          || body.generation !== t.generation || body.nativeSessionId !== t.nativeSessionId
+          || body.nativeTurnId !== t.nativeTurnId || body.targetCommandId !== t.currentCommandId)) fail('NATIVE_TARGET_CHANGED', 409);
       const r = body?.response;
       if (!r || typeof r !== 'object'
           || (typeof r.confirmed !== 'boolean' && typeof r.value !== 'string'
               && typeof r.decision !== 'string' && typeof r.text !== 'string')) {
         fail('INVALID_REQUEST', 400);
+      }
+      if (q.toolReview) {
+        if (!q.options.includes(r.decision)) fail('INVALID_REQUEST', 400);
+        q.reviewedBy = body.botReview?.actor ?? 'phone';
+        q.reviewReason = String(body.botReview?.reason ?? '').slice(0, 400);
       }
       q.state = 'RESPONDED';
       q.answer = typeof r.confirmed === 'boolean' ? { confirmed: r.confirmed }

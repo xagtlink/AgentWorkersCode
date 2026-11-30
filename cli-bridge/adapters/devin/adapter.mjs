@@ -170,6 +170,22 @@ export default {
     },
   },
   store: {
+    generationModel(id) {
+      const handle = db();
+      if (!handle) return;
+      try {
+        // Order row IDs first so SQLite never sorts large message bodies.
+        const nodes = handle.prepare('SELECT rowid AS id FROM message_nodes WHERE session_id = ? ORDER BY created_at DESC, rowid DESC');
+        const read = handle.prepare('SELECT chat_message FROM message_nodes WHERE rowid = ?');
+        for (const node of nodes.iterate(id)) {
+          let message;
+          try { message = JSON.parse(read.get(node.id).chat_message); } catch { continue; }
+          const model = message?.metadata?.generation_model;
+          if (message?.role === 'assistant' && typeof model === 'string' && model.trim()) return model;
+        }
+      } catch { /* Older stores may lack generation metadata. */ }
+      finally { handle.close(); }
+    },
     sessions,
     transcript,
     row: (id) => sessions({ id, limit: 1 })[0],

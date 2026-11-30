@@ -193,6 +193,25 @@ export default {
     },
   },
   store: {
+    generationModel(id) {
+      const handle = db();
+      if (!handle) return;
+      try {
+        const latest = [];
+        for (const table of ['session_message', 'message']) {
+          if (!tableExists(handle, table)) continue;
+          const role = table === 'message' ? "json_extract(data, '$.role')" : 'type';
+          const row = handle.prepare(`SELECT time_created, COALESCE(json_extract(data, '$.modelID'),
+              json_extract(data, '$.model.modelID'), json_extract(data, '$.model.id'), json_extract(data, '$.model')) AS model
+            FROM ${table} WHERE session_id = ? AND json_valid(data) AND ${role} = 'assistant'
+            AND typeof(model) = 'text' AND model != '' AND substr(model, 1, 1) != '{'
+            ORDER BY time_created DESC, id DESC LIMIT 1`).get(id);
+          if (row) latest.push(row);
+        }
+        return latest.sort((a, b) => b.time_created - a.time_created)[0]?.model;
+      } catch { /* Store version without reply model metadata. */ }
+      finally { handle.close(); }
+    },
     sessions,
     transcript,
     row: (id) => sessions({ id, limit: 1 })[0],
