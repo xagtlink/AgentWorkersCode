@@ -298,6 +298,7 @@ export class FilesPool {
    *  shadow an explicit binding. */
   mcpServer(taskId: string, storeId: string): { id: string; command: string; args: string[]; env: Row } | null {
     if (!this.port) return null;
+    this.key();
     return { id: 'files', command: process.execPath, args: [this.mcpEntry()], env: {
       PAC_BRIDGE_PORT: String(this.port),
       PAC_TASK_ID: taskId,
