@@ -108,7 +108,8 @@ const sessions = ({ id, limit, before, mine } = {}) => {
   // belongs to this engine (the claim already pulled it out of `claude`).
   for (const file of transcripts()) {
     const sid = basename(file, '.jsonl');
-    if (rows.has(sid) || (id !== undefined && sid !== id)) continue;
+    if (id !== undefined && sid !== id) continue;
+    if (rows.has(sid)) { rows.get(sid).transcriptPath = file; continue; }
     try {
       const stat = lstatSync(file);
       if (!stat.isFile()) continue;
@@ -120,7 +121,7 @@ const sessions = ({ id, limit, before, mine } = {}) => {
         try { const r = JSON.parse(line); if (typeof r?.cwd === 'string' && r.cwd) { cwd = r.cwd; break; } } catch { /* partial row */ }
       }
       rows.set(sid, {
-        id: sid, title: firstUserText(data).slice(0, 80), cwd,
+        id: sid, transcriptPath: file, title: firstUserText(data).slice(0, 80), cwd,
         at: stat.mtime.toISOString(), rawAt: stat.mtimeMs,
       });
     } catch { /* Unreadable transcript. */ }
@@ -131,7 +132,7 @@ const sessions = ({ id, limit, before, mine } = {}) => {
   out.sort((a, b) => b.rawAt - a.rawAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   if (limit !== undefined) out = out.slice(0, limit);
   if (!id) for (const r of out) if (!r.title) {
-    try { r.title = firstUserText(readFileSync(transcriptFile(r.id) ?? '', 'utf8')).slice(0, 80); }
+    try { r.title = firstUserText(readFileSync(r.transcriptPath ?? '', 'utf8')).slice(0, 80); }
     catch { /* Title stays empty. */ }
   }
   return out;

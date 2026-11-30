@@ -297,6 +297,8 @@ test('bridge history partitions shared codex/claude stores via claims', async ()
     assert.deepEqual(c.body.items.map(i => i.id),
       ['bbbbbbbb-0000-4000-8000-000000000002']);
     const cd = await codexDesk.call('/local/v1/history?limit=50');
+    assert.equal(cd.body.items[0].actualModel, 'desktop-model');
+    assert.equal(cd.body.items[0].transcriptPath, undefined);
     assert.deepEqual(cd.body.items.map(i => i.id),
       ['aaaaaaaa-0000-4000-8000-000000000001']);
     const cl = await claude.call('/local/v1/history?limit=50');

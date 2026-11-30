@@ -59,7 +59,7 @@ async function decide(method, params) {
   const accepted = permissionsRequest ? { permissions: params.permissions, scope: 'turn' } : { decision: 'accept' };
   if (requestExecutionApproval) {
     const title = [tool, params.command, params.grantRoot, params.reason, scope && JSON.stringify(scope)].filter(Boolean).join(' · ');
-    return await requestExecutionApproval(title) === '允许' ? accepted : deny;
+    return await requestExecutionApproval(title.slice(0, 512), tool, JSON.stringify(details)) === '允许' ? accepted : deny;
   }
   const args = { requestKey: randomUUID(), tool, question, details };
   const until = Date.now() + 240000;

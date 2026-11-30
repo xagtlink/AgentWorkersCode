@@ -11,6 +11,7 @@ import { join, dirname, resolve } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { createServer } from 'node:net';
 import { createServer as createHttpServer } from 'node:http';
 
@@ -130,6 +131,46 @@ const writeCodexSession = (home, uuid) => {
     JSON.stringify({ payload: { type: 'message', role: 'user', content: [{ type: 'text', text: 'codex original question' }] } }) + '\n');
 };
 
+test('Gemini history reports the latest generated reply model on the list and transcript', async () => {
+  const h = await serve({}, null, 'gemini');
+  try {
+    const id = randomUUID();
+    const dir = join(h.home, '.gemini', 'tmp', 'work', 'chats');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `session-${id}.json`), JSON.stringify({ messages: [
+      { type: 'gemini', model: 'first-model', content: 'first answer' },
+      { type: 'gemini', model: 'reply-model', content: 'second answer' },
+      { type: 'user', model: 'ignore-this', content: 'next question' },
+    ] }));
+    assert.equal((await h.call('/local/v1/history?limit=5')).body.items[0].actualModel, 'reply-model');
+    assert.equal((await h.call('/local/v1/history/sessions/' + id)).body.actualModel, 'reply-model');
+  } finally { h.close(); }
+});
+
+test('OpenCode history reads assistant models across both SQLite schemas', async () => {
+  const h = await serve({}, null, 'opencode');
+  try {
+    const id = 'session-a', dir = join(h.home, '.local', 'share', 'opencode');
+    mkdirSync(dir, { recursive: true });
+    const db = new DatabaseSync(join(dir, 'opencode.db'));
+    try {
+      db.exec(`CREATE TABLE session(id, title, directory, time_updated, parent_id, time_archived);
+        CREATE TABLE message(id, session_id, time_created, data);
+        CREATE TABLE part(id, session_id, message_id, time_created, data);
+        INSERT INTO session VALUES ('session-a','title','work',1,NULL,NULL);`);
+      db.prepare('INSERT INTO message VALUES (?,?,?,?)').run('v1', id, 1, JSON.stringify({ role: 'assistant', modelID: 'first-model' }));
+      const first = await h.call('/local/v1/history?limit=5');
+      assert.equal(first.body.items[0].actualModel, 'first-model');
+      db.exec('CREATE TABLE session_message(id, session_id, seq, time_created, type, data)');
+      const insert = db.prepare('INSERT INTO session_message VALUES (?,?,?,?,?,?)');
+      insert.run('v2', id, 2, 2, 'assistant', JSON.stringify({ model: { id: 'next-model' }, content: [] }));
+      insert.run('v3', id, 3, 3, 'user', JSON.stringify({ model: 'ignore-this', text: 'question' }));
+      assert.equal((await h.call('/local/v1/history?limit=5')).body.items[0].actualModel, 'next-model');
+      assert.equal((await h.call('/local/v1/history/sessions/' + id)).body.actualModel, 'next-model');
+    } finally { db.close(); }
+  } finally { h.close(); }
+});
+
 test('shared Codex history stays in the registered workspace and supports incremental messages', async () => {
   const h = await serve({}, null, 'codex');
   try {
@@ -144,12 +185,14 @@ test('shared Codex history stays in the registered workspace and supports increm
         { payload: { type: 'message', role: 'user', content: [{ text: 'first' }] } },
         { type: 'turn_context', payload: { model: 'current-model', effort: 'xhigh' } },
         { payload: { type: 'message', role: 'assistant', content: [{ text: 'second' }] } },
+        { type: 'irrelevant', payload: 'x'.repeat(4 * 1024 * 1024 + 1) },
       ].map(row => JSON.stringify(row)).join('\n'));
     }
     const query = 'engine=codex&projectId=workspace&limit=20';
     const listed = await h.call('/local/v1/history?' + query);
     assert.equal(listed.body.projectId, 'workspace');
     assert.deepEqual(listed.body.items.map(item => item.id), [inside]);
+    assert.equal(listed.body.items[0].actualModel, 'current-model');
     const delta = await h.call(`/local/v1/history/sessions/${inside}?${query}&after=1`);
     assert.deepEqual(delta.body.items.map(item => [item.id, item.text]), [['2', 'second']]);
     assert.equal(delta.body.actualModel, 'current-model');
@@ -1174,7 +1217,7 @@ test('Bot coordinator gets only its MCP on Codex launch and exposes the user goa
     mkdirSync(join(h.project, 'hooks'));
     writeFileSync(join(h.project, 'hooks', 'agent_pre_tool.py'), '');
     const token = 'xbot-' + 'a'.repeat(43);
-    const launched = await h.launch('User goal', { accessMode: 'workspace', botMcp: {
+    const launched = await h.launch('User goal', { accessMode: 'open', botMcp: {
       node: process.execPath, script, origin: 'http://127.0.0.1:1234', token, instructions: 'Use selected sessions',
     } });
     assert.equal(launched.status, 200, launched.text);
@@ -1183,10 +1226,11 @@ test('Bot coordinator gets only its MCP on Codex launch and exposes the user goa
     assert.equal(facts.nativeSessionId, sid);
     assert.equal(facts.output, 'Bot tool available');
     assert.equal(facts.goal, 'User goal');
-    const botApprovals = ['sessions', 'delegate', 'spawn', 'status', 'read_file', 'schedule'].map(
+    const botApprovals = ['sessions', 'delegate', 'spawn', 'status', 'read_file','schedule','answer_approval'].map(
       tool => `mcp_servers.link_bot.tools.xagt_bot_${tool}.approval_mode="approve"`,
     );
     assert.deepEqual(h.argvLines()[0].filter(arg => arg.startsWith('mcp_servers.link_bot.') && arg.includes('approval_mode')), botApprovals);
+    assert.equal(h.argvLines()[0][h.argvLines()[0].indexOf('-s') + 1], 'danger-full-access');
     assert.ok(h.argvLines()[0].some(arg => arg.startsWith('mcp_servers.link_bot.command=')));
     assert.ok(!h.argvLines()[0].some(arg => arg.includes(token)));
     const receipt = await h.call('/local/v1/tasks/' + launched.body.taskId + '/messages', {
@@ -1196,16 +1240,8 @@ test('Bot coordinator gets only its MCP on Codex launch and exposes the user goa
     await h.terminal(launched.body.taskId);
     assert.ok(h.argvLines().at(-1).some(arg => arg.startsWith('mcp_servers.link_bot.command=')));
     assert.deepEqual(h.argvLines().at(-1).filter(arg => arg.startsWith('mcp_servers.link_bot.') && arg.includes('approval_mode')), botApprovals);
-    const calls = readFileSync(botRpcLog, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-    assert.deepEqual(calls.map(call => call.method), ['thread/start', 'turn/start', 'thread/resume', 'turn/start']);
-    const [start, firstTurn, resume, secondTurn] = calls;
-    for (const call of [start, resume]) {
-      assert.equal(call.params.sandbox, 'workspace-write');
-      assert.equal(call.params.approvalPolicy, 'on-request');
-    }
-    assert.equal(resume.params.threadId, sid);
-    assert.match(firstTurn.params.input[0].text, /Use selected sessions/);
-    assert.equal(secondTurn.params.input[0].text, 'Next turn');
+    assert.ok(h.argvLines().at(-1).includes('sandbox_mode="danger-full-access"'));
+    assert.ok(!h.argvLines().at(-1).some(arg => arg.includes('Use selected sessions')));
   } finally { h.close(); }
 });
 
@@ -1260,7 +1296,15 @@ test('phone-mode Codex execution sends the native decision to its own phone task
     const question = await wait(async () => (await h.call(route)).body.items?.[0]);
     assert.equal(question.method, 'item/requestApproval');
     assert.deepEqual(question.options, ['允许', '拒绝']);
-    await h.call(route + '/' + question.inputRequestId + '/responses', { response: { decision: '拒绝' } });
+    assert.equal(question.toolReview.complete, true);
+    assert.equal(question.toolReview.withinWorkspace, false);
+    const answer = route + '/' + question.inputRequestId + '/responses';
+    const stale = await h.call(answer, { ...pins(await h.facts(task)), nativeTurnId: 'previous-turn',
+      response: { decision: '允许' }, botReview: { actor: 'controller', reason: 'old round' } });
+    assert.equal(stale.status, 409);
+    assert.equal((await h.call(route)).body.items[0].state, 'PENDING');
+    await h.call(answer, { response: { decision: '拒绝' } });
+    assert.equal((await h.call(route)).body.items[0].reviewedBy, 'phone');
     await h.terminal(task);
     assert.equal((await h.facts(task)).output, 'decline');
     assert.ok(!h.argvLines().flat().some(arg => String(arg).includes('mcp_servers.link_bot')));

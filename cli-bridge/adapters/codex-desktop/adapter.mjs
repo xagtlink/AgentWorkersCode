@@ -159,7 +159,7 @@ const sessions = async ({ id, limit, before, mine } = {}) => {
     if (!isDesktop(data) && !mine?.has(sid)) continue;
     if (before && (at > before.at || (at === before.at && sid <= before.id))) continue;
     out.push({
-      id: sid, title: titleOf(file, data),
+      id: sid, transcriptPath: file, title: titleOf(file, data),
       cwd: typeof m.cwd === 'string' ? m.cwd : '',
       at: new Date(at).toISOString(), rawAt: at,
     });

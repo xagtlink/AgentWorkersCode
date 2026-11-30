@@ -21,6 +21,9 @@ test('vendor history supports independent Agent pages, old Devin lookup and read
     : join(fixture, '.local', 'share', 'devin', 'cli');
   await Promise.all([mkdir(history, { recursive: true }), mkdir(database, { recursive: true })]);
 
+  await writeFile(join(fixture, '.claude', 'settings.json'), JSON.stringify({
+    env: { ANTHROPIC_DEFAULT_OPUS_MODEL: 'fixture-opus' },
+  }));
   const db = new DatabaseSync(join(database, 'sessions.db'));
   db.exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, working_directory TEXT, last_activity_at INTEGER, hidden INTEGER);
     CREATE TABLE message_nodes (session_id TEXT, chat_message TEXT, created_at INTEGER);`);
@@ -32,7 +35,10 @@ test('vendor history supports independent Agent pages, old Devin lookup and read
   insert.run('devin-hidden', 'hidden', fixture, 1794009000, 1);
   const message = db.prepare('INSERT INTO message_nodes VALUES (?, ?, ?)');
   for (let n = 0; n < 16; n++) {
-    message.run('devin-12', JSON.stringify({ role: n % 2 ? 'assistant' : 'user', content: 'message ' + n }), n);
+    message.run('devin-12', JSON.stringify({
+      role: n % 2 ? 'assistant' : 'user', content: 'message ' + n,
+      metadata: { generation_model: n % 2 ? 'swe-2-max' : 'ignored-user-model' },
+    }), n);
   }
   db.close();
   await Promise.all(Array.from({ length: 215 }, (_, n) => writeFile(join(history, 'claude-' + n + '.jsonl'),
@@ -102,8 +108,16 @@ test('vendor history supports independent Agent pages, old Devin lookup and read
   // from catalog engines and /history is gated per-backend — an empty table
   // would orphan its sessions. available:false + ENGINE_READ_ONLY keeps it
   // off launch pickers while 'AVAILABLE' leaves the row grantable.
-  assert.deepEqual((await devin.read('/engines')).items, [{
-    engineId: 'devin', engineVersion: 'read-only', version: 'read-only',
+  // The bundled Devin adapter also launches ACP turns. Exercise the archive
+  // case with its real store and an adapter manifest without a spawn surface.
+  const archiveDir = join(fixture, 'workers', 'adapters', 'archive');
+  await mkdir(archiveDir, { recursive: true });
+  const devinModule = new URL('../cli-bridge/adapters/devin/adapter.mjs', import.meta.url);
+  await writeFile(join(archiveDir, 'adapter.mjs'), `import devin from ${JSON.stringify(devinModule.href)};
+    export default { manifest: { id: 'archive', kind: 'store' }, store: devin.store };`);
+  const archive = await startBridge('archive');
+  assert.deepEqual((await archive.read('/engines')).items, [{
+    engineId: 'archive', engineVersion: 'read-only', version: 'read-only',
     availability: 'AVAILABLE', available: false, reasonCode: 'ENGINE_READ_ONLY',
     profileId: 'STORE', sourceKind: 'store',
     capabilities: { executionModes: [], steer: false, followUp: false,
@@ -111,10 +125,12 @@ test('vendor history supports independent Agent pages, old Devin lookup and read
   }]);
   const search = await devin.read('/history?limit=20&q=' + encodeURIComponent('独立恢复'));
   assert.deepEqual(search.items.map(item => item.id), ['devin-12']);
+  assert.equal(search.items[0].actualModel, 'swe-2-max');
   assert.match(search.items[0].at, /^2026-/);
 
   const latestPath = '/history/sessions/devin-12?engine=devin&limit=10';
   const latest = await devin.read(latestPath);
+  assert.equal(latest.actualModel, 'swe-2-max');
   assert.equal(latest.items[0].id, '7');
   assert.equal(latest.items.at(-1).text, 'message 15');
   assert.deepEqual((await claude.read(latestPath)).items, latest.items);
