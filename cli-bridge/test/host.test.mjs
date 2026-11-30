@@ -1183,7 +1183,7 @@ test('Bot coordinator gets only its MCP on Codex launch and exposes the user goa
     assert.equal(facts.nativeSessionId, sid);
     assert.equal(facts.output, 'Bot tool available');
     assert.equal(facts.goal, 'User goal');
-    const botApprovals = ['sessions', 'delegate', 'spawn', 'status', 'read_file'].map(
+    const botApprovals = ['sessions', 'delegate', 'spawn', 'status', 'read_file', 'schedule'].map(
       tool => `mcp_servers.link_bot.tools.xagt_bot_${tool}.approval_mode="approve"`,
     );
     assert.deepEqual(h.argvLines()[0].filter(arg => arg.startsWith('mcp_servers.link_bot.') && arg.includes('approval_mode')), botApprovals);

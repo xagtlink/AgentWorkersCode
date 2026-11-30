@@ -3264,7 +3264,7 @@ const botMcpArgv = (task) => {
     '-c', 'mcp_servers.link_bot.env_vars=["XAGT_BOT_TOKEN"]',
     // These calls use the task's scoped gateway credential. The gateway checks
     // the session and target, and spawn creates a phone approval before launch.
-    ...['sessions', 'delegate', 'spawn', 'status', 'read_file'].flatMap(tool => [
+    ...['sessions', 'delegate', 'spawn', 'status', 'read_file', 'schedule'].flatMap(tool => [
       '-c', `mcp_servers.link_bot.tools.xagt_bot_${tool}.approval_mode="approve"`,
     ]),
   ];
