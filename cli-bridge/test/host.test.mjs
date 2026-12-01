@@ -222,15 +222,20 @@ test('OpenCode history reads assistant models across both SQLite schemas', async
         CREATE TABLE message(id, session_id, time_created, data);
         CREATE TABLE part(id, session_id, message_id, time_created, data);
         INSERT INTO session VALUES ('session-a','title','work',1,NULL,NULL);`);
-      db.prepare('INSERT INTO message VALUES (?,?,?,?)').run('v1', id, 1, JSON.stringify({ role: 'assistant', modelID: 'first-model' }));
+      db.prepare('INSERT INTO message VALUES (?,?,?,?)').run('v1', id, 1, JSON.stringify({ role: 'assistant', modelID: 'first-model', variant: 'xhigh' }));
       const first = await h.call('/local/v1/history?limit=5');
       assert.equal(first.body.items[0].actualModel, 'first-model');
+      assert.equal(first.body.items[0].actualEffort, 'xhigh');
       db.exec('CREATE TABLE session_message(id, session_id, seq, time_created, type, data)');
       const insert = db.prepare('INSERT INTO session_message VALUES (?,?,?,?,?,?)');
-      insert.run('v2', id, 2, 2, 'assistant', JSON.stringify({ model: { id: 'next-model' }, content: [] }));
+      insert.run('v2', id, 2, 2, 'assistant', JSON.stringify({ model: { id: 'next-model', variant: 'max' }, content: [] }));
       insert.run('v3', id, 3, 3, 'user', JSON.stringify({ model: 'ignore-this', text: 'question' }));
       assert.equal((await h.call('/local/v1/history?limit=5')).body.items[0].actualModel, 'next-model');
-      assert.equal((await h.call('/local/v1/history/sessions/' + id)).body.actualModel, 'next-model');
+      const detail = (await h.call('/local/v1/history/sessions/' + id)).body;
+      assert.equal(detail.actualModel, 'next-model');
+      assert.equal(detail.actualEffort, 'max');
+      insert.run('v4', id, 4, 4, 'assistant', JSON.stringify({ model: { id: 'next-model', variant: 'default' } }));
+      assert.equal((await h.call('/local/v1/history?limit=5')).body.items[0].actualEffort, undefined);
     } finally { db.close(); }
   } finally { h.close(); }
 });
