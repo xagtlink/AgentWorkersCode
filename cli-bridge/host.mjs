@@ -1645,6 +1645,8 @@ if (!ledger.requests) ledger.requests = {};
 // no accessMode of its own — the session's last pick rides here instead.
 if (!ledger.sessionModes) ledger.sessionModes = {};
 if (!ledger.sessionQuestions) ledger.sessionQuestions = {};
+if (!ledger.workbenchHandoffs) ledger.workbenchHandoffs = {};
+if (!ledger.releasedWorkbenchHandoffs) ledger.releasedWorkbenchHandoffs = {};
 if (!ledger.materialUploads) ledger.materialUploads = {};
 // The files.key credential lets a spawned CLI's MCP child reach the single
 // files-stage route without ever seeing WORKER_LOCAL_TOKEN (same trust level
@@ -3607,7 +3609,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       return { sharedSessions: sharedSessionsSupported, models: engine && sharedSessionsSupported ? modelCatalog() : [],
         policyModes: ['codex','claude'].includes(ENGINE) ? ['workspace','phone','open'] : [],
         materials: !!engine && sharedSessionsSupported, extensions: ['codex','claude'].includes(ENGINE),
-        controls: !!engine && sharedSessionsSupported, review: ['codex','claude'].includes(ENGINE), attention: true };
+        collaboration: sharedSessionsSupported, controls: !!engine && sharedSessionsSupported, review: ['codex','claude'].includes(ENGINE), attention: true };
     }
     if (method === 'GET' && path === 'workbench/extensions' && ['codex','claude'].includes(ENGINE)) {
       return workbenchExtensions(ENGINE, PROJECT_DIR, homedir());
@@ -3625,6 +3627,42 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     }
     const [, op, id] = rest;
     if (!sharedSessionsSupported || rest.length !== 3 || !validSessionID(id)) fail('INVALID_REQUEST', 400);
+    if (op === 'handoff') {
+      // The local owner drives this record after verifying the paired target's receipt.
+      // Lock the native session across windows, workbench restarts and phone writes.
+      const file = !STORES[ENGINE] && vendorFile(ENGINE, id);
+      const row = await STORES[ENGINE]?.row(id);
+      const cwd = row?.cwd ?? (file ? sessionCwd(file) : null);
+      if (!inRegisteredProject(cwd)) fail('SESSION_NOT_FOUND', 404);
+      const old = ledger.workbenchHandoffs[id];
+      if (method === 'GET') return { sessionId: id, handoff: old ?? null };
+      if (method !== 'POST' || !validSessionID(body?.requestKey)) fail('INVALID_REQUEST', 400);
+      if (Object.hasOwn(ledger.releasedWorkbenchHandoffs, body.requestKey)) {
+        if (body.action === 'release' && ledger.releasedWorkbenchHandoffs[body.requestKey] === id) return { sessionId: id, handoff: null };
+        fail('SESSION_HANDOFF_CONFLICT', 409);
+      }
+      if (body.action === 'reserve') {
+        if (![body.targetHost, body.targetStore, body.targetProject, body.targetEngine].every(v => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(v))) fail('INVALID_REQUEST', 400);
+        if (old && (old.requestKey !== body.requestKey || ['targetHost','targetStore','targetProject','targetEngine'].some(k => old[k] !== body[k]))) fail('SESSION_HANDOFF_CONFLICT', 409);
+        if (!old) {
+          if (liveTaskForSession(id) || externalSessionOwner(id, cwd)) fail('SHARED_SESSION_BUSY', 409);
+          ledger.workbenchHandoffs[id] = { requestKey: body.requestKey, targetHost: body.targetHost, targetStore: body.targetStore,
+            targetProject: body.targetProject, targetEngine: body.targetEngine, state: 'PENDING' };
+        }
+      } else {
+        if (!old || old.requestKey !== body.requestKey) fail('SESSION_HANDOFF_CONFLICT', 409);
+        if (body.action === 'complete' && validSessionID(body.targetSession) && validSessionID(body.targetTask)) {
+          if (old.state === 'TAKEN_OVER' && (old.targetSession !== body.targetSession || old.targetTask !== body.targetTask)) fail('SESSION_HANDOFF_CONFLICT', 409);
+          Object.assign(old, { state: 'TAKEN_OVER', targetSession: body.targetSession, targetTask: body.targetTask });
+        } else if (body.action === 'release' && old.state === 'PENDING') {
+          ledger.releasedWorkbenchHandoffs[body.requestKey] = id;
+          delete ledger.workbenchHandoffs[id];
+        }
+        else fail('SESSION_HANDOFF_CONFLICT', 409);
+      }
+      save();
+      return { sessionId: id, handoff: ledger.workbenchHandoffs[id] ?? null };
+    }
     if (op === 'review' && method === 'GET' && ['codex','claude'].includes(ENGINE)) {
       const root = SESSION_ROOTS[ENGINE]?.();
       const file = root && historyFiles(ENGINE, root).find(f => sessionID(f) === id && lstatSync(f, {throwIfNoEntry:false})?.isFile());
@@ -4413,6 +4451,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       ...(body.botExecution === true ? { botExecution: true } : {}), ...(body.workbenchPolicy === true ? { workbenchPolicy:true } : {}),
       baseline: [...inventory()].map(([p, v]) => ({ p, s: v.s, m: v.m })),
     };
+    if (adoptId && !forkHandoff && ledger.workbenchHandoffs[adoptId]) fail('SESSION_HANDOFF_LOCKED', 409);
     ledger.tasks[t.taskId] = t;
     if (adoptId && body.accessMode) ledger.sessionModes[adoptId] = body.accessMode;
     ledger.requests[body.requestKey] = {
@@ -4694,6 +4733,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         if (bv !== tv) fail('NATIVE_TARGET_CHANGED', 409);
       }
       if (live.has(t.taskId)) fail('TASK_BUSY', 409);
+      if (t.nativeSessionId && ledger.workbenchHandoffs[t.nativeSessionId]) fail('SESSION_HANDOFF_LOCKED', 409);
       const msgTui = t.nativeSessionId ? managedTui(t.nativeSessionId) : null;
       if (msgTui && t.workbenchPolicy) fail('ACCESS_POLICY_REQUIRES_IDLE', 409);
       if (body.requireRoundReceipt === true && t.nativeSessionId && (msgTui

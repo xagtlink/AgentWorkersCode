@@ -186,6 +186,39 @@ test('desktop attention, native review and pinned decision share the original Cl
   } finally { h.close(); }
 });
 
+test('handoff reserves one idle source, allows read-only questions and commits only the same target receipt', async () => {
+  const h = await serve();
+  try {
+    const session = randomUUID(), dir = join(h.home, '.claude', 'projects', 'peer-test');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'session-' + session + '.jsonl'), JSON.stringify({
+      type: 'user', cwd: h.project, message: { role: 'user', content: 'Remember the blue scroll anchor.' }
+    }) + '\n');
+    const path = '/local/v1/workbench/handoff/' + session + '?engine=claude&projectId=workspace';
+    const reserve = { action:'reserve', requestKey:randomUUID(), targetHost:'test-peer', targetStore:'peer-store',
+      targetProject:'workspace', targetEngine:'codex' };
+    assert.equal((await h.call(path, reserve)).body.handoff.state, 'PENDING');
+    assert.equal((await h.call(path, reserve)).body.handoff.state, 'PENDING');
+    assert.equal((await h.call(path, { ...reserve, targetHost:'other-peer' })).status, 409);
+    assert.equal((await h.call(path, { action:'release', requestKey:randomUUID() })).status, 409);
+    assert.equal((await h.call(path, { action:'release', requestKey:reserve.requestKey })).body.handoff, null);
+    assert.equal((await h.call(path, { action:'release', requestKey:reserve.requestKey })).body.handoff, null);
+    assert.equal((await h.call(path, reserve)).status, 409);
+    reserve.requestKey = randomUUID();
+    assert.equal((await h.call(path, reserve)).status, 200);
+    const accept = { action:'complete', requestKey:reserve.requestKey, targetTask:randomUUID(), targetSession:randomUUID() };
+    assert.equal((await h.call(path, accept)).body.handoff.targetSession, accept.targetSession);
+    assert.equal((await h.call(path, { ...accept, targetSession:randomUUID() })).status, 409);
+    assert.equal((await h.call(path, { action:'release', requestKey:reserve.requestKey })).status, 409);
+    assert.equal((await h.call(path)).body.handoff.state, 'TAKEN_OVER');
+    const blocked = await h.call('/local/v1/tasks', { requestKey:randomUUID(), projectId:'workspace', engineId:'claude',
+      instruction:'continue', sharedSession:true, adoptSessionId:session });
+    assert.equal(blocked.body.code, 'SESSION_HANDOFF_LOCKED');
+    const question = await h.call('/local/v1/history/questions', { requestKey:randomUUID(),sessionId:session,question:'What was the anchor?' });
+    assert.equal(question.body.result.sessionId, session);
+  } finally { h.close(); }
+});
+
 test('workbench reading preserves whitespace, original edit turns and gapless bounded pages', async () => {
   const h = await serve();
   try {
