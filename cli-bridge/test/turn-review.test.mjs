@@ -6,6 +6,22 @@ import { tmpdir } from 'node:os';
 import { zstdCompressSync } from 'node:zlib';
 import { readTurnReview } from '../adapters/turn-review.mjs';
 
+test('Claude review pairs completed writes with their result and original user turn', async t => {
+  const dir = await mkdtemp(join(tmpdir(),'claude-turn-review-'));
+  t.after(() => rm(dir,{recursive:true,force:true}));
+  const transcript = join(dir,'session.jsonl');
+  const user = uuid => ({ type:'user',uuid,message:{content:'Review the changes'} });
+  const call = (id, path) => ({ type:'assistant',message:{ content:[{type:'tool_use',name:'Edit',id,input:{file_path:path}}] } });
+  const result = (id, error = false) => ({ type:'user',message:{content:[{type:'tool_result',tool_use_id:id,is_error:error}]},
+    toolUseResult:{structuredPatch:[{oldStart:4,oldLines:1,newStart:4,newLines:1,lines:['-left','+right']}] } });
+  await writeFile(transcript,[user('turn-a'),call('a','one.swift'),result('a'),result('a'),call('b','two.swift'),result('b',true),
+    call('out','../outside.swift'),result('out'),user('turn-b'),result('unknown')].map(JSON.stringify).join('\n'));
+  const first = await readTurnReview(transcript,dir,'turn-a','claude');
+  assert.deepEqual(first.files.map(f => [f.path,f.patch]),[['one.swift','@@ -4,1 +4,1 @@\n-left\n+right']]);
+  assert.equal(first.partial,true);
+  assert.deepEqual((await readTurnReview(transcript,dir,null,'claude')).files,[]);
+});
+
 for (const compressed of [false, true]) {
   test('scopes successful native changes by turn and workspace' + (compressed ? ' (zstd)' : ''), async t => {
     const dir = await mkdtemp(join(tmpdir(),'worker-turn-review-'));

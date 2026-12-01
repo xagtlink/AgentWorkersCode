@@ -953,7 +953,7 @@ const toolResultText = (block) => {
     : Array.isArray(c) ? c.map(x => typeof x?.text === 'string' ? x.text : '').join('\n') : '';
 };
 
-const transcriptMessages = (file, data = decodeSession(file)) => {
+const transcriptMessages = (file, data = decodeSession(file), rich = false) => {
   if (file.endsWith('.json')) {
     const chat = JSON.parse(data);
     return (Array.isArray(chat.messages) ? chat.messages : []).flatMap(message => {
@@ -965,6 +965,8 @@ const transcriptMessages = (file, data = decodeSession(file)) => {
     });
   }
   const out = [];
+  let turn;
+  const edits = new Set(), lastByTurn = new Map();
   // kind: 'message' (default) | 'tool_use' | 'tool_result' | 'thinking' —
   // block-level items are what makes a long-poll feed feel live instead of
   // one message blob per API row.
@@ -974,12 +976,25 @@ const transcriptMessages = (file, data = decodeSession(file)) => {
     // Whole-body <…> snapshots (desktop env-context/app-event injections)
     // are noise for reading — dropped from user/assistant text only.
     if ((!kind || kind === 'message') && t.startsWith('<')) return;
-    out.push({ role, text: t, ...(kind && kind !== 'message' ? { kind } : {}), ...extra });
+    out.push({ role, text: rich ? text : t, ...(kind && kind !== 'message' ? { kind } : {}), ...extra });
+    if (rich && turn && (role === 'assistant' || role === 'tool')) lastByTurn.set(turn, out.length - 1);
   };
   for (const line of data.split('\n')) {
     if (!line.trim()) continue;
     let row; try { row = JSON.parse(line); } catch { continue; }
     const p = row.payload;
+    if (rich) {
+      if (typeof p?.turn_id === 'string' && (row.type === 'turn_context' || row.type === 'event_msg')) turn = p.turn_id;
+      if (row.type === 'user' && !row.isSidechain && !row.isMeta) {
+        const blocks = row.message?.content;
+        if (typeof blocks === 'string' || (Array.isArray(blocks) && blocks.some(b => b?.type === 'text')
+            && !blocks.some(b => b?.type === 'tool_result'))) turn = row.uuid;
+        else if (Array.isArray(blocks) && blocks.some(b => b?.type === 'tool_result' && !b.is_error)
+            && (row.toolUseResult?.structuredPatch?.length || row.toolUseResult?.type === 'create')) edits.add(turn);
+      }
+      if (p?.type === 'patch_apply_end' && p.success || p?.type === 'item_completed' && p.item?.type === 'FileChange'
+          && ['completed','succeeded'].includes(p.item.status)) edits.add(turn);
+    }
     if (p?.type === 'message' && (p.role === 'user' || p.role === 'assistant')) {
       const texts = (p.content ?? [])
         .filter(c => typeof c?.text === 'string').map(c => c.text);
@@ -1002,6 +1017,10 @@ const transcriptMessages = (file, data = decodeSession(file)) => {
         }
       }
     }
+  }
+  for (const id of edits) {
+    const index = lastByTurn.get(id);
+    if (index !== undefined && typeof id === 'string' && /^[\w.-]{1,128}$/.test(id)) out[index].reviewTurnId = id;
   }
   return out;
 };
@@ -3571,17 +3590,28 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     if (query.get('engine') !== ENGINE || query.get('projectId') !== PROJECT_ID) fail('LOCAL_BINDING_MISMATCH', 409);
     if (method === 'GET' && path === 'workbench/capabilities') {
       return { sharedSessions: sharedSessionsSupported, models: engine && sharedSessionsSupported ? modelCatalog() : [],
-        controls: !!engine && sharedSessionsSupported, review: ENGINE === 'codex' };
+        controls: !!engine && sharedSessionsSupported, review: ['codex','claude'].includes(ENGINE), attention: true };
+    }
+    if (method === 'GET' && path === 'workbench/attention') {
+      const items = [];
+      for (const taskId of live.keys()) {
+        const t = ledger.tasks[taskId];
+        if (!t || t.projectId !== PROJECT_ID || t.engineId !== ENGINE || !validSessionID(t.nativeSessionId ?? '')
+            || !inRegisteredProject(t.cwd ?? PROJECT_DIR) || !workbenchRequests(t).length) continue;
+        items.push({ id: t.nativeSessionId, title: (t.instruction || '').split('\n', 1)[0].slice(0, 128),
+          at: t.createdAt, engine: ENGINE, cwd: t.cwd ?? PROJECT_DIR, source: 'managed', taskId, runState: 'WAITING_INPUT' });
+      }
+      return { items };
     }
     const [, op, id] = rest;
     if (!sharedSessionsSupported || rest.length !== 3 || !validSessionID(id)) fail('INVALID_REQUEST', 400);
-    if (op === 'review' && method === 'GET' && ENGINE === 'codex') {
+    if (op === 'review' && method === 'GET' && ['codex','claude'].includes(ENGINE)) {
       const root = SESSION_ROOTS[ENGINE]?.();
       const file = root && historyFiles(ENGINE, root).find(f => sessionID(f) === id && lstatSync(f, {throwIfNoEntry:false})?.isFile());
       const head = file && await sessionHead(file);
       const cwd = head && !fileClaimedBy(ENGINE, head) && sessionCwd(file, head);
       if (!cwd || !inRegisteredProject(cwd)) fail('SESSION_NOT_FOUND', 404);
-      try { return { sessionId:id, ...await readTurnReview(file,cwd,query.get('turnId')) }; }
+      try { return { sessionId:id, ...await readTurnReview(file,cwd,query.get('turnId'),ENGINE) }; }
       catch (err) { fail(err.message === 'REVIEW_TOO_LARGE' ? 'REVIEW_TOO_LARGE' : 'LOCAL_SOURCE_UNAVAILABLE', 422); }
     }
     const t = currentWorkbenchTask(id);
@@ -3670,7 +3700,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       if (!inRegisteredProject(cwd)) fail('SESSION_NOT_FOUND', 404);
       rememberMentionRoot(id, cwd);
     }
-    let messages = file ? transcriptMessages(file) : await STORES[engine].transcript(id);
+    const rich = projectId !== null && query.get('display') === 'workbench';
+    let messages = file ? transcriptMessages(file, undefined, rich) : await STORES[engine].transcript(id);
     if (!messages) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
     // A spawned session's delta-grown tail rides outside the numeric file
     // ids — the client echoes its `seq` as liveSeq so it polls only for
@@ -3696,7 +3727,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
             const now = statSync(file);
             if (now.mtimeMs !== stamp.mtimeMs || now.size !== stamp.size) {
               stamp = now;
-              const fresh = transcriptMessages(file);
+              const fresh = transcriptMessages(file, undefined, rich);
               if (fresh.length > messages.length) messages = fresh;
             }
           } catch { stamp = undefined; }
@@ -3708,7 +3739,36 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       }
     }
     const end = Math.min(messages.length, after !== undefined ? after + limit : before === undefined ? messages.length : before - 1);
-    const start = after === undefined ? Math.max(0, end - limit) : Math.min(after, end);
+    let start = after === undefined ? Math.max(0, end - limit) : Math.min(after, end);
+    function richText(text) {
+      // Bound the encoded wire payload even for control characters, preserving
+      // Unicode scalars and the vendor's original whitespace.
+      let bytes = 0, end = 0;
+      for (const char of text) {
+        bytes += char.charCodeAt(0) < 32 ? 6 : char === '"' || char === '\\' ? 2 : Buffer.byteLength(char);
+        if (bytes > 48000) break;
+        end += char.length;
+      }
+      return text.slice(0,end);
+    }
+    const visible = messages.slice(start,end).map((m,index) => {
+      const cap = m.kind === 'thinking' ? 1200 : 4000;
+      const text = rich ? richText(m.text) : m.text.slice(0,cap);
+      return { id:String(start + index + 1), role:m.role, text:stripPhoneTools(text), truncated:text.length < m.text.length,
+        ...(m.kind ? {kind:m.kind} : {}), ...(m.tool ? {tool:m.tool} : {}), ...(m.error ? {error:true} : {}),
+        ...(rich && m.reviewTurnId ? {reviewTurnId:m.reviewTurnId} : {}) };
+    });
+    if (rich) {
+      let bytes = 0, count = 0;
+      for (const item of after === undefined ? [...visible].reverse() : visible) {
+        bytes += Buffer.byteLength(JSON.stringify(item));
+        if (bytes > 185000 && count > 0) break;
+        count++;
+      }
+      if (after === undefined) { start += visible.length - count; visible.splice(0,visible.length-count); }
+      else visible.length = count;
+    }
+    const liveText = tail && (rich ? richText(tail.text) : tail.text.slice(0,4000));
     // Presence hint: a running spawned turn or a recently-touched file —
     // either way the session is still producing, so clients keep the "live"
     // affordance lit through silent thinking gaps.
@@ -3719,21 +3779,9 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       ...(projectId !== null ? { projectId } : {}),
       ...(live ? { live: true } : {}),
       ...(before === undefined ? historyModelFacts(engine, id, file ?? stored?.transcriptPath ?? await STORES[engine]?.sessionFile?.(id)) : {}),
-      items: [...messages.slice(start, end).map((m, index) => {
-        const cap = m.kind === 'thinking' ? 1200 : 4000;
-        // The one-time [Phone tools] note rides inside the spawned instruction
-        // — the vendor file records it verbatim, so strip it at the edge.
-        const text = stripPhoneTools(m.text.slice(0, cap));
-        return {
-          id: String(start + index + 1), role: m.role, text,
-          truncated: m.text.length > cap,
-          ...(m.kind ? { kind: m.kind } : {}),
-          ...(m.tool ? { tool: m.tool } : {}),
-          ...(m.error ? { error: true } : {}),
-        };
-      }),
+      items: [...visible,
       ...(tail ? [{ id: 'live', role: tail.kind === 'thinking' ? 'thinking' : 'assistant',
-                    text: tail.text.slice(0, 4000), truncated: tail.text.length > 4000,
+                    text: liveText, truncated: tail.text.length > liveText.length,
                     kind: tail.kind ?? 'live', seq: tail.seq, done: tail.done }] : [])],
       ...(start > 0 && after === undefined ? { before: String(start + 1) } : {}),
     };

@@ -131,6 +131,70 @@ const writeCodexSession = (home, uuid) => {
     JSON.stringify({ payload: { type: 'message', role: 'user', content: [{ type: 'text', text: 'codex original question' }] } }) + '\n');
 };
 
+test('desktop attention, native review and pinned decision share the original Claude session', async () => {
+  const h = await serve();
+  try {
+    const sessionId = randomUUID(), hold = join(h.state,'hold');
+    writeClaudeSession(h.home,sessionId,h.project);
+    writeFileSync(hold,'1'); h.setConf({hold,sessionId});
+    const task = await h.launch('Review this change',{sharedSession:true,adoptSessionId:sessionId});
+    const id = task.body.taskId;
+    const args = '?engine=claude&projectId=workspace';
+    const endpoint = '/local/v1/workbench/';
+    await wait(async () => (await h.facts(id)).nativeSessionId === sessionId);
+    const input = { inputRequestId:'confirm-this-change',method:'confirm',title:'Run the reading tests?' };
+    assert.equal((await h.call('/local/v1/tasks/'+id+'/input-requests',input)).status,200);
+    const queue = await h.call(endpoint+'attention'+args);
+    assert.deepEqual(queue.body.items.map(row => row.id),[sessionId]);
+    const {run} = (await h.call(endpoint+'run/'+sessionId+args)).body;
+    assert.deepEqual(run.requests.map(q => q.id),[input.inputRequestId]);
+    const action = { kind:'respond',taskId:id,commandId:run.commandId,generation:run.generation,
+      requestKey:'desktop-review-once',inputId:input.inputRequestId,answer:'yes' };
+    const send = body => h.call(endpoint+'action/'+sessionId+args,body);
+    assert.equal((await send({...action,generation:'stale'})).status,409);
+    assert.equal((await send(action)).body.state,'ACKNOWLEDGED');
+    assert.equal((await send(action)).body.state,'ACKNOWLEDGED');
+    assert.deepEqual((await h.call(endpoint+'attention'+args)).body.items,[]);
+    assert.equal((await h.call(endpoint+'review/'+sessionId+args)).body.sessionId,sessionId);
+    rmSync(hold); await h.terminal(id);
+  } finally { h.close(); }
+});
+
+test('workbench reading preserves whitespace, original edit turns and gapless bounded pages', async () => {
+  const h = await serve();
+  try {
+    const session = randomUUID(), turn = randomUUID();
+    const dir = join(h.home, '.claude', 'projects', 'proj-a');
+    mkdirSync(dir, { recursive: true });
+    const message = (type, content, extra = {}) => ({ type, cwd: h.project, message: { role: type, content }, ...extra });
+    const long = '  原文🙂'.repeat(2000) + '  ';
+    const rows = [message('user', 'review', { uuid: turn }),
+      message('assistant', [{ type: 'tool_use', name: 'Edit', id: 'edit', input: { file_path: join(h.project, 'a') } }]),
+      message('user', [{ type: 'tool_result', tool_use_id: 'edit', content: 'saved' }],
+        { toolUseResult: { structuredPatch: [{ lines: ['+yes'] }] } }),
+      ...Array.from({ length: 15 }, () => message('assistant', long))];
+    writeFileSync(join(dir, 'session-' + session + '.jsonl'), rows.map(r => JSON.stringify(r)).join('\n'));
+    const endpoint = '/local/v1/history/sessions/' + session + '?engine=claude&projectId=workspace&limit=20';
+    const legacy = (await h.call(endpoint)).body.items.at(-1);
+    assert.equal(legacy.text.length, 4000);
+    assert.equal(legacy.truncated, true);
+    assert.equal(legacy.reviewTurnId, undefined);
+    let page = (await h.call(endpoint + '&display=workbench')).body;
+    assert.equal(page.items.at(-1).text, long);
+    assert.equal(page.items.at(-1).reviewTurnId, turn);
+    assert.ok(page.before);
+    const items = [];
+    for (;;) {
+      assert.ok(Buffer.byteLength(JSON.stringify(page)) < 256 * 1024);
+      items.unshift(...page.items);
+      if (!page.before) break;
+      page = (await h.call(endpoint + '&display=workbench&before=' + page.before)).body;
+    }
+    assert.deepEqual(items.map(item => Number(item.id)), rows.map((_, i) => i + 1));
+    assert.equal(items.filter(item => item.reviewTurnId).length, 1);
+  } finally { h.close(); }
+});
+
 test('Gemini history reports the latest generated reply model on the list and transcript', async () => {
   const h = await serve({}, null, 'gemini');
   try {

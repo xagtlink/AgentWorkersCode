@@ -57,13 +57,50 @@ async function tail(file) {
 }
 
 // Consume completed native file events only. A shell write has no attributed patch.
-export async function readTurnReview(file, cwd, selected) {
+export async function readTurnReview(file, cwd, selected, engine = 'codex') {
   const { start, raw } = await tail(file);
   const turns = new Map();
   let current;
+  const tools = new Map();
   for (const line of (start ? raw.slice(raw.indexOf('\n') + 1) : raw).split('\n')) {
     let row;
     try { row = JSON.parse(line); } catch { continue; }
+    if (engine === 'claude') {
+      // A user prompt starts a turn. Tool-result envelopes also have role user
+      // but belong to the prompt that caused the tool call.
+      const content = row.message?.content;
+      const blocks = Array.isArray(content) ? content : [];
+      const results = blocks.filter(b => b?.type === 'tool_result');
+      if (row.type === 'user' && !results.length && !row.isMeta && !row.isSidechain
+          && (typeof content === 'string' || blocks.some(b => b?.type === 'text'))) {
+        tools.clear();
+        row = { type: 'turn_context', timestamp: row.timestamp, payload: { turn_id: row.uuid } };
+      } else if (row.type === 'assistant' && current && !row.isSidechain) {
+        for (const b of blocks) {
+          if (b?.type === 'tool_use' && ['Edit','Write','MultiEdit'].includes(b.name)
+              && typeof b.id === 'string' && typeof b.input?.file_path === 'string') tools.set(b.id, b.input.file_path);
+        }
+        continue;
+      } else if (current && row.type === 'user' && !row.isSidechain && results.length === 1) {
+        const result = results[0], name = tools.get(result.tool_use_id);
+        tools.delete(result.tool_use_id);
+        if (!name || result.is_error) continue;
+        const receipt = row.toolUseResult;
+        // A path or command in prose is never a diff. Only use the native
+        // successful write receipt, paired by the tool invocation ID.
+        const hunks = receipt?.structuredPatch;
+        let change = {};
+        if (receipt?.filePath && resolve(cwd, receipt.filePath) !== resolve(cwd, name)) continue;
+        if (Array.isArray(hunks) && hunks.length && hunks.every(h =>
+          [h.oldStart,h.oldLines,h.newStart,h.newLines].every(Number.isSafeInteger) && Array.isArray(h.lines)
+          && h.lines.every(l => typeof l === 'string'))) {
+          change = { type:'update', unified_diff:hunks.map(h =>
+            '@@ -' + h.oldStart + ',' + h.oldLines + ' +' + h.newStart + ',' + h.newLines + ' @@\n' + h.lines.join('\n')).join('\n') };
+        } else if (receipt?.type === 'create' && typeof receipt.content === 'string') change = { type:'add', content:receipt.content };
+        row = { type:'event_msg', payload:{ turn_id:current, type:'patch_apply_end', success:true,
+          call_id:result.tool_use_id, changes:{[name]:change} } };
+      } else continue;
+    }
     if (row.type !== 'event_msg' && row.type !== 'turn_context') continue;
     const p = row.payload;
     const id = p?.turn_id ?? (p?.type === 'patch_apply_end' ? current : undefined);
