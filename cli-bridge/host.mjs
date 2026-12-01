@@ -2535,15 +2535,16 @@ const coopOn = () => {
   } catch { return true; }
 };
 const permTitle = (tool, input) => {
-  const s = (v) => String(v ?? '').slice(0, 140);
-  const path = s(input?.file_path ?? input?.path ?? input?.notebook_path);
-  const cmd = s(Array.isArray(input?.command) ? input.command.join(' ') : input?.command);
-  if (tool === 'Write') return '创建/覆写 ' + (path || '文件');
-  if (tool === 'Edit' || tool === 'MultiEdit' || tool === 'NotebookEdit') return '编辑 ' + (path || '文件');
-  if (tool === 'Bash' || /shell|exec/i.test(tool)) return '运行 ' + (cmd || tool);
-  if (tool === 'WebFetch') return '抓取 ' + s(input?.url);
-  if (tool === 'WebSearch') return '搜索 ' + s(input?.query);
-  return tool + (cmd || path ? ' ' + (cmd || path) : '');
+  const path = input?.file_path ?? input?.path ?? input?.notebook_path ?? '';
+  const cmd = Array.isArray(input?.command) ? input.command.join(' ') : input?.command;
+  let title;
+  if (tool === 'Write') title = '创建/覆写 ' + (path || '文件');
+  else if (['Edit', 'MultiEdit', 'NotebookEdit'].includes(tool)) title = '编辑 ' + (path || '文件');
+  else if (tool === 'Bash' || /shell|exec/i.test(tool)) title = '运行 ' + (cmd || tool);
+  else if (tool === 'WebFetch') title = '抓取 ' + (input?.url ?? '');
+  else if (tool === 'WebSearch') title = '搜索 ' + (input?.query ?? '');
+  else title = tool + (cmd || path ? ' ' + (cmd || path) : '');
+  return title.length > 512 ? title.slice(0, 511) + '…' : title;
 };
 // Posture mirror of agent_pre_tool.py: 'open' abstains, 'workspace' confines
 // writes to the project, anything else falls through to the phone card below.
