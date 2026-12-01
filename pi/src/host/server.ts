@@ -3027,15 +3027,21 @@ export class PiHost {
       if (method === 'GET' && path.length === 1) {
         if (path[0] === 'identity') result = this.identity();
         if (path[0] === 'projects') result = { ...this.identity(), items: this.projects() };
-        if (path[0] === 'tasks') {
-          if ([...url.searchParams.keys()].some(k => !['limit', 'cursor'].includes(k)) || [...url.searchParams.keys()].some(k => url.searchParams.getAll(k).length > 1)) throw new Error('INVALID_QUERY');
+        if (path[0] === 'tasks' || path[0] === 'workbench-sessions') {
+          const workbench = path[0] === 'workbench-sessions';
+          const allowed = workbench ? ['limit','cursor','projectId'] : ['limit','cursor'];
+          if ([...url.searchParams.keys()].some(k => !allowed.includes(k) || url.searchParams.getAll(k).length > 1)) throw new Error('INVALID_QUERY');
+          if (workbench && req.headers['x-worker-local-store'] !== this.store.identity.storeId) throw new Error('STORE_IDENTITY_CHANGED');
+          const project = workbench ? id(url.searchParams.get('projectId')) : null;
           const limit = Number(url.searchParams.get('limit') ?? '50');
           if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new Error('INVALID_QUERY');
           const page = this.store.taskDirectory(url.searchParams.get('cursor'), limit);
-          const summary = (t: Row) => ({ taskId: t.taskId, projectId: t.projectId, engineId: t.engineId, engineVersion: t.engineVersion, state: t.state,
-            createdAt: t.createdAt, hasPendingInput: Object.values(t.inputRequests ?? {}).some((q: any) => q.state === 'PENDING' && q.generation === t.generation && q.targetCommandId === t.currentCommandId && q.nativeTurnId === t.nativeTurnId) });
-          result = { ...this.identity(), nextCursor: page.nextCursor, items: page.items.map(summary),
-            ...(!url.searchParams.has('cursor') ? { pendingTasks: [...this.live.keys()].map(key => summary(this.store.task(key))).filter(t => t.hasPendingInput) } : {}) };
+          const summary = (t: Row) => ({ taskId: t.taskId, projectId: t.projectId, engineId: t.engineId, engineVersion: t.engineVersion, state: t.state });
+          const session = (t: Row) => ({ ...summary(t), createdAt:t.createdAt,
+            title:t.publicMessages?.find((m:Row)=>m.role === 'user')?.text?.trim().split(/\r?\n/,1)[0].slice(0,96),
+            hasPendingInput:Object.values(t.inputRequests ?? {}).some((q: any) => q.state === 'PENDING' && q.generation === t.generation && q.targetCommandId === t.currentCommandId && q.nativeTurnId === t.nativeTurnId) });
+          result = { ...this.identity(), nextCursor: page.nextCursor, items: workbench ? page.items.filter(t=>t.projectId===project).map(session) : page.items.map(summary),
+            ...(workbench && !url.searchParams.has('cursor') ? { pendingTasks:[...this.live.keys()].map(key=>this.store.task(key)).filter(t=>t.projectId===project).map(session).filter(t=>t.hasPendingInput) } : {}) };
         }
         if (path[0] === 'engines') result = { ...this.identity(), items: [{ engineId: ENGINE_ID, version: PI_VERSION, executableDigest: this.engineBinding.digest, engineBindingDigest: this.engineBinding.digest, engineProvenanceKind: this.engineBinding.provenance.kind, profileId: this.profileId, executionProfile: this.executionProfile, supportsPause: true, supportsResume: true, ...this.executionAvailability(), executionPolicy: { profile: this.executionProfile, profileId: this.profileId, sandbox: this.executionProfile === RUNNER_PROFILE ? 'MODEL_NO_FORK_AND_REGISTERED_PROCESS_GROUPS' : isNoForkProfile(this.executionProfile) ? 'DENY_PROCESS_FORK' : 'UNDECLARED', osSandboxClaimed: isNoForkProfile(this.executionProfile), approvalPolicy: 'HUMAN_VIA_ASK_USER_TOOL', toolAdmission: 'NATIVE', toolAllowlist: this.executionTools, policyPresets: Object.keys(this.policyPresets()), frozen: false, semanticsNote: 'Engine-level defaults; a task freezes its policy at launch and never mutates it in-run' }, capabilities: { executionModes: ['WORKSPACE_TASK', 'CONTEXT_ONLY'], steer: true, followUp: true, stop: true, pause: true, resume: true, inputMethods: ['confirm', 'select', 'input'], environmentBinding: true, budget: true, writeScope: true, audit: true, diagnostics: true, contextPackages: true, auxiliarySessions: true, transitions: { sameEngine: true, crossEngine: false }, collaborations: { dag: true, isolatedCheckout: true, maxChildren: COLLAB_MAX_CHILDREN, maxActivePerTask: COLLAB_MAX_PER_TASK }, adoptions: { conflictCheck: true, partial: true, modes: ['ALL', 'FILES'] }, terminals: { pty: false, resize: false, maxPerTask: MAX_TERMINALS_PER_TASK, outputBuffer: TERMINAL_BUFFER, signals: ['TERM', 'KILL', 'INT'] }, mcpServers: { transport: 'stdio', exposure: 'direct', maxServers: 8, envIndirection: false }, skills: { managedProfileOnly: true, contentBinding: 'sha256' }, extensions: { managedProfileOnly: true, contentBinding: 'sha256' } } }] };
       }

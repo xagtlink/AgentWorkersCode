@@ -71,8 +71,12 @@ test('pending questions bind original generation and selection; steer has consum
     const c = await create(s.call, 'question'); const q = await wait(async () => (await s.call(`/tasks/${c.taskId}/input-requests`)).body.items[0]);
     const d = (await s.call(`/tasks/${c.taskId}`)).body;
     const answer = { requestKey: 'answer', response: { value: 'yes' }, ...guard(d) };
-    assert.equal((await s.call('/tasks')).body.items.find(t=>t.taskId===c.taskId).hasPendingInput, true);
-    assert.equal((await s.call('/tasks?limit=1')).body.pendingTasks.some(t=>t.taskId===c.taskId), true);
+    const directory = '/workbench-sessions?projectId=demo&limit=1';
+    const header = { 'X-Worker-Local-Store': s.host.store.identity.storeId };
+    assert.equal((await s.call(directory)).body.code, 'STORE_IDENTITY_CHANGED');
+    const waiting = (await s.call(directory, undefined, header)).body;
+    assert.equal(waiting.items.find(t=>t.taskId===c.taskId).hasPendingInput, true);
+    assert.equal(waiting.pendingTasks.some(t=>t.taskId===c.taskId), true);
     assert.equal((await s.call(`/tasks/${c.taskId}/input-requests/q1/responses`, { ...answer, generation: 'wrong' })).body.code, 'NATIVE_TARGET_CHANGED');
     assert.equal((await s.call(`/tasks/${c.taskId}/input-requests/q1/responses`, { ...answer, response: { value: 'invalid' } })).body.code, 'INVALID_NATIVE_RESPONSE');
     assert.equal(q.method, 'select'); assert.equal((await s.call(`/tasks/${c.taskId}/input-requests/q1/responses`, answer)).status, 202);
@@ -80,8 +84,9 @@ test('pending questions bind original generation and selection; steer has consum
     const resolved = (await s.call(`/tasks/${c.taskId}/input-requests`)).body.items.find(r=>r.inputRequestId===q.inputRequestId);
     assert.equal(resolved.state, 'ANSWERED'); assert.equal(resolved.answer, 'yes');
     assert.ok(Date.parse(resolved.createdAt) <= Date.parse(resolved.respondedAt));
-    assert.equal((await s.call('/tasks')).body.items.find(t=>t.taskId===c.taskId).hasPendingInput, false);
-    assert.deepEqual((await s.call('/tasks?limit=1')).body.pendingTasks, []);
+    const finished = (await s.call(directory, undefined, header)).body;
+    assert.equal(finished.items.find(t=>t.taskId===c.taskId).hasPendingInput, false);
+    assert.deepEqual(finished.pendingTasks, []);
     assert.equal((await s.call(`/tasks/${c.taskId}/input-requests/q1/responses`, answer)).body.requestKey, 'answer');
     assert.equal((await s.call(`/tasks/${c.taskId}/input-requests/q1/responses`, { ...answer, requestKey: 'late' })).body.code, 'NATIVE_INPUT_EXPIRED');
     let idle = (await s.call(`/tasks/${c.taskId}`)).body;
