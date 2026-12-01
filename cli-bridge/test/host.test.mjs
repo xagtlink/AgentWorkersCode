@@ -1018,7 +1018,8 @@ test('terminal escape pod: spawn, input, polled output, close', async () => {
     const dead = await h.call(`/local/v1/terminals/${id}/close`, {});
     assert.equal(dead.status, 200, dead.text);
     const inputAfterKill = await h.call(`/local/v1/terminals/${id}/input`, { data: 'x' });
-    assert.equal(inputAfterKill.status, 400, 'closed pod refuses input');
+    assert.equal(inputAfterKill.status, 409, 'closed pod refuses input');
+    assert.equal(inputAfterKill.body.code, 'TERMINAL_CLOSED');
   } finally { h.close(); }
 });
 
