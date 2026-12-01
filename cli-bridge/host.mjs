@@ -3586,10 +3586,10 @@ function currentWorkbenchTask(id) {
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
 }
 
-function workbenchRequests(t) {
+function workbenchRequests(t, includeExternal = false) {
   if (!t || t.quiescent || !live.has(t.taskId)) return [];
   return Object.values(t.inputRequests ?? {}).filter(q => q.state === 'PENDING'
-    && !(t.botExecution && q.toolReview) && q.generation === t.generation && q.targetCommandId === t.currentCommandId
+    && (includeExternal || !(t.botExecution && q.toolReview)) && q.generation === t.generation && q.targetCommandId === t.currentCommandId
     && (!q.nativeSessionId || q.nativeSessionId === t.nativeSessionId)
     && q.nativeTurnId === t.nativeTurnId && (!q.toolReview || q.toolReview.expiresAt > Date.now()));
 }
@@ -3625,7 +3625,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       for (const taskId of live.keys()) {
         const t = ledger.tasks[taskId];
         if (!t || t.projectId !== PROJECT_ID || t.engineId !== ENGINE || !validSessionID(t.nativeSessionId ?? '')
-            || !inRegisteredProject(t.cwd ?? PROJECT_DIR) || !workbenchRequests(t).length) continue;
+            || !inRegisteredProject(t.cwd ?? PROJECT_DIR) || !workbenchRequests(t, true).length) continue;
         items.push({ id: t.nativeSessionId, title: (t.instruction || '').split('\n', 1)[0].slice(0, 128),
           at: t.createdAt, engine: ENGINE, cwd: t.cwd ?? PROJECT_DIR, source: 'managed', taskId, runState: 'WAITING_INPUT' });
       }
@@ -3678,12 +3678,26 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       try { return { sessionId:id, ...await readTurnReview(file,cwd,query.get('turnId'),ENGINE) }; }
       catch (err) { fail(err.message === 'REVIEW_TOO_LARGE' ? 'REVIEW_TOO_LARGE' : 'LOCAL_SOURCE_UNAVAILABLE', 422); }
     }
-    const t = currentWorkbenchTask(id);
+    const current = currentWorkbenchTask(id);
+    const pinned = op === 'run' && method === 'GET' ? query.get('taskId') : null;
+    const t = pinned ? ledger.tasks[pinned] : current;
+    if (pinned && (!t || t.nativeSessionId !== id || t.engineId !== ENGINE || t.projectId !== PROJECT_ID
+        || !inRegisteredProject(t.cwd ?? PROJECT_DIR))) fail('SESSION_NOT_FOUND', 404);
     if (op === 'run' && method === 'GET') {
+      const pending = t && t === current ? workbenchRequests(t, true) : [];
+      const history = Object.values(t?.inputRequests ?? {}).filter(q => q.state === 'RESPONDED'
+        || q.state === 'EXPIRED' || (q.state === 'PENDING' && !pending.includes(q) && !(t.botExecution && q.toolReview)));
       return { sessionId: id, run: t ? { taskId: t.taskId, commandId: t.currentCommandId,
-        generation: t.generation, state: t.state, stop: live.has(t.taskId) && !TERMINAL.has(t.state),
-        requests: workbenchRequests(t).map(q => ({ id: q.inputRequestId, title: q.title,
+        generation: t.generation, state: t.state, stop: t === current && live.has(t.taskId) && !TERMINAL.has(t.state),
+        history: history.map(q => ({ id: q.inputRequestId, title: q.title, method: q.method, options: [],
+          generation: q.generation, commandId: q.targetCommandId, createdAt: q.createdAt,
+          state: q.state === 'RESPONDED' ? 'ANSWERED' : 'EXPIRED', respondedAt: q.respondedAt,
+          answer: typeof q.answer?.confirmed === 'boolean' ? q.answer.confirmed
+            : (q.answer?.decision ?? q.answer?.text ?? q.answer?.value)?.slice(0, 512),
+          actor: q.reviewedBy })),
+        requests: pending.map(q => ({ id: q.inputRequestId, title: q.title,
           method: q.method, options: q.options ?? [], createdAt: q.createdAt, expiresAt: q.toolReview?.expiresAt,
+          externalDecision: !!(t.botExecution && q.toolReview),
           ...(q.toolReview ? {tool:q.toolReview.tool, target:q.toolReview.target, complete:q.toolReview.complete} : {}) })) } : null };
     }
     if (op !== 'action' || method !== 'POST') fail('NOT_FOUND', 404);
@@ -4012,7 +4026,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       items.push(...visible.map(({ item, file }) => {
         const managed = item.taskId && ledger.tasks[item.taskId];
         return { ...item, ...historyModelFacts(engine, item.id, file),
-          ...(managed ? { runState: workbenchRequests(managed).length ? 'WAITING_INPUT' : managed.state } : {}) };
+          ...(managed ? { runState: workbenchRequests(managed, true).length ? 'WAITING_INPUT' : managed.state } : {}) };
       }));
       pages.push({ engine, ...(records.length > pageLimit && last ? {
         cursor: Buffer.from(JSON.stringify({ engine, q: needle, ...(shared ? { projectId } : {}), at: last.at, id: last.item.id })).toString('base64url'),

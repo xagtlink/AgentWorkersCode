@@ -1426,6 +1426,13 @@ test('phone-mode Codex execution sends the native decision to its own phone task
     const route = '/local/v1/tasks/' + task + '/input-requests';
     const question = await wait(async () => (await h.call(route)).body.items?.[0]);
     assert.equal(question.method, 'item/requestApproval');
+    const facts = await h.facts(task);
+    const workbench = '/local/v1/workbench/run/' + facts.nativeSessionId + '?engine=codex&projectId=workspace&taskId=' + task;
+    const work = (await h.call(workbench)).body.run;
+    assert.equal(work.requests.find(q => q.id === question.inputRequestId)?.externalDecision, true);
+    const desktopDecision = await h.call(workbench.replace('/run/', '/action/'), { taskId:task, commandId:facts.currentCommandId,
+      generation:facts.generation, inputId:question.inputRequestId, requestKey:'desktop-cannot-answer', kind:'respond', answer:'允许' });
+    assert.equal(desktopDecision.status, 409);
     assert.deepEqual(question.options, ['允许', '拒绝']);
     assert.equal(question.toolReview.complete, true);
     assert.equal(question.toolReview.withinWorkspace, false);
@@ -1438,6 +1445,11 @@ test('phone-mode Codex execution sends the native decision to its own phone task
     assert.equal((await h.call(route)).body.items[0].reviewedBy, 'phone');
     await h.terminal(task);
     assert.equal((await h.facts(task)).output, 'decline');
+    const receipt = (await h.call(workbench)).body.run.history.find(q => q.id === question.inputRequestId);
+    assert.equal(receipt.state,'ANSWERED');
+    assert.equal(receipt.answer,'拒绝');
+    assert.equal(receipt.actor,'phone');
+    assert.equal((await h.call(workbench.replace(facts.nativeSessionId,randomUUID()))).status,404);
     assert.ok(!h.argvLines().flat().some(arg => String(arg).includes('mcp_servers.link_bot')));
   } finally { await h.close(); }
 });
