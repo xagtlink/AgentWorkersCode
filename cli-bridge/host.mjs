@@ -1127,8 +1127,12 @@ function recordedSessionModel(file, engine) {
 
 function historyModelFacts(engine, id, file) {
   if (file) return recordedSessionModel(file, engine);
-  const model = STORES[engine]?.generationModel?.(id);
-  return validModelId(model) ? { actualModel: model } : {};
+  const store = STORES[engine];
+  const facts = store?.generationFacts ? store.generationFacts(id) : { model: store?.generationModel?.(id) };
+  if (!validModelId(facts?.model)) return {};
+  const effort = facts.effort;
+  return { actualModel: facts.model,
+    ...(typeof effort === 'string' && /^[a-z][a-z0-9_-]{0,39}$/i.test(effort) ? { actualEffort: effort } : {}) };
 }
 
 const modelSessionFile = (engine, id) => STORES[engine]
@@ -1220,6 +1224,7 @@ const loadAdapters = async () => {
         STORES[id] = {
           sessions: (o) => raw.sessions({ ...o, mine: ownSpawnedIds() }),
           transcript: (sessionId) => raw.transcript(sessionId, ownSpawnedIds()),
+          ...(raw.generationFacts ? { generationFacts: (id) => raw.generationFacts(id) } : {}),
           ...(raw.generationModel ? { generationModel: (id) => raw.generationModel(id) } : {}),
           row: (sessionId) => raw.row(sessionId, ownSpawnedIds()),
           ...(typeof raw.sessionFile === 'function' ? { sessionFile: (sessionId) => raw.sessionFile(sessionId, ownSpawnedIds()) } : {}),
@@ -4517,7 +4522,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     }
     if (method === 'GET' && rest.length === 2) {
       const model = t.nativeSessionId
-        ? recordedSessionModel(await modelSessionFile(t.engineId, t.nativeSessionId), t.engineId) : {};
+        ? historyModelFacts(t.engineId, t.nativeSessionId, await modelSessionFile(t.engineId, t.nativeSessionId)) : {};
       return { ...facts(t), ...model };
     }
     if (method === 'GET' && rest.length === 3) {

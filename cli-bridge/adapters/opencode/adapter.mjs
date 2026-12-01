@@ -193,7 +193,8 @@ export default {
     },
   },
   store: {
-    generationModel(id) {
+    generationModel(id) { return this.generationFacts(id)?.model; },
+    generationFacts(id) {
       const handle = db();
       if (!handle) return;
       try {
@@ -202,13 +203,19 @@ export default {
           if (!tableExists(handle, table)) continue;
           const role = table === 'message' ? "json_extract(data, '$.role')" : 'type';
           const row = handle.prepare(`SELECT time_created, COALESCE(json_extract(data, '$.modelID'),
-              json_extract(data, '$.model.modelID'), json_extract(data, '$.model.id'), json_extract(data, '$.model')) AS model
+              json_extract(data, '$.model.modelID'), json_extract(data, '$.model.id'), json_extract(data, '$.model')) AS model,
+              COALESCE(json_extract(data, '$.model.variant'), json_extract(data, '$.variant')) AS variant
             FROM ${table} WHERE session_id = ? AND json_valid(data) AND ${role} = 'assistant'
             AND typeof(model) = 'text' AND model != '' AND substr(model, 1, 1) != '{'
             ORDER BY time_created DESC, id DESC LIMIT 1`).get(id);
           if (row) latest.push(row);
         }
-        return latest.sort((a, b) => b.time_created - a.time_created)[0]?.model;
+        const reply = latest.sort((a, b) => b.time_created - a.time_created)[0];
+        if (!reply) return;
+        // A variant can also name a custom provider preset, unrelated to reasoning.
+        const effort = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(reply.variant)
+          ? reply.variant : undefined;
+        return { model: reply.model, effort };
       } catch { /* Store version without reply model metadata. */ }
       finally { handle.close(); }
     },
