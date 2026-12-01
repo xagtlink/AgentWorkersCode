@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 
 let input = '';
 for await (const data of process.stdin) input += data;
-const { command, argv, prompt, sessionId, model, cwd, hookStates, executionCard } = JSON.parse(input);
+const { command, argv, prompt, images = [], sessionId, model, cwd, hookStates, executionCard } = JSON.parse(input);
 const server = spawn(command, argv, { cwd, stdio: ['pipe', 'pipe', 'inherit'] });
 // The execution gets its own ordinary phone input card. Its CLI receives
 // neither a coordinator credential nor the worker's approval transport.
@@ -126,5 +126,5 @@ try {
   if (sessionId && threadId !== sessionId) throw new Error('Codex resumed a different thread');
   if (thread.approvalPolicy !== 'on-request' || thread.approvalsReviewer !== 'user' || thread.sandbox?.type !== 'workspaceWrite') throw new Error('Codex workspace approval policy unavailable');
   emit({ type: 'thread.started', thread_id: threadId });
-  await call('turn/start', { threadId, input: [{ type: 'text', text: prompt }] });
+  await call('turn/start', { threadId, input: [{ type: 'text', text: prompt }, ...images.map(path => ({type:'localImage', path}))] });
 } catch (error) { finish(error.message); }

@@ -33,7 +33,7 @@ function spawnShell(mode, cwd, size, write, finish) {
   child.on('close', code => finish(code));
   child.on('error', () => finish(null));
   if (windows) child.stdin.write('chcp 65001>nul\r\nprompt $P$G \r\n');
-  return { shell: windows ? 'cmd' : file, write: data => child.stdin.write(data), close: () => child.kill() };
+  return { shell: windows ? 'cmd' : file, write: data => child.stdin.write(data), close: () => { child.stdin.end(); child.kill(); } };
 }
 
 // node-pty 1.1's bundled Windows console can retain its output reader after

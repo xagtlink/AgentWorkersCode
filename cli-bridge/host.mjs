@@ -21,6 +21,8 @@ import { spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, readdirSync, lstatSync, realpathSync, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync, statSync, createReadStream } from 'node:fs';
 import { join, resolve, relative, isAbsolute, sep, dirname, basename } from 'node:path';
+import { nativeImages } from './adapters/workbench-images.mjs';
+import { workbenchExtensions } from './adapters/workbench-extensions.mjs';
 import { readTurnReview } from './adapters/turn-review.mjs';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
@@ -388,6 +390,7 @@ const friendlyCliError = (text) => {
 const executionToolHook = () => ({ command: [process.execPath, mcpFilesEntry(), '--bot-tool-hook'].map(quoteHookArg).join(' '),
   events: ['PreToolUse'], timeout: 300 });
 
+const executionPolicy = task => task?.botExecution === true || task?.workbenchPolicy === true;
 const botClaudePermissions = (task, files) => {
   if (task.accessMode === 'open') return ['--dangerously-skip-permissions'];
   if (!files.length) fail('BOT_APPROVAL_RUNTIME_UNAVAILABLE', 409);
@@ -404,7 +407,7 @@ const ENGINES = {
       // Session injection: our settings payload rides --settings; nothing is
       // written to ~/.claude/settings.json from here (it is also the file
       // other tools import — a global entry there leaks into their sessions).
-      const inj = !task?.botExecution && sessionHook('claude');
+      const inj = !executionPolicy(task) && sessionHook('claude');
       const injFile = inj && hookPayloadFile('claude', inj);
       // Protocol channel routes approval + AskUserQuestion through the vendor
       // prompt tool on our files MCP — the permission layer must stay live so
@@ -412,7 +415,7 @@ const ENGINES = {
       // only works when the files MCP actually rides this turn; without it the
       // prompt tool is unreachable and we keep the bypass posture.
       const mcp = filesMcpArgv(task);
-      const protocol = !task?.botExecution && approvalChannel('claude') === 'protocol' && mcp.length > 0;
+      const protocol = !executionPolicy(task) && approvalChannel('claude') === 'protocol' && mcp.length > 0;
       const model = task?.model ?? (task?.sharedSession && sessionId ? undefined : MODEL);
       return [
         '-p', instruction, '--output-format', 'stream-json', '--verbose',
@@ -420,7 +423,7 @@ const ENGINES = {
         // in place so the phone sees text arriving between polls.
         '--include-partial-messages',
         ...(injFile ? ['--settings', injFile] : []),
-        ...(task?.botExecution ? botClaudePermissions(task, mcp) : protocol
+        ...(executionPolicy(task) ? botClaudePermissions(task, mcp) : protocol
           ? ['--permission-prompt-tool', 'mcp__files__permission_prompt']
           : [
             ...(SKIP === 'off' ? [] : ['--dangerously-skip-permissions']),
@@ -1603,7 +1606,7 @@ const SPAWN_CTX = {
     entry: () => mcpFilesEntry(),
     node: () => process.execPath,
     env: (taskId) => ({
-      ...(ledger.tasks[taskId]?.botExecution ? { PAC_BOT_EXECUTION: '1',
+      ...(executionPolicy(ledger.tasks[taskId]) ? { PAC_BOT_EXECUTION: '1',
         PAC_ACCESS_MODE: ledger.tasks[taskId].accessMode ?? 'workspace', PAC_WORKSPACE_ROOT: spawnCwd(ledger.tasks[taskId]) } : {}),
       PAC_BRIDGE_PORT: String(PORT), PAC_TASK_ID: taskId,
       PAC_STORE_ID: ledger.storeId, PAC_FILES_KEY_FILE: FILES_KEY_FILE,
@@ -1869,8 +1872,8 @@ const childEnv = (t) => {
   const m = t?.accessMode;
   return m === 'workspace' || m === 'phone' || m === 'open'
     ? { ...CHILD_ENV, AGENT_LINK_MODE: m,
-        ...(t.botExecution && m === 'phone' ? SPAWN_CTX.files.env(t.taskId) : {}),
-        ...(t.botExecution && m !== 'open' && ['claude','claude-desktop'].includes(ENGINE) ? { AGENT_LINK_NATIVE_PROMPT: '1' } : {}) } : CHILD_ENV;
+        ...(executionPolicy(t) && m === 'phone' ? SPAWN_CTX.files.env(t.taskId) : {}),
+        ...(executionPolicy(t) && m !== 'open' && ['claude','claude-desktop'].includes(ENGINE) ? { AGENT_LINK_NATIVE_PROMPT: '1' } : {}) } : CHILD_ENV;
 };
 // A task/adopted session's recorded cwd may have been deleted since — spawn
 // with a missing cwd fails ENOENT and looks like "engine unavailable".
@@ -1917,7 +1920,7 @@ const adoptContext = (t, content) => {
     + `The user's next instruction: ${content}`;
 };
 
-const dispatch = (t, instruction, requestKey, displayText) => {
+const dispatch = (t, instruction, requestKey, displayText, materials = []) => {
   // Capture changes during this execution. Keep the prior sealed files
   // readable while a follow-up is running.
   if (!t.cwd || t.cwd === PROJECT_DIR) {
@@ -1925,16 +1928,28 @@ const dispatch = (t, instruction, requestKey, displayText) => {
   }
   t.imageHarvestAfterMs = Date.now();
   const prompt = t.botMcp && !t.nativeSessionId ? t.botMcp.instructions + '\n\n' + instruction : instruction;
-  const executionApproval = t.botExecution && ['codex', 'codex-desktop'].includes(ENGINE) && t.accessMode !== 'open';
+  const executionApproval = executionPolicy(t) && ['codex', 'codex-desktop'].includes(ENGINE) && t.accessMode !== 'open';
   const phoneBot = (t.botMcp && t.accessMode !== 'open') || executionApproval;
   const cwd = t.botMcp ? t.cwd ?? PROJECT_DIR : spawnCwd(t);
+  const images = t.workbenchPolicy && materials.length ? nativeImages(ENGINE, materials) : [];
+  const claudeInput = ENGINE === 'claude' && images.length > 0;
   const argv = phoneBot ? [join(dirname(fileURLToPath(import.meta.url)), 'adapters', 'codex', 'bot-turn.mjs')]
     : [...resolved.pre, ...engine.argv(prompt, t.nativeSessionId, t, SPAWN_CTX)];
+  if (claudeInput) {
+    const print = argv.indexOf('-p', resolved.pre.length);
+    argv.splice(print + 1, 1, '--input-format', 'stream-json');
+  } else if (!phoneBot && ENGINE === 'codex') {
+    for (const image of images) argv.push('--image', image);
+  }
   const child = spawn(phoneBot ? process.execPath : resolved.cmd, argv, {
     cwd,
     env: { ...childEnv(t), ...(t.botMcp ? { XAGT_BOT_TOKEN: t.botMcp.token, AGENT_LINK_BOT_GATEWAY: t.botMcp.origin } : {}) },
-    stdio: [phoneBot ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    stdio: [phoneBot || claudeInput ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
+  if (claudeInput) {
+    child.stdin.on('error', () => {});
+    child.stdin.end(JSON.stringify({type:'user', message:{role:'user', content:[{type:'text', text:prompt}, ...images]}}) + '\n');
+  }
   if (phoneBot) {
     child.stdin.on('error', () => {}); // close/error is handled with the other spawn failures below
     const cli = ENGINE === 'codex-desktop' ? resolveBin(engine.nativeCli) : resolved;
@@ -1944,7 +1959,7 @@ const dispatch = (t, instruction, requestKey, displayText) => {
         codexHooksToml(t.botMcp ? botWorkspaceHook(t.botMcp) : executionToolHook())] : []),
       ...filesMcpArgv(t), ...botMcpArgv(t), ...(t.effort ? ['-c', 'model_reasoning_effort=' + JSON.stringify(t.effort)] : [])],
       ...(executionApproval ? { executionCard: { module: mcpFilesEntry(), env: SPAWN_CTX.files.env(t.taskId) } } : {}),
-      cwd, prompt, hookStates: botGlobalHookStates(), sessionId: t.nativeSessionId, model: t.model ?? (MODEL || cliConfiguredModel() || CODEX_DEFAULT_MODEL) }));
+      cwd, prompt, images, hookStates: botGlobalHookStates(), sessionId: t.nativeSessionId, model: t.model ?? (MODEL || cliConfiguredModel() || CODEX_DEFAULT_MODEL) }));
   }
   live.set(t.taskId, child);
   t.state = 'RUNNING';
@@ -2891,7 +2906,7 @@ const filesMcpArgv = (t) => {
     // The prompt lane enforces the launch-picked posture itself — AGENT_LINK_MODE
     // only reaches hook-channel children, the MCP server needs its own copy.
     PAC_ACCESS_MODE: t?.accessMode ?? '',
-    ...(t.botExecution ? { PAC_BOT_EXECUTION: '1' } : {}),
+    ...(executionPolicy(t) ? { PAC_BOT_EXECUTION: '1' } : {}),
     PAC_WORKSPACE_ROOT: spawnCwd(t),
   };
   if (ENGINE === 'codex' || (ENGINE === 'codex-desktop' && t.botExecution)) {
@@ -3566,7 +3581,7 @@ function currentWorkbenchTask(id) {
 function workbenchRequests(t) {
   if (!t || t.quiescent || !live.has(t.taskId)) return [];
   return Object.values(t.inputRequests ?? {}).filter(q => q.state === 'PENDING'
-    && q.generation === t.generation && q.targetCommandId === t.currentCommandId
+    && !(t.botExecution && q.toolReview) && q.generation === t.generation && q.targetCommandId === t.currentCommandId
     && (!q.nativeSessionId || q.nativeSessionId === t.nativeSessionId)
     && q.nativeTurnId === t.nativeTurnId && (!q.toolReview || q.toolReview.expiresAt > Date.now()));
 }
@@ -3590,7 +3605,12 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     if (query.get('engine') !== ENGINE || query.get('projectId') !== PROJECT_ID) fail('LOCAL_BINDING_MISMATCH', 409);
     if (method === 'GET' && path === 'workbench/capabilities') {
       return { sharedSessions: sharedSessionsSupported, models: engine && sharedSessionsSupported ? modelCatalog() : [],
+        policyModes: ['codex','claude'].includes(ENGINE) ? ['workspace','phone','open'] : [],
+        materials: !!engine && sharedSessionsSupported, extensions: ['codex','claude'].includes(ENGINE),
         controls: !!engine && sharedSessionsSupported, review: ['codex','claude'].includes(ENGINE), attention: true };
+    }
+    if (method === 'GET' && path === 'workbench/extensions' && ['codex','claude'].includes(ENGINE)) {
+      return workbenchExtensions(ENGINE, PROJECT_DIR, homedir());
     }
     if (method === 'GET' && path === 'workbench/attention') {
       const items = [];
@@ -4190,6 +4210,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     // Opt-out only: default (absent) attaches the files MCP where the
     // engine carries it. An explicit true is meaningless — the lane is
     // either available or not, never forceable.
+    if (body.workbenchPolicy !== undefined && (body.workbenchPolicy !== true || !['codex','claude'].includes(ENGINE)
+        || !['workspace','phone','open'].includes(body.accessMode) || body.phoneTools === false && body.accessMode !== 'open')) fail('WORKBENCH_POLICY_UNAVAILABLE', 409);
     if (body.phoneTools !== undefined && body.phoneTools !== false) fail('INVALID_REQUEST', 400);
     // Sessions may pin a working directory other than the bridge project —
     // a user with several workspaces picks where the session lives (the
@@ -4293,7 +4315,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     }
     if (botMcp && body.cwd !== undefined && (!inRegisteredProject(body.cwd) || !projects().includes(body.cwd))) fail('BOT_TARGET_OUT_OF_SCOPE', 403);
     const launchSelection = { ...(botMcp ? { bot: hashBytes(botMcp.token) } : {}),
-      ...(body.botExecution === true ? { botExecution: true } : {}), i: body.instruction, p: body.projectId, e: body.engineId, m: body.model, f: body.effort,
+      ...(body.botExecution === true ? { botExecution: true } : {}), ...(body.workbenchPolicy === true ? { workbenchPolicy:true } : {}), i: body.instruction, p: body.projectId, e: body.engineId, m: body.model, f: body.effort,
       ...(body.accessMode !== undefined ? { am: body.accessMode } : {}),
       ...(body.phoneTools === false ? { pt: false } : {}),
       ...(sharedSession ? { sharedSession: true } : {}),
@@ -4312,6 +4334,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     // CLI owns the turn itself, so its writer lock is not a conflict.
     const resumeId = adoption?.from === ENGINE && !forkHandoff ? adoptId : null;
     const tuiTarget = resumeId ? managedTui(resumeId) : null;
+    if (tuiTarget && body.workbenchPolicy) fail('ACCESS_POLICY_REQUIRES_IDLE', 409);
     if (sharedSession && tuiTarget && (body.model !== undefined || body.effort !== undefined)) {
       fail('MODEL_OVERRIDE_REQUIRES_IDLE', 409);
     }
@@ -4387,7 +4410,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
           ? { accessMode: ledger.sessionModes[adoptId] } : {}),
       ...(body.phoneTools === false ? { phoneTools: false } : {}),
       ...(botMcp ? { botMcp } : {}),
-      ...(body.botExecution === true ? { botExecution: true } : {}),
+      ...(body.botExecution === true ? { botExecution: true } : {}), ...(body.workbenchPolicy === true ? { workbenchPolicy:true } : {}),
       baseline: [...inventory()].map(([p, v]) => ({ p, s: v.s, m: v.m })),
     };
     ledger.tasks[t.taskId] = t;
@@ -4431,7 +4454,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         ? `The user attached ${mats.length} file(s) to this message, staged locally — `
           + `open them with your file tools:\n${mats.map((u) => `- ${u.name} (${u.mediaType}, ${u.sizeBytes} bytes): ${u.path}`).join('\n')}\n\n${launched}`
         : launched);
-      dispatch(t, spawned, body.requestKey, spawned !== body.instruction ? body.instruction : undefined);
+      dispatch(t, spawned, body.requestKey, spawned !== body.instruction ? body.instruction : undefined, mats);
     }
     return { ...receipt(ledger.requests[body.requestKey]), taskId: t.taskId, engineId: ENGINE, engineVersion, state: 'ACCEPTED' };
   }
@@ -4652,7 +4675,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
               || u.materialRef !== ref || !existsSync(u.path)) {
             fail('MATERIAL_UPLOAD_UNCONFIRMED', 409);
           }
-          if (u.target?.taskId && u.target.taskId !== t.taskId) fail('MATERIAL_SCOPE_MISMATCH', 409);
+          if ((u.target?.taskId && u.target.taskId !== t.taskId) || (u.target?.projectId && u.target.projectId !== t.projectId) || (u.target?.engineId && u.target.engineId !== ENGINE)) fail('MATERIAL_SCOPE_MISMATCH', 409);
           mats.push(u);
         }
       }
@@ -4672,6 +4695,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       }
       if (live.has(t.taskId)) fail('TASK_BUSY', 409);
       const msgTui = t.nativeSessionId ? managedTui(t.nativeSessionId) : null;
+      if (msgTui && t.workbenchPolicy) fail('ACCESS_POLICY_REQUIRES_IDLE', 409);
       if (body.requireRoundReceipt === true && t.nativeSessionId && (msgTui
           || (ENGINE === 'codex' && externalSessionOwner(t.nativeSessionId, t.cwd ?? PROJECT_DIR)))) {
         fail('TASK_BUSY', 409);
@@ -4718,7 +4742,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       }
       spawned = withToolNote(t, spawned);
       save();
-      dispatch(t, spawned, body.requestKey, spawned !== body.content ? body.content : undefined);
+      dispatch(t, spawned, body.requestKey, spawned !== body.content ? body.content : undefined, mats);
       return receipt(ledger.requests[body.requestKey]);
     }
     // Side Q&A: ask about this task WITHOUT touching its session. A fresh
@@ -4845,7 +4869,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         delete t.inputRequests[drop.inputRequestId];
       }
       let toolReview;
-      if (t.botExecution && m === 'item/requestApproval' && body.toolRequest
+      if (executionPolicy(t) && m === 'item/requestApproval' && body.toolRequest
           && options.length === 2 && options[0] === '允许' && options[1] === '拒绝') {
         const { tool, target } = body.toolRequest;
         if (typeof tool !== 'string' || !tool || tool.length > 128 || typeof target !== 'string') fail('INVALID_REQUEST', 400);

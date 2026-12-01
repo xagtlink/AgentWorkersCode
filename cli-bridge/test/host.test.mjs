@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { createServer } from 'node:net';
 import { createServer as createHttpServer } from 'node:http';
@@ -88,6 +88,32 @@ async function serve(env = {}, executableOverride = null, engine = 'claude') {
   };
   return h;
 }
+
+test('workbench uploads a real image, starts a scoped Codex turn and sends the image to the app server', async () => {
+  const h = await serve({}, null, 'codex');
+  try {
+    const botRpcLog=join(h.state,'requests.jsonl');h.setConf({codex:true,botRpcLog});
+    const caps=await h.call('/local/v1/workbench/capabilities?engine=codex&projectId=workspace');
+    assert.deepEqual(caps.body.policyModes,['workspace','phone','open']);
+    const bytes=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQMHAAAAEEAJGibWOuAAAAAElFTkSuQmCC','base64');
+    const sha256=createHash('sha256').update(bytes).digest('hex');
+    const route='/local/v1/material-uploads',uploadKey=randomUUID();
+    const upload=await h.call(route,{uploadKey,name:'图.png',sha256,sizeBytes:bytes.length,mediaType:'image/png',target:{engineId:'codex',projectId:'workspace'}});
+    assert.equal(upload.status,200,upload.text);
+    const chunk=await h.call(route+'/'+uploadKey+'/chunks/0',{dataBase64:bytes.toString('base64'),chunkDigest:sha256});assert.equal(chunk.status,200,chunk.text);
+    const seal=await h.call(route+'/'+uploadKey+'/seal',{sha256});assert.equal(seal.status,200,seal.text);
+    const picked=caps.body.models.find(m=>m.efforts?.length) ?? caps.body.models[0];
+    const res=await h.launch('描述图片',{workbenchPolicy:true,accessMode:'workspace',model:picked.modelRef,
+      ...(picked.efforts?.length?{effort:picked.efforts[0]}:{}),materials:[{materialRef:seal.body.materialRef,sha256}]});
+    assert.equal(res.status,200,res.text);
+    await h.quiescent(res.body.taskId);
+    const calls=readFileSync(botRpcLog,'utf8').trim().split('\n').map(line=>JSON.parse(line));
+    const thread=calls.find(m=>m.method==='thread/start').params;
+    assert.equal(thread.model,picked.modelRef);assert.equal(thread.sandbox,'workspace-write');
+    const image=calls.find(m=>m.method==='turn/start').params.input.find(i=>i.type==='localImage');
+    assert.deepEqual(readFileSync(image.path),bytes);
+  } finally {h.close()}
+});
 
 test('workspace mentions search the registered session cwd and return bounded names only', async () => {
   const h = await serve();
