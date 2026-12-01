@@ -21,6 +21,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, readdirSync, lstatSync, realpathSync, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync, statSync, createReadStream } from 'node:fs';
 import { join, resolve, relative, isAbsolute, sep, dirname, basename } from 'node:path';
+import { readTurnReview } from './adapters/turn-review.mjs';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -3537,7 +3538,21 @@ async function workspaceFileSearch(project, query) {
 
 // ---- HTTP ---------------------------------------------------------------------
 
-const routes = async (method, seg, taskId, body, query, req) => {
+function currentWorkbenchTask(id) {
+  return liveTaskForSession(id) ?? Object.values(ledger.tasks)
+    .filter(t => t.nativeSessionId === id && t.engineId === ENGINE && t.projectId === PROJECT_ID)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+}
+
+function workbenchRequests(t) {
+  if (!t || t.quiescent || !live.has(t.taskId)) return [];
+  return Object.values(t.inputRequests ?? {}).filter(q => q.state === 'PENDING'
+    && q.generation === t.generation && q.targetCommandId === t.currentCommandId
+    && (!q.nativeSessionId || q.nativeSessionId === t.nativeSessionId)
+    && q.nativeTurnId === t.nativeTurnId && (!q.toolReview || q.toolReview.expiresAt > Date.now()));
+}
+
+const routes = async (method, seg, taskId, body, query, req, desktopResponse = false) => {
   // /local/v1/* and /worker-host/v1/* both arrive with the full path segments.
   if (seg[0] === 'worker-host' && seg[1] === 'v1') {
     if (method === 'GET' && seg[2] === 'manifest') return identity();
@@ -3552,6 +3567,53 @@ const routes = async (method, seg, taskId, body, query, req) => {
   }
   if (method !== 'GET' && currentUpdateReservation()) fail('UPDATE_RESERVED', 409);
   if (method === 'GET' && rest[0] === 'identity') return identity();
+  if (rest[0] === 'workbench') {
+    if (query.get('engine') !== ENGINE || query.get('projectId') !== PROJECT_ID) fail('LOCAL_BINDING_MISMATCH', 409);
+    if (method === 'GET' && path === 'workbench/capabilities') {
+      return { sharedSessions: sharedSessionsSupported, models: engine && sharedSessionsSupported ? modelCatalog() : [],
+        controls: !!engine && sharedSessionsSupported, review: ENGINE === 'codex' };
+    }
+    const [, op, id] = rest;
+    if (!sharedSessionsSupported || rest.length !== 3 || !validSessionID(id)) fail('INVALID_REQUEST', 400);
+    if (op === 'review' && method === 'GET' && ENGINE === 'codex') {
+      const root = SESSION_ROOTS[ENGINE]?.();
+      const file = root && historyFiles(ENGINE, root).find(f => sessionID(f) === id && lstatSync(f, {throwIfNoEntry:false})?.isFile());
+      const head = file && await sessionHead(file);
+      const cwd = head && !fileClaimedBy(ENGINE, head) && sessionCwd(file, head);
+      if (!cwd || !inRegisteredProject(cwd)) fail('SESSION_NOT_FOUND', 404);
+      try { return { sessionId:id, ...await readTurnReview(file,cwd,query.get('turnId')) }; }
+      catch (err) { fail(err.message === 'REVIEW_TOO_LARGE' ? 'REVIEW_TOO_LARGE' : 'LOCAL_SOURCE_UNAVAILABLE', 422); }
+    }
+    const t = currentWorkbenchTask(id);
+    if (op === 'run' && method === 'GET') {
+      return { sessionId: id, run: t ? { taskId: t.taskId, commandId: t.currentCommandId,
+        generation: t.generation, state: t.state, stop: live.has(t.taskId) && !TERMINAL.has(t.state),
+        requests: workbenchRequests(t).map(q => ({ id: q.inputRequestId, title: q.title,
+          method: q.method, options: q.options ?? [], createdAt: q.createdAt, expiresAt: q.toolReview?.expiresAt,
+          ...(q.toolReview ? {tool:q.toolReview.tool, target:q.toolReview.target, complete:q.toolReview.complete} : {}) })) } : null };
+    }
+    if (op !== 'action' || method !== 'POST') fail('NOT_FOUND', 404);
+    if (!body || typeof body.requestKey !== 'string' || !/^[\w.-]{1,128}$/.test(body.requestKey)
+        || !['stop','respond'].includes(body.kind)) fail('INVALID_REQUEST', 400);
+    if (!t || t.projectId !== PROJECT_ID || t.engineId !== ENGINE || t.taskId !== body.taskId
+        || body.commandId !== t.currentCommandId || body.generation !== t.generation) fail('NATIVE_TARGET_CHANGED', 409);
+    const base = ['local','v1','tasks',t.taskId];
+    const prior = ledger.requests[body.requestKey];
+    if (body.kind === 'stop') {
+      if (!prior && (!live.has(t.taskId) || TERMINAL.has(t.state))) fail('NATIVE_TARGET_CHANGED', 409);
+      return routes('POST', [...base, 'commands'], null, { intent: 'STOP', requestKey: body.requestKey }, query, req);
+    }
+    const q = t.inputRequests?.[body.inputId];
+    if (!q || (!prior && !workbenchRequests(t).includes(q))) fail('NATIVE_INPUT_EXPIRED', 409);
+    const value = body.answer;
+    if (typeof value !== 'string' || !value.trim() || value.length > 4096
+        || (q.method === 'confirm' && !['yes','no'].includes(value))
+        || (q.options?.length && !q.options.includes(value))) fail('INVALID_REQUEST', 400);
+    const response = q.method === 'confirm' ? { confirmed: value === 'yes' }
+      : q.method === 'item/requestApproval' ? { decision: value } : { text: value };
+    return routes('POST', [...base, 'input-requests', q.inputRequestId, 'responses'], null,
+      { requestKey: body.requestKey, response }, query, req, true);
+  }
   if (method === 'GET' && rest[0] === 'projects' && rest.length === 3 && rest[2] === 'file-search') {
     return workspaceFileSearch(rest[1], query);
   }
@@ -3835,7 +3897,11 @@ const routes = async (method, seg, taskId, body, query, req) => {
       }
       const visible = records.slice(0, pageLimit);
       const last = visible.at(-1);
-      items.push(...visible.map(({ item, file }) => ({ ...item, ...historyModelFacts(engine, item.id, file) })));
+      items.push(...visible.map(({ item, file }) => {
+        const managed = item.taskId && ledger.tasks[item.taskId];
+        return { ...item, ...historyModelFacts(engine, item.id, file),
+          ...(managed ? { runState: workbenchRequests(managed).length ? 'WAITING_INPUT' : managed.state } : {}) };
+      }));
       pages.push({ engine, ...(records.length > pageLimit && last ? {
         cursor: Buffer.from(JSON.stringify({ engine, q: needle, ...(shared ? { projectId } : {}), at: last.at, id: last.item.id })).toString('base64url'),
       } : {}) });
@@ -4201,9 +4267,12 @@ const routes = async (method, seg, taskId, body, query, req) => {
     if (sharedSession && tuiTarget && (body.model !== undefined || body.effort !== undefined)) {
       fail('MODEL_OVERRIDE_REQUIRES_IDLE', 409);
     }
-    const chosenModel = sharedSession && resumeId
-      ? ENGINE === 'codex-desktop' ? undefined : body.model ?? recordedSessionModel(originalFile, ENGINE).actualModel
-      : body.model;
+    const previousModel = sharedSession && resumeId && !tuiTarget ? recordedSessionModel(originalFile, ENGINE) : {};
+    const chosenModel = sharedSession && resumeId && ENGINE === 'codex-desktop' ? undefined : body.model ?? previousModel.actualModel;
+    // An idle Codex resume launches another process. Carry the recorded effort
+    // across that boundary when the caller keeps the same model.
+    const chosenEffort = body.effort ?? (ENGINE === 'codex' && chosenModel === previousModel.actualModel
+      ? previousModel.actualEffort : undefined);
     if (adoptId && !forkHandoff && (Object.values(ledger.tasks).some(t => t.nativeSessionId === adoptId
         && (live.has(t.taskId) || t.quiescent !== true))
         // Codex CLI resume needs its own writer lock. The Desktop adapter
@@ -4261,7 +4330,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
       ...(body.cwd ? { cwd: resolve(body.cwd) } : {}),
       ...(adoption ? { adoption, ...(adoption.cwd ? { cwd: adoption.cwd } : {}) } : {}),
       ...(chosenModel !== undefined ? { model: chosenModel } : {}),
-      ...(body.effort !== undefined ? { effort: body.effort } : {}),
+      ...(chosenEffort !== undefined ? { effort: chosenEffort } : {}),
       // Posture is a session-level pick: an explicit launch choice wins and is
       // remembered; a bare follow-up inherits the session's last pick so it
       // doesn't silently fall back to phone-carding.
@@ -4795,6 +4864,7 @@ const routes = async (method, seg, taskId, body, query, req) => {
         q.reviewedBy = body.botReview?.actor ?? 'phone';
         q.reviewReason = String(body.botReview?.reason ?? '').slice(0, 400);
       }
+      if (desktopResponse) q.reviewedBy = 'desktop';
       q.state = 'RESPONDED';
       q.answer = typeof r.confirmed === 'boolean' ? { confirmed: r.confirmed }
         : typeof r.decision === 'string' ? { decision: r.decision }
