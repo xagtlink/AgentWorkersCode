@@ -71,10 +71,15 @@ test('pending questions bind original generation and selection; steer has consum
     const c = await create(s.call, 'question'); const q = await wait(async () => (await s.call(`/tasks/${c.taskId}/input-requests`)).body.items[0]);
     const d = (await s.call(`/tasks/${c.taskId}`)).body;
     const answer = { requestKey: 'answer', response: { value: 'yes' }, ...guard(d) };
+    assert.equal((await s.call('/tasks')).body.items.find(t=>t.taskId===c.taskId).hasPendingInput, true);
     assert.equal((await s.call(`/tasks/${c.taskId}/input-requests/q1/responses`, { ...answer, generation: 'wrong' })).body.code, 'NATIVE_TARGET_CHANGED');
     assert.equal((await s.call(`/tasks/${c.taskId}/input-requests/q1/responses`, { ...answer, response: { value: 'invalid' } })).body.code, 'INVALID_NATIVE_RESPONSE');
     assert.equal(q.method, 'select'); assert.equal((await s.call(`/tasks/${c.taskId}/input-requests/q1/responses`, answer)).status, 202);
     await wait(async () => (await s.call(`/tasks/${c.taskId}`)).body.state === 'SUCCEEDED');
+    const resolved = (await s.call(`/tasks/${c.taskId}/input-requests`)).body.items.find(r=>r.inputRequestId===q.inputRequestId);
+    assert.equal(resolved.state, 'ANSWERED'); assert.equal(resolved.answer, 'yes');
+    assert.ok(Date.parse(resolved.createdAt) <= Date.parse(resolved.respondedAt));
+    assert.equal((await s.call('/tasks')).body.items.find(t=>t.taskId===c.taskId).hasPendingInput, false);
     assert.equal((await s.call(`/tasks/${c.taskId}/input-requests/q1/responses`, answer)).body.requestKey, 'answer');
     assert.equal((await s.call(`/tasks/${c.taskId}/input-requests/q1/responses`, { ...answer, requestKey: 'late' })).body.code, 'NATIVE_INPUT_EXPIRED');
     let idle = (await s.call(`/tasks/${c.taskId}`)).body;
