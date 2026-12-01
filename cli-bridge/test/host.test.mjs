@@ -3,6 +3,8 @@
 // network beyond loopback, no real agent, no user project writes.
 //
 // Run: node --test cli-bridge/test/host.test.mjs
+// To check a packaged build, set PACKAGED_BOT_WORKER to its cli-bridge.mjs path
+// and use --test-name-pattern='Codex reports an inaccessible model'.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, readFileSync, readdirSync, chmodSync, copyFileSync } from 'node:fs';
@@ -16,7 +18,7 @@ import { createServer } from 'node:net';
 import { createServer as createHttpServer } from 'node:http';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
-const HOST = join(ROOT, '..', 'host.mjs');
+const HOST = process.env.PACKAGED_BOT_WORKER ?? join(ROOT, '..', 'host.mjs');
 const FIXTURE = join(ROOT, 'fixture-cli.js');
 const FIXTURE_CMD = join(ROOT, 'fixture.cmd');
 const TOKEN = 'cli-bridge-test-token-0123456789abcdef';
