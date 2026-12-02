@@ -386,7 +386,7 @@ export class PiHost {
   }
   private replay(body: Row) { const previous = this.store.operation(id(body.requestKey)); if (previous && previous.bodyDigest !== digest(body)) throw new Error('IDEMPOTENCY_CONFLICT'); return previous; }
   create(body: Row) {
-    exact(body, ['requestKey', 'projectId', 'engineId', 'optionsRevision', 'instruction', 'budget', 'writeScope', 'environment', 'mcpServers', 'skills', 'extensions', 'executionMode', 'policyPresetId', 'deadlineMs', 'model', 'effort', 'context']); const prior = this.replay(body); if (prior) return prior;
+    exact(body, ['requestKey', 'projectId', 'engineId', 'optionsRevision', 'instruction', 'budget', 'writeScope', 'environment', 'mcpServers', 'skills', 'extensions', 'executionMode', 'policyPresetId', 'deadlineMs', 'model', 'effort', 'context', ...(process.env.SAGE_PI_CLOUD_DEV === '1' ? ['cloudDevOperation'] : [])]); const prior = this.replay(body); if (prior) return prior;
     const mode = body.executionMode ?? 'WORKSPACE_TASK';
     if (!['WORKSPACE_TASK', 'CONTEXT_ONLY'].includes(mode)) throw new Error('EXECUTION_MODE_UNSUPPORTED');
     if (mode === 'CONTEXT_ONLY' && ['writeScope','environment','mcpServers','skills','extensions','policyPresetId'].some(k => body[k] !== undefined)) throw new Error('CONTEXT_ONLY_RESOURCE_DENIED');
@@ -426,7 +426,10 @@ export class PiHost {
       if (filesSpec) taskMcpServers.push(filesSpec);
     }
     const task: Row = { taskId, executionMode: mode, engineId: ENGINE_ID, engineVersion: PI_VERSION, projectId: body.projectId, baseCommit: checked.headRevision, profileId: this.profileId, executionProfile: this.executionProfile, workspace: join(this.store.directory, 'workspaces', taskId), sessionDir: join(this.store.directory, 'sessions', taskId), goal: body.instruction, modelBinding: model, configuredModel: model.name, configuredProvider: 'worker-model', generation: randomUUID(), nativeSessionId: null, nativeTurnId: null, segmentId: randomUUID(), currentCommandId: body.requestKey, ownerEpoch: '1', launchState: queued ? 'QUEUED' : 'PREPARING', state: queued ? 'QUEUED' : 'PREPARING', quiescent: queued, createdAt: now(), deadlineMs: effectiveDeadlineMs, deadlineEpochMillis: String(Date.now() + effectiveDeadlineMs), turns: {}, inputRequests: {}, publicMessages: [], output: '', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, usageLedger: [], budget, writeScope, environment, mcpServers: taskMcpServers, declaredSkills: skills, declaredExtensions: extensions, bootId: this.bootId };
-    if (process.env.SAGE_PI_CLOUD_DEV === '1') task.cloudDevOperation = body.requestKey;
+    if (process.env.SAGE_PI_CLOUD_DEV === '1') {
+      const operation = body.cloudDevOperation ?? body.requestKey;
+      task.cloudDevOperation = typeof operation === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(operation) ? operation : '';
+    }
     if (checked.policyPreset) {
       task.policyPreset = { presetId: checked.policyPreset.presetId, revision: checked.policyPreset.revision, effectiveRange: checked.policyPreset.effectiveRange, frozenAt: now() };
       if (Array.isArray(checked.policyPreset.frozenParameters?.toolAllowlist)) task.toolAllowlist = checked.policyPreset.frozenParameters.toolAllowlist;
