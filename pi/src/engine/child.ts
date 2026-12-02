@@ -1,6 +1,7 @@
 import { createAgentSession, createEventBus, createExtensionRuntime, createMcpExtension, createSyntheticSourceInfo, loadSkillsFromDir, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type Extension, type ResourceLoader } from '@earendil-works/pi-coding-agent';
 import { InMemoryCredentialStore, InMemoryModelsStore } from '@earendil-works/pi-ai';
 import { Type } from 'typebox';
+import { cloudFileAllowed } from './cloud-files.js';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -126,6 +127,13 @@ process.on('SIGTERM', () => { void stop(); });
 
 async function init(config: any) {
   if (config.executionMode === 'CONTEXT_ONLY' && ['macCapabilities','mcpServers','extensions'].some(k => (config[k] ?? []).length)) throw new Error('CONTEXT_ONLY_RESOURCE_DENIED');
+  const cloudFiles = typeof config.cloudDevOperation === 'string';
+  if (cloudFiles) {
+    config.macCapabilities = [];
+    config.extensions = [];
+    config.mcpServers = [];
+    config.toolAllowlist = ['read', 'edit', 'write'];
+  }
   const credentials = new InMemoryCredentialStore();
   const modelRuntime = await ModelRuntime.create({ credentials, modelsStore: new InMemoryModelsStore(), modelsPath: null, refreshOnCreate: false, allowModelNetwork: false });
   // Every catalog entry is registered up front so prompt/steer commands can
@@ -170,6 +178,9 @@ async function init(config: any) {
       // fabricate a tool error into model context and corrupt its plan.
       ['tool_call', [async (event: any, ctx: any) => {
         if (gate.closed) await gateHold('TOOL_ADMISSION', event?.toolCallId);
+        if (cloudFiles && !cloudFileAllowed(config.workspace, config.cloudDevOperation, event.toolName, event.input?.path)) {
+          return { block: true, reason: 'Use a regular file under jobs/' + config.cloudDevOperation + '/. Tests run in the cloud verifier.' };
+        }
         if (!config.checkBudget && !config.checkWriteScope) return undefined;
         const verdict = await hostCheck('TOOL_ADMISSION', { toolName: event?.toolName, toolCallId: event?.toolCallId, input: event?.input });
         if (verdict.action === 'unavailable') gateFailure = verdict.reason;
