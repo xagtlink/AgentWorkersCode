@@ -6,9 +6,9 @@ import { Store, hash, publicText, type Row } from './store.js';
 
 const exec = promisify(execFile);
 const maxBytes = 192 * 1024;
-async function git(root: string, args: string[], comparingNewFile = false): Promise<string> {
+async function git(root: string, args: string[], comparingNewFile = false, signal?: AbortSignal): Promise<string> {
   try {
-    return (await exec('git', ['--no-pager','-C',root, ...args], {timeout:10000, maxBuffer:maxBytes, windowsHide:true, encoding:'utf8'})).stdout;
+    return (await exec('git', ['--no-pager','-C',root, ...args], {signal, timeout:10000, maxBuffer:maxBytes, windowsHide:true, encoding:'utf8'})).stdout;
   } catch (e: any) {
     if (comparingNewFile && e.code === 1 && typeof e.stdout === 'string') return e.stdout;
     throw e;
@@ -23,7 +23,7 @@ function redact(text: string) {
   return value;
 }
 
-function testsForTurn(store: Store, task: Row) {
+export function testsForTurn(store: Store, task: Row) {
   const rows = store.db.prepare("SELECT value FROM events WHERE task=? AND json_extract(value,'$.targetCommandId')=? AND json_extract(value,'$.kind') IN ('TOOL_START','TOOL_END') ORDER BY seq").all(task.taskId, task.currentCommandId);
   const tests = new Map<string, {id:string; command:string; status:string; output:string}>();
   for (const {value} of rows) {
@@ -43,22 +43,24 @@ function testsForTurn(store: Store, task: Row) {
   return [...tests.values()];
 }
 
-export async function workspaceReview(store: Store, task: Row) {
+export async function workspaceReview(store: Store, task: Row, fullContext = false) {
   const result = {taskId:task.taskId, storeId:store.identity.storeId, turn:task.currentCommandId, segmentId:task.segmentId,
-    baseline:task.baseCommit, scope:'TASK_WORKSPACE', tests:testsForTurn(store, task),
+    baseline:task.baseCommit, scope:'TASK_WORKSPACE', tests:fullContext ? [] : testsForTurn(store, task),
     files:[] as {path:string; patch:string; status:string}[], bounded:false, observedAt:new Date().toISOString()};
   if (task.executionMode !== 'WORKSPACE_TASK' || !/^[a-f0-9]{40,64}$/.test(task.baseCommit)) throw new Error('WORKSPACE_REVIEW_UNAVAILABLE');
+  const deadline = fullContext ? AbortSignal.timeout(20000) : undefined;
   const root = await realpath(task.workspace);
   const owner = await realpath(join(store.directory, 'workspaces'));
-  if (relative(owner, root) !== task.taskId || await realpath((await git(root,['rev-parse','--show-toplevel'])).trimEnd()) !== root) throw new Error('OWNED_WORKSPACE_REQUIRED');
-  const flags = ['--no-ext-diff','--no-textconv','--no-color','--no-renames'];
-  const tracked = (await git(root, ['diff', ...flags, '--name-only','-z',task.baseCommit,'--'])).split('\0').filter(Boolean);
-  const untracked = (await git(root, ['ls-files','--others','--exclude-standard','-z'])).split('\0').filter(Boolean);
+  if (relative(owner, root) !== task.taskId || await realpath((await git(root,['rev-parse','--show-toplevel'],false,deadline)).trimEnd()) !== root) throw new Error('OWNED_WORKSPACE_REQUIRED');
+  const flags = ['--no-ext-diff','--no-textconv','--no-color','--no-renames', ...(fullContext ? ['--unified=1000000','--src-prefix=a/','--dst-prefix=b/'] : [])];
+  const tracked = (await git(root, ['diff', ...flags, '--name-only','-z',task.baseCommit,'--'],false,deadline)).split('\0').filter(Boolean);
+  const untracked = (await git(root, ['ls-files','--others','--exclude-standard','-z'],false,deadline)).split('\0').filter(Boolean);
   const paths = [...new Set([...tracked,...untracked])].sort();
   const added = new Set(untracked);
   let budget = maxBytes;
   result.bounded = paths.length > 100;
   for (const name of paths.slice(0,100)) {
+    deadline?.throwIfAborted();
     const file = {path:name, patch:'', status:'AVAILABLE'};
     result.files.push(file);
     if (isAbsolute(name) || name.split(/[\\/]/).includes('..') || /[\x00-\x1f]|(?:^|\/)(?:\.env(?:\.|$)|env\.properties$|id_rsa$)|\.(?:pem|pfx|key)$/i.test(name)) { file.status = 'WITHHELD'; continue; }
@@ -68,9 +70,10 @@ export async function workspaceReview(store: Store, task: Row) {
       const stat = await lstat(candidate).catch((e:NodeJS.ErrnoException) => {if(e.code !== 'ENOENT') throw e; return null;});
       if (stat && (!stat.isFile() || stat.size > maxBytes || !(await realpath(candidate)).startsWith(root + sep))) {file.status='WITHHELD'; continue;}
       const args = added.has(name) ? ['diff','--no-index',...flags,'--','/dev/null',name] : ['--literal-pathspecs','diff',...flags,task.baseCommit,'--',name];
-      const raw = await git(root,args,added.has(name));
+      const raw = await git(root,args,added.has(name),deadline);
       if (/-----BEGIN [^\n]*PRIVATE KEY-----/.test(raw)) {file.status='WITHHELD'; continue;}
       const patch = redact(raw);
+      if (fullContext && raw !== patch) {file.status='WITHHELD'; continue;}
       if (Buffer.byteLength(patch) > budget) {file.status='LIMIT'; result.bounded=true; continue;}
       file.patch=patch; budget -= Buffer.byteLength(patch);
     } catch {file.status='UNAVAILABLE';}

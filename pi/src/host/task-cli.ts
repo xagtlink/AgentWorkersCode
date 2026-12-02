@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 const [action, ...args] = process.argv.slice(2);
 const { values } = parseArgs({ args, options: {
   url: { type: 'string' }, project: { type: 'string' }, task: { type: 'string' },
-  prompt: { type: 'string' }, request: { type: 'string' }, json: { type: 'boolean' },
+  prompt: { type: 'string' }, request: { type: 'string' }, turn: { type: 'string' }, json: { type: 'boolean' },
 } });
 const options = values;
 async function main() {
@@ -40,7 +40,7 @@ async function main() {
     result = {taskId:operation.taskId, storeId:identity.storeId, turn:requestKey, state:operation.state};
   } else {
     const base = 'tasks/' + requireId(options.task);
-    if (action === 'review') result = await call(base + '/workspace-review');
+    if (action === 'review') result = await call(base + '/workspace-review' + (options.turn ? '?turn='+requireId(options.turn) : ''));
     else if (action === 'receipt') {
       const op = await call(base + '/interaction-requests/' + requireId(options.request));
       result = {taskId:op.taskId, requestKey:op.requestKey, kind:op.kind, state:op.state};

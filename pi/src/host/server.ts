@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { Store, type Row, id, digest, exact, now, hash, publicText } from './store.js';
 import { git, gitBytes, inspectProject, artifacts, artifact } from './artifacts.js';
 import { workspaceReview } from './workspace-review.js';
+import { readReview, startReview, sealReview } from './turn-review.js';
 import { Materials, MATERIAL_CHUNK_MAX } from './materials.js';
 import { FilesPool } from './files.js';
 import { WindowsJob } from '../control/ownership.js';
@@ -811,6 +812,21 @@ export class PiHost {
     live.job?.close(); live.mac?.close(); if (this.live.get(taskId) === live) this.live.delete(taskId);
     if (result !== 0) throw new Error('LOCAL_PROCESS_FAILED');
   }
+  private readonly settlingReviews = new Set<Live>();
+  private sendTurn(task: Row, live: Live, key: string, content: string) {
+    const send = () => {
+      if (this.closed || this.live.get(task.taskId) !== live || live.stopping || !live.child.connected) return;
+      const current = this.store.task(task.taskId);
+      if (current.intakeClosed || current.generation !== task.generation || current.currentCommandId !== key) return;
+      live.pending.set(key,content);
+      live.child.send({type:'prompt',requestKey:key,content,model:task.modelBinding});
+    };
+    // Finish capturing the starting checkout before the engine can edit it.
+    // A missing review remains observable without failing the user's coding task.
+    void startReview(this.store,task).then(send,send).catch(() => {
+      if (!this.closed && !live.stopping) this.failLaunch(task.taskId,'NATIVE_DISPATCH_FAILED');
+    });
+  }
   private dispatch(task: Row, live: Live, requestKey: string, content: string) {
     if (task.intakeClosed || live.stopping) return;
     if (engineBinding(this.executionProfile).digest !== this.engineBinding.digest) { this.failLaunch(task.taskId, 'ENGINE_BINDING_CHANGED'); return; }
@@ -820,7 +836,22 @@ export class PiHost {
       const op = this.store.operation(requestKey)!; op.state = 'DISPATCHING'; op.launchState = 'DISPATCH_STARTED'; op.dispatchStartedAt = now(); this.store.saveOperation(op); this.store.event(task, 'DISPATCHING');
     });
     if (this.config.faultPoint === 'dispatching') { process.exit(91); }
-    live.pending.set(requestKey, content); live.child.send({ type: 'prompt', requestKey, content, model: task.modelBinding });
+    this.sendTurn(task,live,requestKey,content);
+  }
+  private finishReviewedTurn(taskId: string, live: Live, command: string) {
+    this.settlingReviews.delete(live);
+    if (this.closed || live.stopping || this.live.get(taskId) !== live) return;
+    const task = this.store.task(taskId);
+    if (task.currentCommandId !== command) return;
+    const final = task.nativeFailure ? 'FAILED' : 'SUCCEEDED';
+    // A run that ends while the gate is closed still settled at a boundary; the PAUSED
+    // state and which terminal state RESUME restores are recorded, not overwritten.
+    if (task.state === 'PAUSED' && task.checkpointManifest) task.checkpointManifest.pausedFromState = final;
+    else if (task.state === 'PAUSE_REQUESTED') task.pauseFromState = final;
+    else if (!['BUDGET_EXCEEDED', 'BINDING_UNAVAILABLE'].includes(task.state)) { this.state(task, final); if (final === 'FAILED') task.reasonCode = task.nativeFailure; }
+    task.nativeIdle = true;
+    this.store.transaction(() => { this.store.save(task); this.store.event(task, 'NATIVE_SETTLED'); });
+    if (!this.transitionsInFlight.has(taskId)) this.releaseSlot(taskId);
   }
   private event(taskId: string, live: Live, event: Row) {
     if (this.closed || this.live.get(taskId) !== live) return;
@@ -881,17 +912,13 @@ export class PiHost {
         task.publicMessages.push({ role: 'user', text: publicText(event.text ?? ''), commandId: task.currentCommandId, nativeTurnId: task.nativeTurnId, occurredAt: now() }); break;
       }
       case 'settled': {
-        const final = task.nativeFailure ? 'FAILED' : 'SUCCEEDED';
-        // A run that ends while the gate is closed still settled at a boundary; the PAUSED
-        // state and which terminal state RESUME restores are recorded, not overwritten.
-        if (task.state === 'PAUSED' && task.checkpointManifest) task.checkpointManifest.pausedFromState = final;
-        else if (task.state === 'PAUSE_REQUESTED') task.pauseFromState = final;
-        else if (!['BUDGET_EXCEEDED', 'BINDING_UNAVAILABLE'].includes(task.state)) { this.state(task, final); if (final === 'FAILED') task.reasonCode = task.nativeFailure; }
-        task.nativeIdle = true;
-        this.store.transaction(() => { this.store.save(task); this.store.event(task, 'NATIVE_SETTLED'); });
-        if (!this.transitionsInFlight.has(taskId)) this.releaseSlot(taskId);
+        if (this.settlingReviews.has(live)) return;
+        this.settlingReviews.add(live);
+        const complete = () => this.finishReviewedTurn(taskId,live,task.currentCommandId);
+        void sealReview(this.store,task).then(complete,complete);
         return;
       }
+
       case 'queued': { const op = this.store.operation(event.requestKey); if (op && op.state !== 'CONSUMED') { op.state = 'ACKNOWLEDGED'; op.disposition = event.disposition; this.store.saveOperation(op); } break; }
       case 'question': task.inputRequests[event.inputRequestId] = { inputRequestId: event.inputRequestId, method: event.method, title: publicText(event.title), message: publicText(event.message ?? ''), options: event.options, state: 'PENDING', createdAt: now(), generation: task.generation, nativeSessionId: task.nativeSessionId, nativeTurnId: task.nativeTurnId, targetCommandId: task.currentCommandId }; this.store.event(task, 'INPUT_REQUESTED', { inputRequestId: event.inputRequestId }); break;
       case 'question_consumed': if (task.inputRequests[event.inputRequestId]) { task.inputRequests[event.inputRequestId].state = 'ANSWERED'; task.inputRequests[event.inputRequestId].respondedAt = now(); this.store.event(task, 'INPUT_RESPONSE_CONSUMED', { inputRequestId: event.inputRequestId }); } break;
@@ -975,7 +1002,7 @@ export class PiHost {
   interact(taskId: string, body: Row) {
     const prior = this.replay(body); if (prior) { if (prior.taskId !== taskId) throw new Error('IDEMPOTENCY_CONFLICT'); return prior; }
     const task = this.store.task(taskId); this.guard(task, body); this.assertUnsealed(task); const live = this.live.get(taskId);
-    if (this.transitionsInFlight.has(taskId)) throw new Error('LOCAL_TASK_BUSY');
+    if (this.transitionsInFlight.has(taskId) || (live && this.settlingReviews.has(live))) throw new Error('LOCAL_TASK_BUSY');
     if (task.state === 'BUDGET_EXCEEDED') throw new Error('BUDGET_EXCEEDED');
     if ((!live || !live.child.connected || live.stopping) && body.kind === 'NATIVE_FOLLOW_UP') {
       let reopenAttach: Row | null = null;
@@ -1020,7 +1047,8 @@ export class PiHost {
     if (body.kind === 'NATIVE_FOLLOW_UP') this.activeTasks.add(taskId);
     if (body.kind === 'INPUT_RESPONSE') live.child.send({ type: 'answer', requestKey: body.requestKey, inputRequestId: body.inputRequestId, response: body.response });
     else {
-      live.pending.set(body.requestKey, content); live.child.send({ type: body.kind === 'NATIVE_FOLLOW_UP' ? 'prompt' : 'steer', requestKey: body.requestKey, content, model: task.modelBinding });
+      if (body.kind === 'NATIVE_FOLLOW_UP') this.sendTurn(task,live,body.requestKey,content);
+      else { live.pending.set(body.requestKey, content); live.child.send({ type:'steer', requestKey:body.requestKey, content, model:task.modelBinding }); }
       if (attached) { this.materials.mark(attached.refs, 'CONSUMED', { consumedTaskId: taskId, consumedRequestKey: body.requestKey }); this.store.event(this.store.task(taskId), 'message.materials', { requestKey: body.requestKey, materials: attached.refs.map((r: Row) => ({ materialRef: r.materialRef, sha256: r.sha256, role: r.role, assembledAs: r.assembledAs })) }); }
     }
     return op;
@@ -3085,14 +3113,16 @@ export class PiHost {
         const task = this.store.task(path[1]);
         if (method === 'GET' && path.length === 2) result = this.detail(task);
         if (method === 'GET' && path.length === 3) switch (path[2]) {
-          case 'workspace-review': result = await workspaceReview(this.store, task); break;
+          case 'workspace-review': result = url.searchParams.has('turn') ? readReview(this.store,task,id(url.searchParams.get('turn'))) : await workspaceReview(this.store,task); break;
           case 'workbench-view': {
             const detail = this.detail(task);
             const rows = this.store.db.prepare("SELECT value FROM events WHERE task=? AND json_extract(value,'$.targetCommandId')=? AND json_extract(value,'$.kind') IN ('TOOL_START','TOOL_END','INPUT_ACCEPTED','INPUT_CONSUMED','NATIVE_SETTLED') ORDER BY seq DESC LIMIT 100").all(task.taskId, task.currentCommandId);
             result = {taskId:task.taskId, storeId:detail.storeId, projectId:task.projectId, state:task.state,
               goal:publicText(task.goal || ''), model:task.actualModel || task.configuredModel, reason:detail.reasonCode,
               generation:task.generation, segmentId:task.segmentId, nativeSessionId:task.nativeSessionId, nativeTurnId:task.nativeTurnId,
-              targetCommandId:task.currentCommandId, canSteer:detail.capabilities.steer, cursor:this.store.lastEventSeq(task.taskId),
+              targetCommandId:task.currentCommandId, canSteer:detail.capabilities.steer, canFollowUp:detail.capabilities.followUp, cursor:this.store.lastEventSeq(task.taskId),
+              reviewTurns:this.store.db.prepare('SELECT key FROM operations WHERE task=? ORDER BY rowid').all(task.taskId)
+                .map(r=>String(r.key)).filter(key=>Object.hasOwn(task.turns,key)),
               messages:(task.publicMessages || []).slice(-60).map((m:Row) => ({role:m.role,text:m.text})),
               preview:this.live.get(task.taskId)?.preview?.text || '', activity:rows.reverse().map(r=>JSON.parse(String(r.value))),
               questions:Object.values(task.inputRequests || {}).filter((q:any)=>q.state === 'PENDING' && q.targetCommandId === task.currentCommandId && q.generation === task.generation)};
