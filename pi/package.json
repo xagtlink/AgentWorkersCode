@@ -9,6 +9,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "start": "node dist/host/main.js",
+    "task": "node dist/host/task-cli.js",
     "test": "npm run build && node --test test/*.test.mjs",
     "test:model": "npm run build && node test/model-smoke.mjs",
     "test:model:pause": "npm run build && node test/model-pause.mjs",

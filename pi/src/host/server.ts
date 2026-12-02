@@ -8,6 +8,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { Store, type Row, id, digest, exact, now, hash, publicText } from './store.js';
 import { git, gitBytes, inspectProject, artifacts, artifact } from './artifacts.js';
+import { workspaceReview } from './workspace-review.js';
 import { Materials, MATERIAL_CHUNK_MAX } from './materials.js';
 import { FilesPool } from './files.js';
 import { WindowsJob } from '../control/ownership.js';
@@ -2912,7 +2913,18 @@ export class PiHost {
     res.flushHeaders();
     this.sseConnections.add(req.socket);
     let at = cursor, buffered = 0, closed = false, lastWrite = Date.now();
-    const drop = () => { if (closed) return; closed = true; clearInterval(timer); this.sseConnections.delete(req.socket); try { res.end(); } catch {} };
+    let wake: NodeJS.Immediate | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    const schedule = () => { if (!closed && !wake) wake = setImmediate(() => { wake = undefined; drain(); }); };
+    const drop = () => {
+      if (closed) return;
+      closed = true;
+      if (timer) clearInterval(timer);
+      if (wake) clearImmediate(wake);
+      this.store.eventWake.off(taskId, schedule);
+      this.sseConnections.delete(req.socket);
+      try { res.end(); } catch {}
+    };
     const write = (frame: string) => {
       if (closed) return;
       buffered += Buffer.byteLength(frame);
@@ -2925,13 +2937,19 @@ export class PiHost {
     };
     const push = (item: Row) => { write(`id: ${item.cursor}\nevent: ${item.kind}\ndata: ${JSON.stringify(item)}\n\n`); at = item.cursor; };
     try { for (const item of first.items) push(item); } catch { drop(); return; }
-    const timer = setInterval(() => {
+    const drain = () => {
       if (closed) return;
       try {
         if (Date.now() - lastWrite >= heartbeatMs) write(`: heartbeat ${Date.now()}\n\n`);
-        for (const item of this.store.events(taskId, at, pageLimit).items) push(item);
+        const items = this.store.events(taskId, at, pageLimit).items;
+        for (const item of items) push(item);
+        if (items.length === pageLimit) schedule();
       } catch { drop(); }
-    }, pollMs);
+    };
+    if (closed) return;
+    this.store.eventWake.on(taskId, schedule);
+    timer = setInterval(drain, pollMs);
+    if (first.items.length === pageLimit) schedule();
     timer.unref();
     req.on('close', drop); res.on('close', drop);
   }
@@ -3067,6 +3085,19 @@ export class PiHost {
         const task = this.store.task(path[1]);
         if (method === 'GET' && path.length === 2) result = this.detail(task);
         if (method === 'GET' && path.length === 3) switch (path[2]) {
+          case 'workspace-review': result = await workspaceReview(this.store, task); break;
+          case 'workbench-view': {
+            const detail = this.detail(task);
+            const rows = this.store.db.prepare("SELECT value FROM events WHERE task=? AND json_extract(value,'$.targetCommandId')=? AND json_extract(value,'$.kind') IN ('TOOL_START','TOOL_END','INPUT_ACCEPTED','INPUT_CONSUMED','NATIVE_SETTLED') ORDER BY seq DESC LIMIT 100").all(task.taskId, task.currentCommandId);
+            result = {taskId:task.taskId, storeId:detail.storeId, projectId:task.projectId, state:task.state,
+              goal:publicText(task.goal || ''), model:task.actualModel || task.configuredModel, reason:detail.reasonCode,
+              generation:task.generation, segmentId:task.segmentId, nativeSessionId:task.nativeSessionId, nativeTurnId:task.nativeTurnId,
+              targetCommandId:task.currentCommandId, canSteer:detail.capabilities.steer, cursor:this.store.lastEventSeq(task.taskId),
+              messages:(task.publicMessages || []).slice(-60).map((m:Row) => ({role:m.role,text:m.text})),
+              preview:this.live.get(task.taskId)?.preview?.text || '', activity:rows.reverse().map(r=>JSON.parse(String(r.value))),
+              questions:Object.values(task.inputRequests || {}).filter((q:any)=>q.state === 'PENDING' && q.targetCommandId === task.currentCommandId && q.generation === task.generation)};
+            break;
+          }
           case 'events': {
             const keys = [...url.searchParams.keys()];
             // worker-events/1 SSE: Accept: text/event-stream wins; ?follow=1

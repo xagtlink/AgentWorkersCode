@@ -30,10 +30,12 @@ const registerToGateway = (port: number, attempt = 0): void => {
 if (mode === 'init') {
   const project = host.register(options['--project-id'], options['--project']); console.log(JSON.stringify({ registered: project.projectId, headRevision: project.headRevision, profileId: host.profileId, executionProfile: host.executionProfile })); await host.close();
 } else if (mode === 'serve') {
-  const port = await host.listen(Number(options['--port'] ?? 0)); console.log('LOCAL_TASK_READY ' + JSON.stringify({ url: 'http://127.0.0.1:' + port, ...host.identity() })); registerToGateway(port);
+  const port = await host.listen(Number(options['--port'] ?? 0)); console.log('LOCAL_TASK_READY ' + JSON.stringify({ url: 'http://127.0.0.1:' + port, ...host.identity() }));
+  const standalone = options['--discovery'] === 'standalone';
+  if (!standalone) registerToGateway(port);
   // Drop a registration card any local AgentLink service can pick up —
   // the file itself is the credential on a loopback-only trust boundary.
-  try {
+  if (!standalone) try {
     const dropDir = process.env.GATEWAY_WORKER_DROP_DIR ?? join(homedir(), '.agent-gateway', 'workers.d');
     const cardId = process.env.GATEWAY_CONNECTION_ID ?? ('sage-pi-' + host.identity().storeId.slice(0, 8));
     const card = join(dropDir, cardId + '.json');

@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { EventEmitter } from 'node:events';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -25,6 +26,7 @@ export function publicText(text: string) { return text.replace(/(bearer\s+|(?:ap
 
 /** An independent SQLite writer lock fences hosts; the ledger itself commits each acceptance. */
 export class Store {
+  readonly eventWake = new EventEmitter();
   readonly db: DatabaseSync; private readonly owner: DatabaseSync;
   readonly identity: Row;
   constructor(readonly directory: string) {
@@ -63,6 +65,8 @@ export class Store {
     const seq = Number(row.seq) + 1;
     const value = { cursor: String(seq), sequence: String(seq), kind, occurredAt: now(), taskId: task.taskId, generation: task.generation, segmentId: task.segmentId, nativeSessionId: task.nativeSessionId, nativeTurnId: task.nativeTurnId, targetCommandId: task.currentCommandId, ...fields };
     this.db.prepare('INSERT INTO events VALUES (?,?,?)').run(task.taskId, seq, JSON.stringify(value));
+    // Defer until the surrounding synchronous transaction has committed or rolled back.
+    if (this.eventWake.listenerCount(task.taskId)) queueMicrotask(() => this.eventWake.emit(task.taskId));
     return value;
   }
   lastEventSeq(taskId: string) { return Number(this.db.prepare('SELECT COALESCE(MAX(seq),0) AS seq FROM events WHERE task=?').get(id(taskId))!.seq); }

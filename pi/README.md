@@ -8,6 +8,30 @@ The host binds only `127.0.0.1`, requires a 24+ character owner bearer token, re
 
 ## Build and launch
 
+### Local CLI and Sage Code
+
+For a direct desktop session, load the machine's central environment in each PowerShell terminal using `. D:\project\env\env.ps1`. The host needs the configured model endpoint, model key and a local owner token. The CLI and desktop authenticate with the same `WORKER_LOCAL_TOKEN`. After building the Worker with `npm run build`, start it from the Worker package directory with a registered Git repository:
+
+```powershell
+$env:MODEL_DEFAULT_MODEL = $env:MODEL_NAME
+node dist/host/main.js init --state .local/pi-direct --project D:\your\git-project --project-id project
+node dist/host/main.js serve --state .local/pi-direct --port 18731 --discovery standalone
+```
+
+In another terminal in this package, use the loopback URL printed at startup. Save the request key and reuse it if the create response is lost.
+
+```powershell
+$env:SAGE_PI_URL = 'http://127.0.0.1:18731'
+$request = [guid]::NewGuid().ToString()
+$task = node dist/host/task-cli.js start --project project --prompt 'Fix the failing test and rerun it.' --request $request --json | ConvertFrom-Json
+node dist/host/task-cli.js status --task $task.taskId
+node dist/host/task-cli.js review --task $task.taskId --json
+```
+
+From the built Sage Code package, start `npm run start:pi -- --pi-task=$($task.taskId) --pi-store=$($task.storeId)` in that shell. The task view uses a snapshot plus a resumable event subscription. The review reads the owned Git checkout relative to the task's starting commit and attaches the current command's recorded test runs.
+
+### Standard Worker entry
+
 ```powershell
 cd pi
 npm ci
