@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { Store, type Row, id, digest, exact, now, hash, publicText } from './store.js';
 import { git, gitBytes, inspectProject, artifacts, artifact } from './artifacts.js';
 import { workspaceReview } from './workspace-review.js';
-import { readReview, startReview, sealReview } from './turn-review.js';
+import { readReview, reviewSummaries, startReview, sealReview } from './turn-review.js';
 import { Materials, MATERIAL_CHUNK_MAX } from './materials.js';
 import { FilesPool } from './files.js';
 import { WindowsJob } from '../control/ownership.js';
@@ -3123,7 +3123,8 @@ export class PiHost {
               targetCommandId:task.currentCommandId, canSteer:detail.capabilities.steer, canFollowUp:detail.capabilities.followUp, cursor:this.store.lastEventSeq(task.taskId),
               reviewTurns:this.store.db.prepare('SELECT key FROM operations WHERE task=? ORDER BY rowid').all(task.taskId)
                 .map(r=>String(r.key)).filter(key=>Object.hasOwn(task.turns,key)),
-              messages:(task.publicMessages || []).slice(-60).map((m:Row) => ({role:m.role,text:m.text})),
+              reviewSummaries:reviewSummaries(this.store,task.taskId),
+              messages:(task.publicMessages || []).slice(-60).map((m:Row) => ({role:m.role,text:m.text,turn:m.commandId})),
               preview:this.live.get(task.taskId)?.preview?.text || '', activity:rows.reverse().map(r=>JSON.parse(String(r.value))),
               questions:Object.values(task.inputRequests || {}).filter((q:any)=>q.state === 'PENDING' && q.targetCommandId === task.currentCommandId && q.generation === task.generation)};
             break;

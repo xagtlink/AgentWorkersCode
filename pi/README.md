@@ -32,7 +32,7 @@ From the built Sage Code package, start `npm run start:pi -- --pi-task=$($task.t
 
 Each workspace prompt and native follow-up captures the checkout immediately before dispatch and again at native settlement. The host saves the resulting per-command patch and test evidence in its SQLite ledger. `node dist/host/task-cli.js review --task TASK --turn COMMAND --json` reads that frozen record, including after another turn edits the same file. Omitting `--turn` retains the live task-wide Git comparison. The workbench snapshot lists command IDs in execution order. History from before boundary recording reports unavailable diff coverage; recorded tests remain queryable.
 
-Snapshots cover bounded text changes in the owned checkout, including ordinary untracked files and deletions. Withheld files or capture limits are surfaced as partial coverage. Changes made between commands establish the next starting state. Concurrent writes inside one command's capture interval share its workspace delta.
+Each boundary builds a Git tree in the owned clone using a private index and publishable text patches. The task branch and its staged index retain their original contents. Tree refs live under `refs/sage/reviews/`. The ledger retains the sealed patch and test invocations for each turn. Workbench snapshots carry compact file and line counts, with previous sealed records indexed on first read. Size limits and withheld files have explicit coverage. A change made between commands becomes part of the next starting state. Concurrent writes inside one command's capture interval share its workspace delta.
 
 ### Standard Worker entry
 

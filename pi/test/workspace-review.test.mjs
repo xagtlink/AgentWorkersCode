@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Store} from '../dist/host/store.js';
 import {workspaceReview} from '../dist/host/workspace-review.js';
-import {readReview, sealReview, startReview} from '../dist/host/turn-review.js';
+import {readReview, reviewSummaries, sealReview, startReview} from '../dist/host/turn-review.js';
 import {applyPatch} from 'diff';
 
 test('review reads the owned checkout, includes untracked and deleted files and scopes test evidence to the turn', async()=>{
@@ -82,5 +82,38 @@ test('turn reviews freeze edits, reversions, deletions and test results across r
     assert.deepEqual(readReview(store,task,'second'),second);
     assert.equal(readReview(store,task,'legacy').coverage,'UNAVAILABLE');
     assert.throws(()=>readReview(store,task,'other'),/TURN_NOT_FOUND/);
+  } finally {store.close();rmSync(directory,{recursive:true,force:true});}
+});
+
+test('review trees capture a small edit in a large staged file and preserve the real index and branch',async()=>{
+  const directory=mkdtempSync(join(tmpdir(),'pi-review-trees-'));
+  const store=new Store(directory);
+  try {
+    const workspace=join(directory,'workspaces','trees');
+    mkdirSync(workspace,{recursive:true});
+    const git=(...args)=>execFileSync('git',['-C',workspace,...args],{encoding:'utf8',windowsHide:true}).trim();
+    const write=text=>writeFileSync(join(workspace,'large.txt'),text);
+    const text='padding for the large fixture\n'.repeat(12000);
+    git('init','-q');write(text+'baseline\n');git('add','large.txt');
+    git('-c','user.name=wuzf','-c','user.email=wuzhangf@gmail.com','commit','-qm','large fixture');
+    const base=git('rev-parse','HEAD');
+    write(text+'staged\n');git('add','large.txt');const index=git('write-tree');
+    write(text+'user working copy\n');
+    const task={taskId:'trees',workspace,baseCommit:base,executionMode:'WORKSPACE_TASK',currentCommandId:'first',segmentId:'s1'};
+    store.save(task);await startReview(store,task);
+    write(text+'agent edit\n');await sealReview(store,task);
+    const review=readReview(store,task,'first');
+    assert.equal(review.coverage,'CAPTURED');
+    assert.match(review.files[0].patch,/-user working copy\n\+agent edit/);
+    assert.equal(git('cat-file','-t',review.baseline),'tree');
+    assert.equal(git('cat-file','-t',review.endTree),'tree');
+    assert.equal(git('write-tree'),index);
+    assert.equal(git('rev-parse','HEAD'),base);
+    assert.equal(git('for-each-ref','--format=%(refname)','refs/sage/reviews').split('\n').length,2);
+    const summaries=reviewSummaries(store,task.taskId);
+    assert.equal(summaries[0].added,1);assert.equal(summaries[0].removed,1);
+    store.db.prepare('DELETE FROM turn_review_summaries WHERE task=?').run(task.taskId);
+    assert.deepEqual(reviewSummaries(store,task.taskId),summaries);
+    assert.deepEqual(readReview(store,task,'first'),review);
   } finally {store.close();rmSync(directory,{recursive:true,force:true});}
 });

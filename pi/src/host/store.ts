@@ -38,6 +38,7 @@ export class Store {
     // Derived, stable keyset index: task updates never move a directory entry.
     this.db.exec("CREATE TABLE IF NOT EXISTS task_directory (ordinal INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL UNIQUE); INSERT OR IGNORE INTO task_directory(task_id) SELECT id FROM tasks ORDER BY json_extract(value,'$.createdAt'),id;");
     this.db.exec('CREATE TABLE IF NOT EXISTS turn_reviews (task TEXT NOT NULL, turn TEXT NOT NULL, segment TEXT NOT NULL, started TEXT NOT NULL, snapshot TEXT, review TEXT, PRIMARY KEY(task,turn))');
+    this.db.exec('CREATE TABLE IF NOT EXISTS turn_review_summaries (task TEXT NOT NULL, turn TEXT NOT NULL, summary TEXT NOT NULL, PRIMARY KEY(task,turn))');
     const old = this.getMeta('identity');
     if (old?.schemaVersion && old.schemaVersion !== 'pi-ledger/1') throw new Error('SCHEMA_INCOMPATIBLE');
     this.identity = old ?? { schemaVersion: 'pi-ledger/1', authorityId: randomUUID(), storeId: randomUUID(), workerId: randomUUID() };
