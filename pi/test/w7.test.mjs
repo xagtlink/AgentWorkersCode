@@ -42,6 +42,24 @@ const frameField = (f, name) => f.split('\n').find(l => l.startsWith(name + ': '
 const frameData = f => JSON.parse(frameField(f, 'data'));
 const dataFrames = frames => frames.filter(f => frameField(f, 'id') !== undefined);
 
+test('message pages expose the live prefix and replace it with one durable assistant message', async () => {
+  const {host,call}=await setup();
+  try {
+    const {taskId}=await create(call,'preview-before-final');
+    const read=async ()=>(await call('/tasks/'+taskId+'/messages')).body;
+    const first=await wait(async()=>{const page=await read();return page.livePreview && page;});
+    assert.equal(first.livePreview.text,'first');
+    assert.equal(first.livePreview.afterMessages,first.items.length);
+    assert.ok(first.livePreview.seq > 0);
+    assert.ok(!first.items.some(row=>row.role==='assistant'));
+    writeFileSync(join(host.store.task(taskId).workspace,'complete-preview'),'');
+    await succeeded(call,taskId);
+    const final=await read();
+    assert.equal(final.livePreview,null);
+    assert.deepEqual(final.items.filter(row=>row.role==='assistant').map(row=>row.text),['first and final']);
+  } finally {await host.close();}
+});
+
 test('OUTPUT_DELTA: assistant deltas land on the events spine and child-message streams', async () => {
   const s = await setup(); try {
     const c = await create(s.call, 'hello'); await succeeded(s.call, c.taskId);

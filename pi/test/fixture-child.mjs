@@ -53,6 +53,13 @@ async function prompt(command) {
   const verdict = await gateCheck('PROVIDER_REQUEST');
   if (verdict.action !== 'allow') { finish(command.requestKey); return; }
   send({ type: 'started', requestKey: command.requestKey }); send({ type: 'user_consumed', requestKey: command.requestKey, text: command.content });
+  if (command.content === 'preview-before-final') {
+    send({ type: 'assistant_delta', delta: 'first', contentIndex: 0 });
+    while (!existsSync(join(config.workspace, 'complete-preview'))) await new Promise(r=>setTimeout(r,25));
+    send({ type: 'assistant', text: 'first and final', usage: {input:1,output:1} });
+    finish(command.requestKey);
+    return;
+  }
   if (command.aux) {
     const q = command.content.match(/<<QUESTION>>\n([\s\S]*?)\n<<\/QUESTION>>/)?.[1] ?? '';
     const m = command.content.match(/<<FIXED_MATERIAL>>\n([\s\S]*?)\n<<\/FIXED_MATERIAL>>/)?.[1] ?? '';

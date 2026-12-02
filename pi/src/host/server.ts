@@ -20,7 +20,7 @@ import { MacTaskTools } from './mac-tools.js';
 export const PI_VERSION = '1.4.0';
 // Our hosted variant reports sage-pi; a customer's stock pi install reports pi.
 export const ENGINE_ID = 'sage-pi';
-type Live = { child: ChildProcess; stopping: boolean; ready: boolean; pending: Map<string, string>; stopped?: boolean; job?: WindowsJob; mac?: MacOwnership; pauseWaiters: Map<string, (reply: any) => void>; resumeWaiters: Map<string, (reply: any) => void>; runners?: Map<string, Promise<CommandRunner>>; runnerAdmissionClosed?: boolean; runnerProof?: Row };
+type Live = { preview?: { commandId: string; text: string; seq: number; truncated: boolean }; child: ChildProcess; stopping: boolean; ready: boolean; pending: Map<string, string>; stopped?: boolean; job?: WindowsJob; mac?: MacOwnership; pauseWaiters: Map<string, (reply: any) => void>; resumeWaiters: Map<string, (reply: any) => void>; runners?: Map<string, Promise<CommandRunner>>; runnerAdmissionClosed?: boolean; runnerProof?: Row };
 const quiescenceMethod = process.platform === 'win32' ? 'WINDOWS_JOB_ACTIVE_ZERO' : process.platform === 'darwin' ? MAC_QUIESCENCE_METHOD : 'OWNED_PROCESS_GROUP';
 /** A host-owned pipe session bound to a task workspace. Never a PTY: no ConPTY exists
  *  here, so `pty` is always false and resize stays unsupported. Output is a bounded
@@ -223,7 +223,8 @@ export class PiHost {
   private modelBinding(name?: string): Row {
     const entry = name === undefined ? this.models()[0] : this.models().find(e => e.name === name);
     if (!entry) throw new Error('MODEL_REF_UNKNOWN');
-    return { name: entry.name, baseUrl: entry.baseUrl, apiKeyEnv: entry.apiKeyEnv, headerEnvKeys: entry.headerEnvKeys,
+    const funding = process.env.SAGE_PI_MODEL_SOURCE;
+    return { ...(funding === 'member' || funding === 'custom' ? { funding } : {}), name: entry.name, baseUrl: entry.baseUrl, apiKeyEnv: entry.apiKeyEnv, headerEnvKeys: entry.headerEnvKeys,
       api: entry.api, contextWindow: entry.contextWindow, maxTokens: entry.maxTokens,
       parameterQualification: 'OPERATOR_CONFIGURED_COMPATIBILITY_ASSUMPTIONS' };
   }
@@ -231,7 +232,8 @@ export class PiHost {
    *  or re-pointed catalog entry invalidates resume/reopen paths. */
   private modelBindingCurrent(task: Row): boolean {
     const entry = this.models().find(e => e.name === task.modelBinding.name);
-    return entry !== undefined && entry.baseUrl === task.modelBinding.baseUrl
+    return entry !== undefined && (!task.modelBinding.funding || task.modelBinding.funding === process.env.SAGE_PI_MODEL_SOURCE)
+      && entry.baseUrl === task.modelBinding.baseUrl
       && (entry.apiKeyEnv ?? 'MODEL_API_KEY') === (task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY')
       && JSON.stringify(entry.headerEnvKeys ?? []) === JSON.stringify(task.modelBinding.headerEnvKeys ?? []);
   }
@@ -825,7 +827,7 @@ export class PiHost {
         live.ready = true;
         if (task.reopenFrom && task.reopenFrom.nativeSessionId !== event.nativeSessionId) { this.failLaunch(taskId, 'NATIVE_SESSION_IDENTITY_CHANGED'); return; }
         if (event.model && event.model !== task.modelBinding.name) { this.failLaunch(taskId, 'MODEL_BINDING_MISMATCH'); return; }
-        task.nativeSessionId = event.nativeSessionId; task.nativeSessionFile = event.sessionFile; task.activeTools = event.tools; if (event.envProbe) task.envProbe = event.envProbe; task.actualModel = event.model ?? task.modelBinding.name; task.modelBindingDigest = digest(task.modelBinding);
+        task.nativeSessionId = event.nativeSessionId; task.nativeSessionFile = event.sessionFile; task.activeTools = event.tools; if (event.envProbe) task.envProbe = event.envProbe; if (event.model) task.actualModel = event.model; task.modelBindingDigest = digest(task.modelBinding);
         this.store.save(task);
         if (task.executionMode === 'CONTEXT_ONLY' && (!Array.isArray(event.tools) || event.tools.length !== 0)) {
           this.update(taskId, t => { this.state(t, 'FAILED'); t.reasonCode = 'CONTEXT_ONLY_TOOLS_EXPOSED'; });
@@ -838,6 +840,7 @@ export class PiHost {
       // the earliest recorded fact.
       case 'started': task.runStartedAt ??= now(); if (!['PAUSED', 'PAUSE_REQUESTED'].includes(task.state)) this.state(task, 'RUNNING'); if (event.model) task.actualModel = event.model; break;
       case 'assistant': {
+        live.preview = undefined;
         const text = publicText(event.text ?? ''); if (text) { task.output = (task.output + text + '\n').slice(-262144); task.publicMessages.push({ role: 'assistant', text, commandId: task.currentCommandId, nativeTurnId: task.nativeTurnId, occurredAt: now() }); }
         if (event.failed) task.nativeFailure = event.errorCode;
         if (event.usage) {
@@ -852,7 +855,13 @@ export class PiHost {
         // Best-effort — a store hiccup must not wedge the IPC dispatcher that still
         // owns lifecycle messages on the same channel.
         const fields = this.outputDeltaFields(event);
-        if (fields) try { this.store.event(task, 'OUTPUT_DELTA', fields); } catch {}
+        if (fields) try {
+          const row = this.store.event(task, 'OUTPUT_DELTA', fields);
+          const previous = live.preview?.commandId === task.currentCommandId ? live.preview : undefined;
+          const text = (previous?.text ?? '') + fields.delta;
+          live.preview = { commandId: task.currentCommandId, text: text.slice(0, 12000),
+            truncated: !!previous?.truncated || text.length > 12000, seq: Number(row.sequence) };
+        } catch { /* Delta capture is best effort. The final message is authoritative. */ }
         break;
       }
       case 'thinking_delta': {
@@ -3087,7 +3096,11 @@ export class PiHost {
             else items = items.slice(0, limit ?? 100);
             const nextSeq = items.length ? items[items.length - 1].seq + 1 : null;
             const hasMore = nextSeq !== null && all.length > nextSeq;
-            result = { text: task.output || all.filter((m: any) => m.role === 'assistant').map((m: any) => m.text).join('\n'), turns: task.turns, items, coverage: 'BOUNDED_PUBLIC_MESSAGES', hasMore, cursor: hasMore ? String(nextSeq) : null };
+            const preview = this.live.get(task.taskId)?.preview;
+            const currentPreview = preview && !task.intakeClosed && task.state === 'RUNNING' &&
+              preview.commandId === task.currentCommandId ? { text: publicText(preview.text), seq: preview.seq,
+                truncated: preview.truncated, afterMessages: all.length } : null;
+            result = { livePreview: currentPreview, text: task.output || all.filter((m: any) => m.role === 'assistant').map((m: any) => m.text).join('\n'), turns: task.turns, items, coverage: 'BOUNDED_PUBLIC_MESSAGES', hasMore, cursor: hasMore ? String(nextSeq) : null };
             break;
           }
           case 'metrics': result = { cost: null, costCoverage: 'UNKNOWN', usageCoverage: 'NATIVE_TASK_TOTAL', configuredModel: task.configuredModel, ...Object.fromEntries(Object.entries(task.usage).map(([k, v]) => ['usage.' + k, String(v)])) }; break;
