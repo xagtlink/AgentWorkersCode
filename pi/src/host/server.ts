@@ -11,6 +11,7 @@ import { git, gitBytes, inspectProject, artifacts, artifact } from './artifacts.
 import { workspaceReview, redact } from './workspace-review.js';
 import { reviewComment } from './review-comment.js';
 import { selectToolchains } from './toolchains.js';
+import { taskLlmHeaderValue } from './llm-headers.js';
 import { recordCommand } from './command-review.js';
 import { readReview, reviewSummaries, startReview, sealReview } from './turn-review.js';
 import { Materials, MATERIAL_CHUNK_MAX } from './materials.js';
@@ -666,7 +667,8 @@ export class PiHost {
       this.assertModelReferences(task);
       this.prepareResources(taskId);
       const environment: NodeJS.ProcessEnv = {};
-      for (const key of ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY', ...task.modelBinding.headerEnvKeys]) if (process.env[key]) environment[key] = process.env[key];
+      for (const key of ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY']) if (process.env[key]) environment[key] = process.env[key];
+      for (const key of task.modelBinding.headerEnvKeys ?? []) { const raw = process.env[key]; if (raw !== undefined) environment[key] = taskLlmHeaderValue(key, raw, taskId); }
       const envCopied: string[] = [];
       for (const key of task.environment?.envAllowlist ?? []) if (process.env[key]) { environment[key] = process.env[key]; envCopied.push(key); }
       if (envCopied.length) this.update(taskId, t => { t.environmentBinding = { ...t.environmentBinding, envCopied }; });
@@ -1810,7 +1812,8 @@ export class PiHost {
       });
       mkdirSync(aux.sessionDir, { recursive: true });
       const environment: NodeJS.ProcessEnv = {};
-      for (const key of ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY', ...task.modelBinding.headerEnvKeys]) if (process.env[key]) environment[key] = process.env[key];
+      for (const key of ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY']) if (process.env[key]) environment[key] = process.env[key];
+      for (const key of task.modelBinding.headerEnvKeys ?? []) { const raw = process.env[key]; if (raw !== undefined) environment[key] = taskLlmHeaderValue(key, raw, 'aux-' + auxSessionId); }
       for (const key of task.environment?.envAllowlist ?? []) if (process.env[key]) environment[key] = process.env[key];
       environment.PI_CODING_AGENT_DIR = join(aux.sessionDir, 'profile'); environment.PI_TELEMETRY = 'off';
       const module = this.config.childModule ?? fileURLToPath(new URL('../engine/bootstrap.js', import.meta.url));
@@ -2263,7 +2266,8 @@ export class PiHost {
       }));
       mkdirSync(child.sessionDir, { recursive: true });
       const environment: NodeJS.ProcessEnv = {};
-      for (const key of ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY', ...task.modelBinding.headerEnvKeys]) if (process.env[key]) environment[key] = process.env[key];
+      for (const key of ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY']) if (process.env[key]) environment[key] = process.env[key];
+      for (const key of task.modelBinding.headerEnvKeys ?? []) { const raw = process.env[key]; if (raw !== undefined) environment[key] = taskLlmHeaderValue(key, raw, 'collab-' + collabId + '-' + childId); }
       for (const key of task.environment?.envAllowlist ?? []) if (process.env[key]) environment[key] = process.env[key];
       environment.PI_CODING_AGENT_DIR = join(child.sessionDir, 'profile'); environment.PI_TELEMETRY = 'off';
       const module = this.config.childModule ?? fileURLToPath(new URL('../engine/bootstrap.js', import.meta.url));
