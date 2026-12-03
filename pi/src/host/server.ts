@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { Store, type Row, id, digest, exact, now, hash, publicText } from './store.js';
 import { git, gitBytes, inspectProject, artifacts, artifact } from './artifacts.js';
 import { workspaceReview } from './workspace-review.js';
+import { reviewComment } from './review-comment.js';
 import { readReview, reviewSummaries, startReview, sealReview } from './turn-review.js';
 import { Materials, MATERIAL_CHUNK_MAX } from './materials.js';
 import { FilesPool } from './files.js';
@@ -908,8 +909,20 @@ export class PiHost {
         break;
       }
       case 'user_consumed': {
-        if (event.requestKey && live.pending.has(event.requestKey)) { const op = this.store.operation(event.requestKey)!; op.state = ['RESUME', 'EXTEND_BUDGET', 'TRANSITION'].includes(op.kind) ? 'APPLIED' : 'CONSUMED'; op.consumedAt = now(); if (['RESUME', 'EXTEND_BUDGET'].includes(op.kind)) op.detail = 'Continuation prompt consumed as new segment'; if (op.kind === 'TRANSITION') op.detail = 'Transition continuation consumed as new segment under new owner epoch'; this.store.saveOperation(op); live.pending.delete(event.requestKey); this.store.event(task, 'INPUT_CONSUMED', { requestKey: event.requestKey }); }
-        task.publicMessages.push({ role: 'user', text: publicText(event.text ?? ''), commandId: task.currentCommandId, nativeTurnId: task.nativeTurnId, occurredAt: now() }); break;
+        const text = publicText(event.text ?? '');
+        const hasReview = text.includes('\n\nDiff review: ');
+        let requestKey = event.requestKey;
+        if (!requestKey && hasReview) {
+          // SDK steer messages may omit the request key. Bind only an exact,
+          // unambiguous pending delivery to its receipt.
+          const matches = [...live.pending].filter(([,content])=>content===event.text);
+          if (matches.length===1) requestKey=matches[0][0];
+        }
+        if (requestKey && live.pending.has(requestKey)) { const op = this.store.operation(requestKey)!; op.state = ['RESUME', 'EXTEND_BUDGET', 'TRANSITION'].includes(op.kind) ? 'APPLIED' : 'CONSUMED'; op.consumedAt = now(); if (['RESUME', 'EXTEND_BUDGET'].includes(op.kind)) op.detail = 'Continuation prompt consumed as new segment'; if (op.kind === 'TRANSITION') op.detail = 'Transition continuation consumed as new segment under new owner epoch'; this.store.saveOperation(op); live.pending.delete(requestKey); this.store.event(task, 'INPUT_CONSUMED', { requestKey }); }
+        const request = hasReview ? this.store.operation(requestKey ?? task.currentCommandId)?.request : null;
+        const reviewComment = request?.reviewAnchor && text.startsWith(publicText(request.content)+'\n\nDiff review: ')
+          ? {text:publicText(request.content),anchor:request.reviewAnchor} : undefined;
+        task.publicMessages.push({ role: 'user', text, reviewComment, commandId: task.currentCommandId, nativeTurnId: task.nativeTurnId, occurredAt: now() }); break;
       }
       case 'settled': {
         if (this.settlingReviews.has(live)) return;
@@ -999,7 +1012,21 @@ export class PiHost {
       || (process.platform === 'win32' && task.stopProof?.method === 'WINDOWS_JOB_CLOSED_ON_HOST_DEATH'));
   }
   private taskCreateKey(taskId: string): string | null { return this.taskOperations(taskId).find(o => !o.kind || o.kind === 'TASK_CREATE')?.requestKey ?? null; }
-  interact(taskId: string, body: Row) {
+  private async submitMessage(task: Row, body: Row) {
+    if (body.reviewAnchor === undefined || this.replay(body)) return this.interact(task.taskId, body);
+    if (!['NATIVE_FOLLOW_UP', 'NATIVE_STEER'].includes(body.kind)) throw Error('REVIEW_ANCHOR_INVALID');
+    this.guard(task, body);
+    // Read the archived line and check the working copy without blocking events.
+    // interact rechecks the live target and original request key after the await.
+    let context: string;
+    try { context = await reviewComment(this.store, task, body.reviewAnchor); }
+    catch (error) {
+      if (this.replay(body)) return this.interact(task.taskId, body);
+      throw error;
+    }
+    return this.interact(task.taskId, body, context);
+  }
+  interact(taskId: string, body: Row, reviewContext = '') {
     const prior = this.replay(body); if (prior) { if (prior.taskId !== taskId) throw new Error('IDEMPOTENCY_CONFLICT'); return prior; }
     const task = this.store.task(taskId); this.guard(task, body); this.assertUnsealed(task); const live = this.live.get(taskId);
     if (this.transitionsInFlight.has(taskId) || (live && this.settlingReviews.has(live))) throw new Error('LOCAL_TASK_BUSY');
@@ -1007,7 +1034,7 @@ export class PiHost {
     if ((!live || !live.child.connected || live.stopping) && body.kind === 'NATIVE_FOLLOW_UP') {
       let reopenAttach: Row | null = null;
       if (body.materials !== undefined) reopenAttach = this.materials.attach(task, body.materials, this.taskCreateKey(taskId));
-      return this.reopenCompleted(task, body, reopenAttach);
+      return this.reopenCompleted(task, body, reopenAttach, reviewContext);
     }
     if (!live || !live.child.connected || live.stopping) throw new Error('NATIVE_TARGET_CHANGED');
     if (task.intakeClosed || (this.activeTasks.has(taskId) && task.state !== 'PAUSED' && Date.now() >= Number(task.deadlineEpochMillis))) throw new Error('NATIVE_INTAKE_CLOSED');
@@ -1036,7 +1063,7 @@ export class PiHost {
       if (!['NATIVE_FOLLOW_UP', 'NATIVE_STEER'].includes(body.kind)) throw new Error('NATIVE_ACTION_UNSUPPORTED');
     }
     const model = body.kind === 'INPUT_RESPONSE' ? undefined : this.messageModel(task, body);
-    const content = body.content + (attached?.injectedText ?? '');
+    const content = body.content + reviewContext + (attached?.injectedText ?? '');
     const op = this.store.transaction(() => {
       const op = this.store.accept(body.requestKey, taskId, body, { state: 'DISPATCHING', dispatchStartedAt: now(), kind: body.kind });
       if (attached) { op.materials = attached.refs; this.materials.mark(attached.refs, 'BOUND', { boundTaskId: taskId, boundRequestKey: body.requestKey }); }
@@ -1067,7 +1094,7 @@ export class PiHost {
       task.completedSessionSeal = { executionMode:task.executionMode ?? 'WORKSPACE_TASK', nativeSessionId: task.nativeSessionId, sessionSha256: hash(readFileSync(file)), engineVersion: PI_VERSION, modelBindingDigest: digest(task.modelBinding), sealedAt: now(), segmentId: task.segmentId, ...(this.executionProfile === RUNNER_PROFILE ? { runnerCommandsDigest: digest(task.runnerCommands ?? {}) } : {}), quiescenceMethod: task.stopProof.method };
     } catch { task.completedSessionSeal = null; }
   }
-  private reopenCompleted(task: Row, body: Row, attached: Row | null = null) {
+  private reopenCompleted(task: Row, body: Row, attached: Row | null = null, reviewContext = '') {
     if (!this.canReopen(task)) throw new Error('COMPLETED_SESSION_REQUIRED');
     this.assertSlotAvailable(task.taskId);
     if (!process.env.MODEL_API_KEY) throw new Error('MODEL_AUTH_UNAVAILABLE');
@@ -1080,7 +1107,7 @@ export class PiHost {
     // The seal checks above verify the session under the binding it was
     // sealed with; a requested switch rebinds the reopened session here.
     const model = this.messageModel(task, body);
-    const content = body.content + (attached?.injectedText ?? '');
+    const content = body.content + reviewContext + (attached?.injectedText ?? '');
     const op = this.store.transaction(() => {
       const op = this.store.accept(body.requestKey, task.taskId, body, { kind: body.kind, state: 'ACCEPTED', sourceSegmentId: task.segmentId, reopenedCompletedSession: true });
       if (attached) { op.materials = attached.refs; this.materials.mark(attached.refs, 'BOUND', { boundTaskId: task.taskId, boundRequestKey: body.requestKey }); }
@@ -3123,8 +3150,8 @@ export class PiHost {
               targetCommandId:task.currentCommandId, canSteer:detail.capabilities.steer, canFollowUp:detail.capabilities.followUp, cursor:this.store.lastEventSeq(task.taskId),
               reviewTurns:this.store.db.prepare('SELECT key FROM operations WHERE task=? ORDER BY rowid').all(task.taskId)
                 .map(r=>String(r.key)).filter(key=>Object.hasOwn(task.turns,key)),
-              reviewSummaries:reviewSummaries(this.store,task.taskId),
-              messages:(task.publicMessages || []).slice(-60).map((m:Row) => ({role:m.role,text:m.text,turn:m.commandId})),
+              supportsReviewAnchors:true, reviewSummaries:reviewSummaries(this.store,task.taskId),
+              messages:(task.publicMessages || []).slice(-60).map((m:Row) => ({role:m.role,text:m.reviewComment?.text ?? m.text,reviewAnchor:m.reviewComment?.anchor,turn:m.commandId})),
               preview:this.live.get(task.taskId)?.preview?.text || '', activity:rows.reverse().map(r=>JSON.parse(String(r.value))),
               questions:Object.values(task.inputRequests || {}).filter((q:any)=>q.state === 'PENDING' && q.targetCommandId === task.currentCommandId && q.generation === task.generation)};
             break;
@@ -3202,7 +3229,7 @@ export class PiHost {
         // 262144-aligned with per-chunk digest (the shape the gateway verifies).
         if (method === 'GET' && path.length === 7 && path[2] === 'files' && path[4] === 'chunks' && /^file-[a-f0-9]{64}$/.test(path[3])) result = this.files.chunk(task.taskId, path[3], path[5], path[6]);
         if (method === 'POST' && path.length === 3) {
-          if (path[2] === 'messages') { exact(body, ['requestKey', 'kind', 'content', 'materials', 'model', 'effort', 'context', 'generation', 'nativeSessionId', 'nativeTurnId', 'targetCommandId']); result = this.interact(task.taskId, body); status = 202; }
+          if (path[2] === 'messages') { exact(body, ['requestKey', 'kind', 'content', 'materials', 'reviewAnchor', 'model', 'effort', 'context', 'generation', 'nativeSessionId', 'nativeTurnId', 'targetCommandId']); result = await this.submitMessage(task, body); status = 202; }
           if (path[2] === 'commands') { const fields = ['requestKey', 'intent', 'generation', 'nativeSessionId', 'nativeTurnId', 'targetCommandId']; exact(body, body.intent === 'EXTEND_BUDGET' ? [...fields, 'budget'] : fields); result = { kind: 'WORKER_LOCAL', ...(await this.command(task.taskId, body)) }; status = 202; }
           if (path[2] === 'terminals') { result = this.createTerminal(task.taskId, body); status = 202; }
           if (path[2] === 'context-packages') { result = this.createContextPackage(task.taskId, body); status = 202; }

@@ -8,6 +8,7 @@ import {Store} from '../dist/host/store.js';
 import {workspaceReview} from '../dist/host/workspace-review.js';
 import {readReview, reviewSummaries, sealReview, startReview} from '../dist/host/turn-review.js';
 import {applyPatch} from 'diff';
+import {reviewComment} from '../dist/host/review-comment.js';
 
 test('review reads the owned checkout, includes untracked and deleted files and scopes test evidence to the turn', async()=>{
   const directory=mkdtempSync(join(tmpdir(),'pi-review-'));
@@ -63,6 +64,13 @@ test('turn reviews freeze edits, reversions, deletions and test results across r
     const first=readReview(store,task,'first');
     assert.equal(first.coverage,'CAPTURED');
     assert.equal(applyPatch('base\n',first.files.find(f=>f.path==='shared').patch),'one');
+    const anchor={taskId:'t',turn:'first',digest:first.digest,path:'shared',side:'new',line:1};
+    const quote=async (overrides={})=>JSON.parse((await reviewComment(store,task,{...anchor,...overrides})).split('Diff review: ')[1]);
+    assert.equal((await quote()).text,'one');
+    assert.deepEqual(await quote({side:'old'}),{taskId:'t',turn:'first',path:'shared',side:'old',line:1,tree:first.baseline,text:'base'});
+    for (const bad of [{taskId:'other'},{line:3},{side:'both'},{path:'../other'},{digest:'mismatch'}]) {
+      await assert.rejects(quote(bad),/REVIEW_ANCHOR_INVALID/);
+    }
     write('between','external\n');
     task.currentCommandId='second';task.segmentId='s2';store.save(task);
     await startReview(store,task);
@@ -74,6 +82,11 @@ test('turn reviews freeze edits, reversions, deletions and test results across r
     assert.equal(applyPatch('one',second.files[2].patch),'two\n');
     assert.equal(applyPatch('temporary\n',second.files[1].patch),'before\n');
     assert.match(second.files[0].patch,/deleted file mode/);
+    await assert.rejects(quote(),/REVIEW_ANCHOR_STALE/);
+    const deleted={turn:'second',digest:second.digest,path:'added',side:'old',line:1};
+    assert.equal((await quote(deleted)).text,'new');
+    write('added','recreated\n');
+    await assert.rejects(quote(deleted),/REVIEW_ANCHOR_STALE/);
     assert.deepEqual(first.tests.map(t=>t.id),['a']);
     assert.deepEqual(second.tests.map(t=>t.id),['b']);
     write('shared','later'); await sealReview(store,task);
