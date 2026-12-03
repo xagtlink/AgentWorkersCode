@@ -22,6 +22,7 @@ let manager: SessionManager | undefined;
 const questions = new Map<string, (v: any) => void>();
 const macRequests = new Map<string, (v: any) => void>();
 const runnerRequests = new Map<string, (v: any) => void>();
+const surfaceRequests = new Map<string, (v:any)=>void>();
 let stopping = false;
 let directPrompt: { requestKey: string; waitingUser: boolean } | undefined;
 
@@ -40,6 +41,7 @@ const pauseWaiters: string[] = [];
  *  commandPreview — the start-side fact the durable activity row renders. */
 function toolArgSummary(toolName: string, args: any): string | undefined {
   if (!args || typeof args !== 'object') return undefined;
+  if(toolName==='sage_window'||toolName==='sage_browser')return ['observe','click','fill'].includes(args.action)?args.action:undefined;
   const pick = (key: string) => typeof args[key] === 'string' ? args[key] : undefined;
   const salient = pick('command') ?? pick('cmd') ?? pick('path') ?? pick('file_path') ?? pick('pattern') ?? pick('query') ?? pick('url');
   const raw = salient ?? JSON.stringify(args);
@@ -120,6 +122,7 @@ async function stop() {
   for (const answer of questions.values()) answer({ cancelled: true });
   for (const answer of macRequests.values()) answer({ error: 'MAC_TOOLS_CLOSED' });
   for (const answer of runnerRequests.values()) answer({ error: 'RUNNER_CANCELLED' });
+  for (const answer of surfaceRequests.values()) answer({error:'SURFACE_CLOSED'});
   try { await session?.abort(); } finally { session?.dispose(); send({ type: 'stopped' }); process.exit(0); }
 }
 if (process.platform !== 'darwin') process.on('disconnect', () => { void stop(); setTimeout(() => process.exit(1), 2500).unref(); });
@@ -245,7 +248,27 @@ async function init(config: any) {
   // The declared tool allowlist must name extension tools and each MCP namespace
   // pattern or the SDK filters them out of the model-visible set.
   const profileTools = config.executionProfile === RUNNER_PROFILE ? ['read', 'write', 'edit', 'ask_user', 'bash', 'run_command', 'run_build', 'run_tests'] : isNoForkProfile(config.executionProfile) ? ['read', 'write', 'edit', 'ask_user'] : ['read', 'write', 'edit', 'bash', 'ask_user'];
-  const toolAllowlist = [...profileTools, ...(config.macCapabilities ?? []).map((t: any) => t.name),
+  const surfaces=config.surfaceTools && !cloudFiles && config.executionMode==='WORKSPACE_TASK' && config.executionProfile==='native'
+    ? (process.platform==='win32'?['browser','window']:['browser']).map(kind=>({
+      name:'sage_'+kind,label:kind==='browser'?'Task browser':'Shared native window',
+      description:'Operate the '+kind+' shared by the user in Sage Code. Observe first. For input, copy session, epoch, observation and element id from that observation. Ask the user to share control if needed.',
+      parameters:Type.Object({action:Type.Union((kind==='browser'?['observe','click','fill']:['observe','click']).map(v=>Type.Literal(v))),
+        session:Type.Optional(Type.String()),epoch:Type.Optional(Type.String()),observation:Type.Optional(Type.String()),element:Type.Optional(Type.String()),text:Type.Optional(Type.String())}),
+      async execute(toolCallId:string,input:any,signal?:AbortSignal){
+        if(stopping || signal?.aborted)throw Error('SURFACE_CLOSED');
+        const abort=()=>surfaceRequests.get(toolCallId)?.({error:'SURFACE_OPERATION_UNCONFIRMED'});
+        try{
+          const result=await new Promise<any>(resolve=>{
+            surfaceRequests.set(toolCallId,resolve);
+            signal?.addEventListener('abort',abort,{once:true});
+            send({type:'surface_request',kind,turn:directPrompt?.requestKey,toolCallId,input});
+          });
+          if(result.error)throw Error(result.error);
+          return {content:[{type:'text' as const,text:JSON.stringify(result.value)}],details:{kind,action:input.action}};
+        }finally{surfaceRequests.delete(toolCallId);signal?.removeEventListener('abort',abort);}
+      }
+    })):[];
+  const toolAllowlist = [...profileTools,...surfaces.map(t=>t.name), ...(config.macCapabilities ?? []).map((t: any) => t.name),
     ...(config.mcpServers ?? []).map((s: any) => mcpNamespace(s.id) + '__*'),
     ...extensions.flatMap(e => [...e.tools.keys()])];
   // A same-kernel assignment transition may narrow the model-visible set: the
@@ -265,7 +288,7 @@ async function init(config: any) {
   manager = config.sessionFile ? SessionManager.open(config.sessionFile, config.sessionDir, config.workspace) : SessionManager.create(config.workspace, config.sessionDir);
   ({ session } = await createAgentSession({ cwd: config.workspace, agentDir, modelRuntime, model, thinkingLevel: config.model.effort ?? 'low', resourceLoader: resources,
     sessionManager: manager, settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
-    tools: effectiveAllowlist, customTools: config.executionMode === 'CONTEXT_ONLY' ? [] : [...(config.macCapabilities ?? []).map((tool: any) => ({
+    tools: effectiveAllowlist, customTools: config.executionMode === 'CONTEXT_ONLY' ? [] : [...surfaces,...(config.macCapabilities ?? []).map((tool: any) => ({
       ...tool,
       async execute(toolCallId: string, input: any, signal?: AbortSignal) {
         if (signal?.aborted || stopping) throw new Error('MAC_TOOLS_CLOSED');
@@ -337,7 +360,13 @@ async function init(config: any) {
       const responseId = event.message?.role === 'assistant' ? event.message.responseId : undefined;
       send({ type: 'thinking_delta', delta: update.delta, contentIndex: update.contentIndex, nativeTurnId: typeof responseId === 'string' ? responseId : undefined });
     } else if (event.type === 'tool_execution_start') { inflight.set(event.toolCallId, event.toolName); send({ type: 'tool_start', toolName: event.toolName, toolCallId: event.toolCallId, detail: toolArgSummary(event.toolName, event.args) }); }
-    else if (event.type === 'tool_execution_end') { inflight.delete(event.toolCallId); send({ type: 'tool_end', toolName: event.toolName, toolCallId: event.toolCallId, isError: event.isError, detail: event.isError ? toolErrorSummary(event.result) : undefined, result: event.isError ? undefined : toolResultSummary(event.result) }); tryQuiet(); }
+    else if (event.type === 'tool_execution_end') {
+      inflight.delete(event.toolCallId);
+      const surface=['sage_browser','sage_window'].includes(event.toolName);
+      send({type:'tool_end',toolName:event.toolName,toolCallId:event.toolCallId,isError:event.isError,
+        detail:event.isError?toolErrorSummary(event.result):undefined,result:event.isError||surface?undefined:toolResultSummary(event.result)});
+      tryQuiet();
+    }
     else if (event.type === 'agent_end' || event.type === 'agent_settled') tryQuiet();
   });
   // Emits session_start: declared MCP servers connect in the background and task
@@ -368,6 +397,7 @@ process.on('message', (command: any) => {
     if (command.type === 'init') { await init(command); return; }
     if (command.type === 'stop') { await stop(); return; }
     if (command.type === 'gate_verdict') { const resolve = hostChecks.get(command.checkId); hostChecks.delete(command.checkId); resolve?.(command); return; }
+    if (command.type==='surface_result'){surfaceRequests.get(command.toolCallId)?.(command);return;}
     if (command.type === 'mac_tool_result') { const resolve = macRequests.get(command.toolCallId); macRequests.delete(command.toolCallId); resolve?.(command); return; }
     if (command.type === 'runner_result') { const resolve = runnerRequests.get(command.toolCallId); runnerRequests.delete(command.toolCallId); resolve?.(command); return; }
     if (!session || stopping) throw new Error('SESSION_UNAVAILABLE');

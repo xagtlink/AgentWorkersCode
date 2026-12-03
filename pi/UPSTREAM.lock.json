@@ -22,6 +22,10 @@
     "macosAbi": "arm64; existing koffi binding to Darwin kevent64; independent IPC guardian; NOTE_FORK permanently vetoes quiescence; no-fork root NOTE_EXIT + absent process group only",
     "macosInProcessProfile": "optional macos-in-process-v1: sandbox-exec fixed deny process-fork policy, wrapper/policy byte binding, read/write/edit/ask_user only; wire profileId remains MANAGED"
   },
+  "taskSurfaces": {
+    "browser": { "name": "playwright", "version": "1.64.0", "license": "Apache-2.0", "browser": "Chromium 1248" },
+    "window": { "name": "@trycua/cua-driver", "version": "0.73.0", "license": "MIT", "platform": "Windows x64" }
+  },
   "protocol": {
     "neutral": "worker-host/1",
     "compatibility": "worker-local/1",

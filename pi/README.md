@@ -1,12 +1,20 @@
 # Pi native Worker
 
-W1 ordinary Worker implemented in TypeScript, tested on Windows x64 with Node 24.16.0 and macOS arm64 with Node 24.22.1 and the exact Pi SDK 1.4.0 npm tarball. A managed child calls `createAgentSession()` directly. It does not use the Pi CLI, CLI RPC, a JVM, or the user's installed Pi/profile. `package-lock.json` and `UPSTREAM.lock.json` pin the build inputs; upstream packages retain their MIT licenses.
+W1 ordinary Worker implemented in TypeScript, tested on Windows x64 with Node 24.16.0 and macOS arm64 with Node 24.22.1 and the exact Pi SDK 1.4.0 npm tarball. A managed child calls `createAgentSession()` directly. It does not use the Pi CLI, CLI RPC, a JVM, or the user's installed Pi/profile. `package-lock.json` and `UPSTREAM.lock.json` pin the build inputs. Each upstream component retains its own license.
 
 The host binds only `127.0.0.1`, requires a 24+ character owner bearer token, rejects browser Origins, and supports the existing `/local/v1` consumer plus `/worker-host/v1/manifest`, `/capabilities`, and read-only `/operations/lookup`. The optional `X-Worker-Local-Store` header fences stale store references. API clients retain the original request key and query it after an uncertain response.
 
 `engineBindingDigest` (also exposed as the compatibility `executableDigest`) hashes the actual Node executable bytes, installed Pi package manifest and all `dist/*.js` bytes, compiled Worker JS and npm lock. Manifest provenance identifies this explicit coverage and selected file hashes. The startup binding is frozen and rechecked before native prompting; a changed binding rejects dispatch. This is a byte fingerprint of the listed inputs, not complete installed transitive dependency attestation. The latter remains a release qualification gap.
 
 ## Build and launch
+
+### Shared browser and native window
+
+For a local workspace task, install the matching browser once with `npx playwright install chromium` from the Worker package after `npm ci`. In Sage Code open **浏览器**, enter the loopback URL of your development server including its port, and select **交给 Pi**. Sage Pi owns the Chromium page and streams it into the review pane. The `sage_browser` tool can observe, click and fill that same page. Closing the panel releases its frame subscription. End sharing to close the task browser.
+
+On Windows x64, open **原生窗口** and choose the precise test window. Sharing starts a ten-minute grant. Enable clicks explicitly if the task requires input. The `sage_window` tool observes accessibility controls and can click a control from its latest observation. The native helper uses the pinned Cua Driver SDK, runs in the interactive user's desktop session, and excludes password controls from the returned tree. The model can access a shared target after the user hands over control. **接手** returns control to the desktop.
+
+Run the browser lease and replay regression with `$env:SAGE_TEST_BROWSER='1'` and `node --test test/task-surfaces.test.mjs` after building. The desktop repository's `scripts/sage-pi-surfaces-e2e.mjs` exercises both SDKs with a real model, a loopback test page and two same-title WinForms windows.
 
 ### Local CLI and Sage Code
 

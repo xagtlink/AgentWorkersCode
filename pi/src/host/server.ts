@@ -19,6 +19,7 @@ import { executionProfile, IN_PROCESS_PROFILE, RUNNER_PROFILE, isNoForkProfile, 
 import { engineBinding } from './provenance.js';
 import { CommandRunner, RunnerRequestRejected } from './runner.js';
 import { MacTaskTools } from './mac-tools.js';
+import { TaskSurfaces } from './task-surfaces.js';
 
 export const PI_VERSION = '1.4.0';
 // Our hosted variant reports sage-pi; a customer's stock pi install reports pi.
@@ -73,6 +74,7 @@ export class PiHost {
   private updateReservation?: { operationId: string; expiresAt: number };
   private mutationsInFlight = 0;
   private get materials() { return this.materialsManager ??= new Materials(this.store, join(this.store.directory, 'materials')); }
+  private readonly surfaces:TaskSurfaces;
   readonly engineBinding: ReturnType<typeof engineBinding>;
   readonly executionProfile: string;
   get profileId() { return 'MANAGED'; }
@@ -99,6 +101,7 @@ export class PiHost {
     this.engineBinding = engineBinding(this.executionProfile);
     const existingStore = existsSync(join(resolve(config.state), 'ledger.sqlite'));
     this.store = new Store(resolve(config.state));
+    this.surfaces = new TaskSurfaces(this.store);
     const boundProfile = this.store.getMeta('execution-profile') ?? (existingStore ? 'native' : this.executionProfile);
     if (boundProfile !== this.executionProfile) { this.store.close(); throw new Error('EXECUTION_PROFILE_CHANGED'); }
     this.store.setMeta('execution-profile', boundProfile);
@@ -376,7 +379,11 @@ export class PiHost {
    *  (600000 preserves the original fixed window). Reused wherever a fresh
    *  execution window opens — create, reopen, resume, extend, transition. */
   private taskDeadlineMs(task?: Row) { return task?.deadlineMs ?? this.config.taskDeadlineMs ?? TASK_DEADLINE_DEFAULT_MS; }
+  private supportsSurfaces(task:Row){
+    return this.executionProfile==='native' && task.executionMode==='WORKSPACE_TASK' && !task.cloudDevOperation && process.env.SAGE_PI_CLOUD_DEV!=='1';
+  }
   private state(task: Row, state: string) {
+    if(['CANCELLED','FAILED','BUDGET_EXCEEDED'].includes(state))this.surfaces.close(task.taskId);
     task.state = state; task.turns[task.currentCommandId] = { state, nativeTurnId: task.nativeTurnId };
     // Timing fields carry real recorded facts only. The first terminal-state
     // transition of an execution episode stamps endedAt (completedAt for a
@@ -692,7 +699,7 @@ export class PiHost {
       }
       const macCapabilities = task.macToolBinding ? await this.config.macTools!.capabilities(task.macToolBinding) : [];
       if (this.closed || live.stopping || this.store.task(taskId).intakeClosed) return;
-      child.send({ type: 'init', executionMode: task.executionMode ?? 'WORKSPACE_TASK', cloudDevOperation: task.cloudDevOperation, macCapabilities, executionProfile: this.executionProfile, workspace: task.workspace, sessionDir: task.sessionDir, model: task.modelBinding, catalog: this.models().map(e => ({ name: e.name, baseUrl: e.baseUrl, apiKeyEnv: e.apiKeyEnv, headerEnvKeys: e.headerEnvKeys, api: e.api, contextWindow: e.contextWindow, maxTokens: e.maxTokens, ...(Array.isArray(e.efforts) ? { efforts: e.efforts } : {}), ...(e.contexts?.length ? { contexts: e.contexts } : {}) })), sessionFile: task.launchState === 'RESTORING' ? task.nativeSessionFile : undefined, probeEnv: task.environment?.envAllowlist ?? [], toolAllowlist: task.toolAllowlist,
+      child.send({ type: 'init', executionMode: task.executionMode ?? 'WORKSPACE_TASK', cloudDevOperation: task.cloudDevOperation, surfaceTools:this.supportsSurfaces(task), macCapabilities, executionProfile: this.executionProfile, workspace: task.workspace, sessionDir: task.sessionDir, model: task.modelBinding, catalog: this.models().map(e => ({ name: e.name, baseUrl: e.baseUrl, apiKeyEnv: e.apiKeyEnv, headerEnvKeys: e.headerEnvKeys, api: e.api, contextWindow: e.contextWindow, maxTokens: e.maxTokens, ...(Array.isArray(e.efforts) ? { efforts: e.efforts } : {}), ...(e.contexts?.length ? { contexts: e.contexts } : {}) })), sessionFile: task.launchState === 'RESTORING' ? task.nativeSessionFile : undefined, probeEnv: task.environment?.envAllowlist ?? [], toolAllowlist: task.toolAllowlist,
         checkBudget: !!task.budget, checkWriteScope: !!task.writeScope,
         mcpServers: (task.mcpServers ?? []).map((s: Row) => ({ id: s.id, config: { command: s.command, args: s.args, env: s.env, exposure: 'direct', timeout: 30 } })),
         extensions: (task.declaredExtensions ?? []).map((e: Row) => ({ name: e.name })) });
@@ -970,6 +977,7 @@ export class PiHost {
       }
       case 'pause_failed': { const waiter = live.pauseWaiters.get(event.requestKey); if (waiter) { live.pauseWaiters.delete(event.requestKey); waiter(event); } else this.store.event(task, 'PAUSE_FAILED', { requestKey: event.requestKey, detail: event.code }); break; }
       case 'resumed': { const waiter = live.resumeWaiters.get(event.requestKey); if (waiter) { live.resumeWaiters.delete(event.requestKey); waiter(event); } break; }
+      case 'surface_request': void this.surfaceRequest(task,live,event); return;
       case 'mac_tool_request': void this.macToolRequest(taskId, live, event); return;
       case 'runner_request': void this.runnerRequest(taskId, live, event); return;
       case 'gate_check': this.gateCheck(taskId, live, event); return;
@@ -1428,7 +1436,20 @@ export class PiHost {
     if (!extended) throw new Error('BUDGET_CAP_NOT_INCREASED');
     return caps;
   }
+  private async surfaceRequest(task:Row,live:Live,event:Row){
+    let result:Row;
+    try{
+      if(!this.supportsSurfaces(task)||!this.live.has(task.taskId)||this.live.get(task.taskId)!==live||live.stopping||task.intakeClosed||task.state!=='RUNNING'||event.turn!==task.currentCommandId)throw Error('SURFACE_TASK_CHANGED');
+      const {action,session,epoch,observation,element,text}=event.input||{};
+      if(!['observe','click','fill'].includes(action) || typeof event.toolCallId!=='string')throw Error('UNSUPPORTED_SURFACE_ACTION');
+      const requestKey='surface-'+digest([task.taskId,task.segmentId,event.toolCallId]);
+      const body=JSON.parse(JSON.stringify({requestKey,turn:event.turn,kind:event.kind,action,session,epoch,observation,element,text}));
+      result={value:await this.surfaces.operation(task,body,'pi',this.boundPort)};
+    }catch(e){result={error:e instanceof Error?e.message:'SURFACE_OPERATION_UNCONFIRMED'};}
+    if(live.child.connected && !live.stopping)live.child.send({type:'surface_result',toolCallId:event.toolCallId,...result});
+  }
   private async stopMacTools(taskId: string) {
+    await this.surfaces.close(taskId);
     const task = this.store.task(taskId);
     if (!task.macToolBinding) return;
     this.update(taskId, t => { t.macToolsClosed = true; });
@@ -3012,6 +3033,7 @@ export class PiHost {
   async close() {
     if (this.closed) return;
     this.closed = true;
+    await this.surfaces.close();
     for (const socket of this.sseConnections) socket.destroy();
     await new Promise<void>(done => this.server.close(() => done()));
     for (const taskId of new Set([...this.terminals.values()].map(t => t.taskId))) await this.killTaskTerminals(taskId, 'HOST_CLOSE');
@@ -3138,6 +3160,17 @@ export class PiHost {
       if (path[0] === 'task-requests' && path.length === 2 && method === 'GET') { result = this.store.operation(path[1]); if (!result || result.kind) throw new Error('REQUEST_NOT_FOUND'); }
       if (path[0] === 'tasks' && path.length >= 2) {
         const task = this.store.task(path[1]);
+        if(path.length===3 && ['surfaces','surface-windows','surface-frames'].includes(path[2])){
+          if(!this.supportsSurfaces(task))throw Error('SURFACE_UNAVAILABLE');
+          if(method==='GET' && path[2]==='surface-frames'){await this.surfaces.frames(task.taskId,id(url.searchParams.get('session')),res);return;}
+          if(method==='GET')result=path[2]==='surface-windows'?await this.surfaces.windows():this.surfaces.list(task.taskId,url.searchParams.get('client')||'');
+          if(method==='POST' && path[2]==='surfaces'){
+            if(!['open','close','take','give','observe','point','fill','click'].includes(body.action))throw Error('UNSUPPORTED_SURFACE_ACTION');
+            const client=id(body.client);
+            if(client==='pi'||(task.intakeClosed && !['close','take'].includes(body.action)))throw Error('SURFACE_UNAVAILABLE');
+            result=await this.surfaces.operation(task,body,client,this.boundPort);
+          }
+        }
         if (method === 'GET' && path.length === 2) result = this.detail(task);
         if (method === 'GET' && path.length === 3) switch (path[2]) {
           case 'workspace-review': result = url.searchParams.has('turn') ? readReview(this.store,task,id(url.searchParams.get('turn'))) : await workspaceReview(this.store,task); break;
@@ -3150,7 +3183,7 @@ export class PiHost {
               targetCommandId:task.currentCommandId, canSteer:detail.capabilities.steer, canFollowUp:detail.capabilities.followUp, cursor:this.store.lastEventSeq(task.taskId),
               reviewTurns:this.store.db.prepare('SELECT key FROM operations WHERE task=? ORDER BY rowid').all(task.taskId)
                 .map(r=>String(r.key)).filter(key=>Object.hasOwn(task.turns,key)),
-              supportsReviewAnchors:true, reviewSummaries:reviewSummaries(this.store,task.taskId),
+              supportsReviewAnchors:true, supportsSurfaces:this.supportsSurfaces(task), reviewSummaries:reviewSummaries(this.store,task.taskId),
               messages:(task.publicMessages || []).slice(-60).map((m:Row) => ({role:m.role,text:m.reviewComment?.text ?? m.text,reviewAnchor:m.reviewComment?.anchor,turn:m.commandId})),
               preview:this.live.get(task.taskId)?.preview?.text || '', activity:rows.reverse().map(r=>JSON.parse(String(r.value))),
               questions:Object.values(task.inputRequests || {}).filter((q:any)=>q.state === 'PENDING' && q.targetCommandId === task.currentCommandId && q.generation === task.generation)};
