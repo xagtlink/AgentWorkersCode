@@ -1,9 +1,10 @@
 import { createAgentSession, createEventBus, createExtensionRuntime, createMcpExtension, createSyntheticSourceInfo, loadSkillsFromDir, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type Extension, type ResourceLoader } from '@earendil-works/pi-coding-agent';
+import { Agent, setGlobalDispatcher } from 'undici';
 import { InMemoryCredentialStore, InMemoryModelsStore } from '@earendil-works/pi-ai';
 import { Type } from 'typebox';
 import { cloudFileAllowed } from './cloud-files.js';
 import { workspaceBash } from './workspace-bash.js';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
@@ -134,8 +135,47 @@ async function stop() {
 if (process.platform !== 'darwin') process.on('disconnect', () => { void stop(); setTimeout(() => process.exit(1), 2500).unref(); });
 process.on('SIGTERM', () => { void stop(); });
 
+// Optional HTTP sniffing for diagnosing provider request failures: with
+// PI_DEBUG_HTTP set, every fetch is logged to <sessionDir>/http-debug.log with
+// headers latency, status, undici cause codes and mid-stream aborts.
+function installHttpDebugLog(sessionDir: string) {
+  if (!process.env.PI_DEBUG_HTTP) return;
+  const logFile = join(sessionDir, 'http-debug.log');
+  const log = (entry: any) => { try { appendFileSync(logFile, JSON.stringify(entry) + '\n'); } catch {} };
+  const orig = globalThis.fetch;
+  globalThis.fetch = (async (input: any, initArg: any) => {
+    const url = typeof input === 'string' ? input : input?.url;
+    const t0 = Date.now();
+    try {
+      const res = await orig(input, initArg);
+      log({ url, t: new Date(t0).toISOString(), status: res.status, headersMs: Date.now() - t0 });
+      if (!res.body) return res;
+      let closed = false;
+      const reader = res.body.getReader();
+      const wrapped = new ReadableStream({
+        async pull(controller: any) {
+          if (closed) return;
+          try { const { done, value } = await reader.read(); if (done) { closed = true; log({ url, streamEndMs: Date.now() - t0 }); controller.close(); } else controller.enqueue(value); }
+          catch (e: any) { log({ url, streamErrMs: Date.now() - t0, name: e?.name, msg: String(e?.message ?? e).slice(0, 160), causeCode: e?.cause?.code, causeMsg: String(e?.cause?.message ?? '').slice(0, 160) }); throw e; }
+        },
+        cancel(reason: any) { return reader.cancel(reason); },
+      } as any);
+      return new Response(wrapped, { status: res.status, statusText: res.statusText, headers: res.headers });
+    } catch (e: any) {
+      log({ url, t: new Date(t0).toISOString(), errMs: Date.now() - t0, name: e?.name, msg: String(e?.message ?? e).slice(0, 160), causeCode: e?.cause?.code, causeMsg: String(e?.cause?.message ?? '').slice(0, 160) });
+      throw e;
+    }
+  }) as typeof fetch;
+}
+
 async function init(config: any) {
   if (config.executionMode === 'CONTEXT_ONLY' && ['macCapabilities','mcpServers','extensions'].some(k => (config[k] ?? []).length)) throw new Error('CONTEXT_ONLY_RESOURCE_DENIED');
+  // Model traffic on this host transits a system-wide proxy that stalls new
+  // connections under bursts; undici's default 10s connect budget fired as
+  // MODEL_REQUEST_FAILED before requests ever reached the provider. Allow a
+  // minute for connect/TLS and keep stream budgets above the SDK timeout.
+  setGlobalDispatcher(new Agent({ connect: { timeout: 60_000 }, headersTimeout: 620_000, bodyTimeout: 620_000 }));
+  installHttpDebugLog(config.sessionDir);
   const cloudFiles = typeof config.cloudDevOperation === 'string';
   if (cloudFiles) {
     config.macCapabilities = [];
@@ -296,7 +336,11 @@ async function init(config: any) {
   };
   manager = config.sessionFile ? SessionManager.open(config.sessionFile, config.sessionDir, config.workspace) : SessionManager.create(config.workspace, config.sessionDir);
   ({ session } = await createAgentSession({ cwd: config.workspace, agentDir, modelRuntime, model, thinkingLevel: config.model.effort ?? 'low', resourceLoader: resources,
-    sessionManager: manager, settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
+    // Turn-level retry absorbs transient provider failures — connection
+    // timeouts, resets and mid-stream terminations all land as
+    // stopReason "error" and are safely reissued with the same context
+    // (observed as MODEL_REQUEST_FAILED under parallel task bursts).
+    sessionManager: manager, settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: true, provider: { maxRetries: 3 } } }),
     tools: effectiveAllowlist, customTools: config.executionMode === 'CONTEXT_ONLY' ? [] : [...managedBash,...surfaces,...(config.macCapabilities ?? []).map((tool: any) => ({
       ...tool,
       async execute(toolCallId: string, input: any, signal?: AbortSignal) {

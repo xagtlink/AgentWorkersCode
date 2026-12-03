@@ -667,7 +667,7 @@ export class PiHost {
       this.assertModelReferences(task);
       this.prepareResources(taskId);
       const environment: NodeJS.ProcessEnv = {};
-      for (const key of ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY']) if (process.env[key]) environment[key] = process.env[key];
+      for (const key of ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', 'PI_DEBUG_HTTP', task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY']) if (process.env[key]) environment[key] = process.env[key];
       for (const key of task.modelBinding.headerEnvKeys ?? []) { const raw = process.env[key]; if (raw !== undefined) environment[key] = taskLlmHeaderValue(key, raw, taskId); }
       const envCopied: string[] = [];
       for (const key of task.environment?.envAllowlist ?? []) if (process.env[key]) { environment[key] = process.env[key]; envCopied.push(key); }
