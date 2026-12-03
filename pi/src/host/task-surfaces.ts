@@ -5,6 +5,8 @@ import {fileURLToPath} from 'node:url';
 import type {ServerResponse} from 'node:http';
 import {digest,id,type Row,type Store} from './store.js';
 
+import {AioSandboxes,aioImage,previewUrl} from './aio-sandbox.js';
+
 type Kind='browser'|'window';
 function kindOf(value:unknown):Kind {if(value==='browser'||value==='window')return value;throw Error('INVALID_SURFACE_KIND');}
 
@@ -38,7 +40,7 @@ class Helper {
   async call(op:string,args:Row={}):Promise<any>{
     if(!this.child.connected)throw Error('SURFACE_CLOSED');
     const requestId=randomUUID();
-    const timer=setTimeout(()=>this.close(),15000);
+const timer=setTimeout(()=>this.close(),args.container && op==='open'?85000:15000);
     try{return await new Promise((resolve,reject)=>{
       this.pending.set(requestId,{resolve,reject});
       this.child.send({...args,op,id:requestId},err=>{if(err){this.pending.delete(requestId);reject(Error('SURFACE_CLOSED'));}});
@@ -50,13 +52,16 @@ class Helper {
     timer.unref();void this.finished.then(()=>clearTimeout(timer));return this.finished;}
 }
 type Surface={task:string;kind:Kind;session:string;epoch:string;owner:'human'|'pi';client:string;title:string;allowInput:boolean;
+  execution:'local'|'aio';snapshotDigest?:string;preparing?:Promise<{container:string;snapshotDigest:string}>;dropping?:Promise<void>;
   helper:Helper;busy?:Promise<unknown>;changing?:boolean;ready:boolean;key?:string;expires?:NodeJS.Timeout;viewers:Set<ServerResponse>;frame?:string};
 
 export class TaskSurfaces {
   private sessions=new Map<string,Surface>();
-  constructor(private readonly store:Store){}
+  private readonly aio:AioSandboxes;
+  constructor(private readonly store:Store){this.aio=new AioSandboxes(store);}
   private key(task:string,kind:Kind){return task+'/'+kind;}
-  private info(s:Surface,client?:string){return {kind:s.kind,session:s.session,epoch:s.epoch,owner:s.owner,mine:s.owner==='human'&&s.client===client,title:s.title,allowInput:s.allowInput};}
+  private location(s:Surface){return {execution:s.execution,...(s.execution==='aio'?{environmentId:s.session,image:aioImage,snapshotDigest:s.snapshotDigest}:{})};}
+  private info(s:Surface,client?:string){return {...this.location(s),kind:s.kind,session:s.session,epoch:s.epoch,owner:s.owner,mine:s.owner==='human'&&s.client===client,title:s.title,allowInput:s.allowInput};}
   list(task:string,client:string){return [...this.sessions.values()].filter(s=>s.task===task && s.ready).map(s=>this.info(s,client));}
   async windows(){
     if(process.platform!=='win32')throw Error('WINDOWS_DESKTOP_REQUIRED');
@@ -64,39 +69,54 @@ export class TaskSurfaces {
   }
   private drop(s:Surface){
     if(this.sessions.get(this.key(s.task,s.kind))!==s)return;
+    if(s.dropping)return s.dropping;
     s.ready=false;clearTimeout(s.expires);
     for(const res of s.viewers)res.end();
-    return s.helper.close().then(()=>{
-      const key=this.key(s.task,s.kind);
-      if(this.sessions.get(key)!==s)return;
-      this.sessions.delete(key);
-      this.store.event(this.store.task(s.task),'SURFACE_CLOSED',{surface:s.kind,session:s.session});
-    });
+    s.dropping=(async()=>{
+      await s.helper.close();
+      await s.preparing?.catch(()=>{});
+      try{
+        if(s.execution==='aio')await this.aio.release(s.session);
+      }finally{
+        this.sessions.delete(this.key(s.task,s.kind));
+        this.store.event(this.store.task(s.task),'SURFACE_CLOSED',{surface:s.kind,session:s.session,...this.location(s)});
+      }
+    })();
+    return s.dropping;
   }
-  close(task?:string){return Promise.all([...this.sessions.values()].filter(s=>!task||task===s.task).map(s=>this.drop(s)));}
+  async close(task?:string){await Promise.allSettled([...this.sessions.values()].filter(s=>!task||task===s.task).map(s=>this.drop(s)));if(!task)await this.aio.shutdown();}
   async dispatch(task:Row,input:Row,client:string,hostPort:number){
     const kind=kindOf(input.kind),key=this.key(task.taskId,kind);
     let s=this.sessions.get(key);
     const human=client!=='pi';
     if(input.action==='open' && human){
       if(s)throw Error('SURFACE_ALREADY_OPEN');
+      const execution=input.execution===undefined?'local':input.execution;
+      if(execution!=='local' && !(execution==='aio'&&kind==='browser'))throw Error('INVALID_EXECUTION_LOCATION');
       const targetKey=kind==='window'?String(input.target?.pid)+'/'+String(input.target?.windowId):undefined;
       if(targetKey && [...this.sessions.values()].some(other=>other.key===targetKey))throw Error('WINDOW_ALREADY_SHARED');
       const entry:Surface={task:task.taskId,kind,session:randomUUID(),epoch:randomUUID(),owner:'human',client,ready:false,allowInput:kind==='browser'||input.allowInput===true,
-        title:'',helper:new Helper(),key:targetKey,viewers:new Set()};
+        title:'',execution,helper:new Helper(),key:targetKey,viewers:new Set()};
       this.sessions.set(key,entry);
-      entry.helper.events.once('closed',()=>{void this.drop(entry);});
+      entry.helper.events.once('closed',()=>{void this.drop(entry)?.catch(()=>{});});
       entry.helper.events.on('frame',(jpeg:string)=>{
         entry.frame=jpeg;
         for(const res of entry.viewers)if(!res.destroyed && !res.writableNeedDrain)res.write(jpeg+'\n');
       });
       try{
-        const result=await entry.helper.call('open',{kind,url:input.url,hostPort,target:input.target});
-        if(this.sessions.get(key)!==entry)throw Error('SURFACE_CLOSED');
+        let container:string|undefined;
+        if(execution==='aio'){
+          entry.preparing=this.aio.provision(entry.session,task.taskId,task.workspace,input.previewDir,task.writeScope?.denyPaths);
+          const allocation=await entry.preparing;
+          container=allocation.container;entry.snapshotDigest=allocation.snapshotDigest;
+          if(entry.dropping)throw Error('SURFACE_CLOSED');
+        }
+        const result=await entry.helper.call('open',{kind,url:container?previewUrl:input.url,container,hostPort,target:input.target});
+        if(entry.dropping||this.sessions.get(key)!==entry)throw Error('SURFACE_CLOSED');
         entry.ready=true;entry.title=result.title||result.url;
-        if(kind==='window')entry.expires=setTimeout(()=>this.drop(entry),10*60_000);
+        if(kind==='window'||execution==='aio')entry.expires=setTimeout(()=>{void this.drop(entry)?.catch(()=>{});},kind==='window'?10*60_000:30*60_000).unref();
         return this.info(entry,client);
-      }catch(e){this.drop(entry);throw e;}
+      }catch(e){await this.drop(entry);throw e;}
     }
     if(!s?.ready)throw Error('SURFACE_NOT_SHARED');
     if(input.action==='observe' && !human && s.owner!=='pi')throw Error('HUMAN_IN_CONTROL');
@@ -138,8 +158,11 @@ export class TaskSurfaces {
     }
     if(body.turn!==task.currentCommandId)throw Error('NATIVE_TARGET_CHANGED');
     const op=this.store.accept(body.requestKey,task.taskId,request,{kind:'SURFACE_ACTION',state:'DISPATCHING',turn:body.turn,segmentId:task.segmentId});
+    const active=this.sessions.get(this.key(task.taskId,body.kind));
     try{
       const value=await this.dispatch(task,body,client,hostPort);
+      const surface=active??this.sessions.get(this.key(task.taskId,body.kind));
+      if(surface)Object.assign(op,this.location(surface),{surfaceSession:surface.session});
       op.state='APPLIED';return value;
     }catch(e){
       op.reasonCode=e instanceof Error && /^[A-Z][A-Z0-9_]+$/.test(e.message)?e.message:'SURFACE_OPERATION_UNCONFIRMED';
@@ -147,7 +170,7 @@ export class TaskSurfaces {
       throw Error(op.reasonCode);
     }finally{
       this.store.saveOperation(op);
-      this.store.event(task,'SURFACE_ACTION',{requestKey:op.requestKey,action:body.action,surface:body.kind,turn:body.turn,status:op.state});
+      this.store.event(task,'SURFACE_ACTION',{requestKey:op.requestKey,action:body.action,surface:body.kind,turn:body.turn,status:op.state,actor:client==='pi'?'pi':'human',execution:op.execution,environmentId:op.environmentId,snapshotDigest:op.snapshotDigest});
     }
   }
   async frames(task:string,session:string,res:ServerResponse){
@@ -157,7 +180,7 @@ export class TaskSurfaces {
     s.viewers.add(res);
     res.once('close',()=>{
       s.viewers.delete(res);
-      if(!s.viewers.size){s.frame=undefined;void s.helper.call('stream',{on:false}).catch(()=>{});}
+      if(!s.viewers.size && s.ready){s.frame=undefined;void s.helper.call('stream',{on:false}).catch(()=>{});}
     });
     if(s.frame)res.write(s.frame+'\n');
     if(s.viewers.size===1)await s.helper.call('stream',{on:true}).catch(()=>res.end());

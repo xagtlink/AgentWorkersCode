@@ -1,5 +1,7 @@
 # Pi native Worker
 
+从 Sage Code 操作任务网页时，可以选择本机浏览器或独立的 AIO 容器。[AIO 安装、执行范围与资源限制](resources/aio/README.md)
+
 W1 ordinary Worker implemented in TypeScript, tested on Windows x64 with Node 24.16.0 and macOS arm64 with Node 24.22.1 and the exact Pi SDK 1.4.0 npm tarball. A managed child calls `createAgentSession()` directly. It does not use the Pi CLI, CLI RPC, a JVM, or the user's installed Pi/profile. `package-lock.json` and `UPSTREAM.lock.json` pin the build inputs. Each upstream component retains its own license.
 
 The host binds only `127.0.0.1`, requires a 24+ character owner bearer token, rejects browser Origins, and supports the existing `/local/v1` consumer plus `/worker-host/v1/manifest`, `/capabilities`, and read-only `/operations/lookup`. The optional `X-Worker-Local-Store` header fences stale store references. API clients retain the original request key and query it after an uncertain response.

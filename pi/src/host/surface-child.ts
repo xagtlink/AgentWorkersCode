@@ -10,7 +10,7 @@ process.on('message',async(msg:any)=>{
     let value;
     if(msg.op==='open' && msg.kind==='browser'){
       browser=new (await import('./task-browser.js')).TaskBrowser();
-      value=await browser.open(msg.url,msg.hostPort,jpeg=>send({jpeg}));
+      value=await browser.open(msg.url,msg.hostPort,jpeg=>send({jpeg}),msg.container);
     }else if(msg.op==='windows' || msg.op==='open' && msg.kind==='window'){
       if(process.platform!=='win32')throw Error('WINDOWS_DESKTOP_REQUIRED');
       native??=new (await import('./task-window.js')).TaskWindow();

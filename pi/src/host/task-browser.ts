@@ -1,5 +1,6 @@
 import {chromium,type Browser,type Page,type CDPSession,type ElementHandle} from 'playwright';
 import {randomUUID} from 'node:crypto';
+import {aioTransport} from './aio-sandbox.js';
 
 export class TaskBrowser {
   private browser?:Browser;
@@ -12,12 +13,12 @@ export class TaskBrowser {
   readonly width=960;
   readonly height=600;
 
-  async open(address:string,hostPort:number,frame:(jpeg:string)=>void) {
+  async open(address:string,hostPort:number,frame:(jpeg:string)=>void,container?:string) {
     const url=new URL(address);
     if (!['http:','https:'].includes(url.protocol) || !['localhost','127.0.0.1','[::1]'].includes(url.hostname)
-      || !url.port || Number(url.port)===hostPort || url.username || url.password) throw Error('LOCAL_DEV_URL_REQUIRED');
+      || !url.port || (!container && Number(url.port)===hostPort) || url.username || url.password) throw Error('LOCAL_DEV_URL_REQUIRED');
     this.origin=url.origin;
-    this.browser=await chromium.launch({chromiumSandbox:true});
+    this.browser=container ? await chromium.connectOverCDP(await aioTransport(container),{timeout:12000}) : await chromium.launch({chromiumSandbox:true});
     const context=await this.browser.newContext({viewport:{width:this.width,height:this.height},acceptDownloads:false,serviceWorkers:'block'});
     await context.route('**/*',route=>new URL(route.request().url()).origin===url.origin ? route.continue():route.abort());
     await context.routeWebSocket('**/*',socket=>{
