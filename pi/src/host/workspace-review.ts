@@ -4,6 +4,8 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { Store, hash, publicText, type Row } from './store.js';
 
+import { commandsForTurn, observedTests } from './command-review.js';
+
 const exec = promisify(execFile);
 const maxBytes = 192 * 1024;
 async function git(root: string, args: string[], comparingNewFile = false, signal?: AbortSignal, index?:string): Promise<string> {
@@ -40,13 +42,20 @@ export function testsForTurn(store: Store, task: Row) {
       if (test) { test.status = event.isError ? 'FAILED' : 'PASSED'; test.output = redact(String(event.result || event.detail || '')); }
     }
   }
-  return [...tests.values()];
+  const managed=commandsForTurn(store,task);
+  for (const cmd of managed) {
+    const test=tests.get(cmd.id);
+    if(test) test.status=['RUNNING','TIMED_OUT','CANCELLED','INTERRUPTED'].includes(cmd.state) ? cmd.state : 'UNVERIFIED';
+  }
+  for (const [id,test] of observedTests(store,task)) tests.set(id,test);
+  return [...tests.values()].map(test=>test.status==='RUNNING' && ['CANCELLED','FAILED','UNKNOWN','BUDGET_EXCEEDED'].includes(task.state) ? {...test,status:'INTERRUPTED'} : test);
 }
 
 export async function workspaceReview(store: Store, task: Row, comparisonIndex?:string) {
   const forCheckpoint=!!comparisonIndex;
   const result = {taskId:task.taskId, storeId:store.identity.storeId, turn:task.currentCommandId, segmentId:task.segmentId,
     baseline:task.baseCommit, scope:'TASK_WORKSPACE', tests:forCheckpoint ? [] : testsForTurn(store, task),
+    commands:forCheckpoint ? [] : commandsForTurn(store,task),
     files:[] as {path:string; patch:string; status:string}[], bounded:false, observedAt:new Date().toISOString()};
   if (task.executionMode !== 'WORKSPACE_TASK' || !/^[a-f0-9]{40,64}$/.test(task.baseCommit)) throw new Error('WORKSPACE_REVIEW_UNAVAILABLE');
   const deadline = forCheckpoint ? AbortSignal.timeout(20000) : undefined;

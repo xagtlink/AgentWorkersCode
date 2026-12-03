@@ -12,6 +12,7 @@ export interface ReviewCheckpoint {
   tree: string | null;
   entries: Entry[];
   bounded: boolean;
+  freshCheckout?: true;
 }
 
 function git(root:string,args:string[],signal:AbortSignal,index?:string) {
@@ -23,7 +24,7 @@ function git(root:string,args:string[],signal:AbortSignal,index?:string) {
 
 // Build a Git tree from the task base and its publishable changes. Keeping the
 // real index out of this operation also preserves a user's partially staged file.
-export async function captureCheckpoint(store:Store,task:Row,side:'start'|'end'):Promise<ReviewCheckpoint> {
+export async function captureCheckpoint(store:Store,task:Row,side:'start'|'end',freshCheckout=false):Promise<ReviewCheckpoint> {
   let directory:string|undefined;
   try {
     const signal = AbortSignal.timeout(20000);
@@ -32,6 +33,11 @@ export async function captureCheckpoint(store:Store,task:Row,side:'start'|'end')
     if (relative(owned,root)!==task.taskId || !/^[0-9a-f]{40,64}$/.test(task.baseCommit)) throw Error('OWNED_WORKSPACE_REQUIRED');
     const common=(await git(root,['rev-parse','--path-format=absolute','--git-common-dir'],signal)).trim();
     if (await realpath(common)!==join(root,'.git')) throw Error('OWNED_GIT_DIRECTORY_REQUIRED');
+    if (freshCheckout) {
+      const tree=(await git(root,['rev-parse',task.baseCommit+'^{tree}'],signal)).trim();
+      if(!/^[a-f0-9]{40,64}$/.test(tree))throw Error('INVALID_REVIEW_TREE');
+      return {tree,entries:[],bounded:false,freshCheckout:true};
+    }
     directory = await mkdtemp(join(resolve(store.directory),'review-index-'));
     const index = join(directory,'index');
     await git(root,['read-tree',task.baseCommit],signal,index);

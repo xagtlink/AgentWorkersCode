@@ -18,6 +18,12 @@ On Windows x64, open **原生窗口** and choose the precise test window. Sharin
 
 Run the browser lease and replay regression with `$env:SAGE_TEST_BROWSER='1'` and `node --test test/task-surfaces.test.mjs` after building. The desktop repository's `scripts/sage-pi-surfaces-e2e.mjs` exercises both SDKs with a real model, a loopback test page and two same-title WinForms windows.
 
+### Repository toolchains and command review
+
+Desktop-managed workspace tasks inspect numeric Java and Node pins in the root version files, Maven properties, npm engines and the Shopizer Jenkins recipes. Pi probes locally installed executables, puts a matching version first in the task's PATH, and reports the requirement and selection to the workbench. Configure JAVA_HOME or NODE_HOME before starting Pi to point it at an installed runtime. On Windows, Pi also looks under the standard Java installation locations and the local software directories. A missing version remains visible in the workbench.
+
+The desktop Bash tool defaults to 120 seconds. The timeout parameter is in seconds. A command review retains the latest 16,384 characters of redacted output, its exit or timeout, and completed test summaries emitted by Maven Surefire, Jest, or Node's test runner. Task cancellation or model failure preserves the turn's Diff once the owned process tree is stopped. Project-local writes still belong to the task checkout. For tool caches that should stay out of the Diff, use the task's SAGE_PI_BUILD_CACHE directory.
+
 ### Local CLI and Sage Code
 
 The Windows Sage Code package starts its bundled Pi service on demand. Choose a Git repository with at least one commit and enter a task. Pi checks out the selected HEAD in its own workspace. The desktop can disconnect while the task continues. A local CLI with the central environment loaded can attach to the same service without setting `SAGE_PI_URL`. The default state directory is `~/.sage-pi/desktop`. The endpoint descriptor holds the local address and a per-boot nonce. The owner credential is derived from `WORKER_LOCAL_TOKEN`.

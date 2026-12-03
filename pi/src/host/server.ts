@@ -8,8 +8,10 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { Store, type Row, id, digest, exact, now, hash, publicText } from './store.js';
 import { git, gitBytes, inspectProject, artifacts, artifact } from './artifacts.js';
-import { workspaceReview } from './workspace-review.js';
+import { workspaceReview, redact } from './workspace-review.js';
 import { reviewComment } from './review-comment.js';
+import { selectToolchains } from './toolchains.js';
+import { recordCommand } from './command-review.js';
 import { readReview, reviewSummaries, startReview, sealReview } from './turn-review.js';
 import { Materials, MATERIAL_CHUNK_MAX } from './materials.js';
 import { FilesPool } from './files.js';
@@ -24,7 +26,7 @@ import { TaskSurfaces } from './task-surfaces.js';
 export const PI_VERSION = '1.4.0';
 // Our hosted variant reports sage-pi; a customer's stock pi install reports pi.
 export const ENGINE_ID = 'sage-pi';
-type Live = { preview?: { commandId: string; text: string; seq: number; truncated: boolean }; child: ChildProcess; stopping: boolean; ready: boolean; pending: Map<string, string>; stopped?: boolean; job?: WindowsJob; mac?: MacOwnership; pauseWaiters: Map<string, (reply: any) => void>; resumeWaiters: Map<string, (reply: any) => void>; runners?: Map<string, Promise<CommandRunner>>; runnerAdmissionClosed?: boolean; runnerProof?: Row };
+type Live = { freshCheckout?: boolean; preview?: { commandId: string; text: string; seq: number; truncated: boolean }; child: ChildProcess; stopping: boolean; ready: boolean; pending: Map<string, string>; stopped?: boolean; job?: WindowsJob; mac?: MacOwnership; pauseWaiters: Map<string, (reply: any) => void>; resumeWaiters: Map<string, (reply: any) => void>; runners?: Map<string, Promise<CommandRunner>>; runnerAdmissionClosed?: boolean; runnerProof?: Row };
 const quiescenceMethod = process.platform === 'win32' ? 'WINDOWS_JOB_ACTIVE_ZERO' : process.platform === 'darwin' ? MAC_QUIESCENCE_METHOD : 'OWNED_PROCESS_GROUP';
 /** A host-owned pipe session bound to a task workspace. Never a PTY: no ConPTY exists
  *  here, so `pty` is always false and resize stays unsupported. Output is a bounded
@@ -92,7 +94,7 @@ export class PiHost {
       await this.stop(taskId, { requestKey: 'deadline-' + task.segmentId, intent: 'STOP', generation: task.generation, nativeSessionId: task.nativeSessionId, nativeTurnId: task.nativeTurnId, targetCommandId: task.currentCommandId });
     }
   }
-  constructor(readonly config: { state: string; token: string; executionProfile?: string; childModule?: string; faultPoint?: string; pauseDeadlineMs?: number; resumeDeadlineMs?: number; maxActiveTasks?: number; macTools?: MacTaskTools; taskDeadlineMs?: number; ssePollMs?: number; sseHeartbeatMs?: number }) {
+  constructor(readonly config: { state: string; token: string; executionProfile?: string; childModule?: string; faultPoint?: string; pauseDeadlineMs?: number; resumeDeadlineMs?: number; maxActiveTasks?: number; macTools?: MacTaskTools; taskDeadlineMs?: number; ssePollMs?: number; sseHeartbeatMs?: number; desktopBuildTools?: boolean }) {
     if (!config.token || config.token.length < 24) throw new Error('LOCAL_TOKEN_REQUIRED');
     // Fail fast before the store lock is taken: a bad operator deadline would
     // otherwise be discovered only at the first task create.
@@ -650,12 +652,13 @@ export class PiHost {
       return;
     }
     if (!this.bindEnvironment(task)) return;
+    const freshCheckout=task.launchState!=='RESTORING'&&task.executionMode==='WORKSPACE_TASK';
     try {
       mkdirSync(resolve(task.workspace, '..'), { recursive: true }); mkdirSync(task.sessionDir, { recursive: true });
       if (task.launchState !== 'RESTORING' && task.executionMode === 'CONTEXT_ONLY') {
         mkdirSync(task.workspace, {recursive:true});
       } else if (task.launchState !== 'RESTORING') {
-        await this.prepareGit(taskId, this.store.directory, ['clone', '--no-hardlinks', '--no-checkout', this.project(task.projectId).path, task.workspace]);
+        await this.prepareGit(taskId, this.store.directory, ['clone', '--no-hardlinks', '--no-checkout', ...(this.config.desktopBuildTools && process.platform==='win32' ? ['--config','core.longpaths=true','--config','core.autocrlf=false'] : []), this.project(task.projectId).path, task.workspace]);
         if (this.store.task(taskId).intakeClosed) return;
         await this.prepareGit(taskId, task.workspace, ['checkout', '--detach', task.baseCommit]);
       }
@@ -667,11 +670,23 @@ export class PiHost {
       const envCopied: string[] = [];
       for (const key of task.environment?.envAllowlist ?? []) if (process.env[key]) { environment[key] = process.env[key]; envCopied.push(key); }
       if (envCopied.length) this.update(taskId, t => { t.environmentBinding = { ...t.environmentBinding, envCopied }; });
+      const workspaceCommands = !!this.config.desktopBuildTools && this.executionProfile==='native' && task.executionMode==='WORKSPACE_TASK';
+      if (workspaceCommands) {
+        for(const key of ['JAVA_HOME','NODE_HOME'])if(process.env[key])environment[key]=process.env[key];
+      }
+      const toolchains = workspaceCommands ? await selectToolchains(task.workspace,environment) : [];
+      if (workspaceCommands) {
+        environment.SAGE_PI_BUILD_CACHE=join(task.sessionDir,'build-cache');
+        mkdirSync(environment.SAGE_PI_BUILD_CACHE,{recursive:true});
+        if (toolchains.some(t=>t.engine==='node'&&t.status==='SELECTED'))environment.npm_config_cache=join(environment.SAGE_PI_BUILD_CACHE,'npm');
+        task=this.update(taskId,t=>{t.toolchains=toolchains;});
+      }
+      if(this.closed || task.intakeClosed)return;
       environment.PI_CODING_AGENT_DIR = join(task.sessionDir, 'profile'); environment.PI_TELEMETRY = 'off';
       const module = this.config.childModule ?? fileURLToPath(new URL('../engine/bootstrap.js', import.meta.url));
       const profileOptions = isNoForkProfile(this.executionProfile) ? { execPath: SANDBOX_EXEC, execArgv: ['-p', NO_FORK_POLICY, process.execPath] } : {};
       const child = fork(module, [], { ...profileOptions, cwd: task.workspace, env: environment, detached: process.platform !== 'win32', stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
-      const live: Live = { child, stopping: false, ready: false, pending: new Map(), pauseWaiters: new Map(), resumeWaiters: new Map() }; this.live.set(taskId, live);
+      const live: Live = { child, freshCheckout:workspaceCommands && freshCheckout, stopping: false, ready: false, pending: new Map(), pauseWaiters: new Map(), resumeWaiters: new Map() }; this.live.set(taskId, live);
       child.on('message', msg => { this.event(taskId, live, msg as Row); });
       child.on('exit', (code, signal) => {
         for (const w of live.pauseWaiters.values()) w({ type: 'pause_failed', code: 'NATIVE_PROCESS_EXITED_UNCONFIRMED' }); live.pauseWaiters.clear();
@@ -704,7 +719,7 @@ export class PiHost {
       }
       const macCapabilities = task.macToolBinding ? await this.config.macTools!.capabilities(task.macToolBinding) : [];
       if (this.closed || live.stopping || this.store.task(taskId).intakeClosed) return;
-      child.send({ type: 'init', executionMode: task.executionMode ?? 'WORKSPACE_TASK', cloudDevOperation: task.cloudDevOperation, surfaceTools:this.supportsSurfaces(task), macCapabilities, executionProfile: this.executionProfile, workspace: task.workspace, sessionDir: task.sessionDir, model: task.modelBinding, catalog: this.models().map(e => ({ name: e.name, baseUrl: e.baseUrl, apiKeyEnv: e.apiKeyEnv, headerEnvKeys: e.headerEnvKeys, api: e.api, contextWindow: e.contextWindow, maxTokens: e.maxTokens, ...(Array.isArray(e.efforts) ? { efforts: e.efforts } : {}), ...(e.contexts?.length ? { contexts: e.contexts } : {}) })), sessionFile: task.launchState === 'RESTORING' ? task.nativeSessionFile : undefined, probeEnv: task.environment?.envAllowlist ?? [], toolAllowlist: task.toolAllowlist,
+      child.send({ type: 'init', workspaceCommands, toolchains, executionMode: task.executionMode ?? 'WORKSPACE_TASK', cloudDevOperation: task.cloudDevOperation, surfaceTools:this.supportsSurfaces(task), macCapabilities, executionProfile: this.executionProfile, workspace: task.workspace, sessionDir: task.sessionDir, model: task.modelBinding, catalog: this.models().map(e => ({ name: e.name, baseUrl: e.baseUrl, apiKeyEnv: e.apiKeyEnv, headerEnvKeys: e.headerEnvKeys, api: e.api, contextWindow: e.contextWindow, maxTokens: e.maxTokens, ...(Array.isArray(e.efforts) ? { efforts: e.efforts } : {}), ...(e.contexts?.length ? { contexts: e.contexts } : {}) })), sessionFile: task.launchState === 'RESTORING' ? task.nativeSessionFile : undefined, probeEnv: task.environment?.envAllowlist ?? [], toolAllowlist: task.toolAllowlist,
         checkBudget: !!task.budget, checkWriteScope: !!task.writeScope,
         mcpServers: (task.mcpServers ?? []).map((s: Row) => ({ id: s.id, config: { command: s.command, args: s.args, env: s.env, exposure: 'direct', timeout: 30 } })),
         extensions: (task.declaredExtensions ?? []).map((e: Row) => ({ name: e.name })) });
@@ -713,6 +728,22 @@ export class PiHost {
       const reason = error instanceof Error && /^[A-Z][A-Z0-9_]+$/.test(error.message) ? error.message : 'LOCAL_LAUNCH_FAILED';
       this.failLaunch(taskId, reason);
     }
+  }
+  private async closeFailedTurn(taskId:string, live:Live, reasonCode:string) {
+    live.stopping=true;
+    this.update(taskId,t=>{t.intakeClosed=true;this.cancelQueuedTurns(t,reasonCode);});
+    try {
+      const stopped=await this.terminate(live).catch(()=>false);
+      if(stopped)await sealReview(this.store,{...this.store.task(taskId),state:'FAILED',reasonCode}).catch(()=>{});
+      if(this.closed)return;
+      this.update(taskId,t=>{
+        this.state(t,stopped?'FAILED':'UNKNOWN');
+        t.reasonCode=stopped?reasonCode:'PROCESS_QUIESCENCE_UNPROVEN';
+        t.quiescent=stopped;
+        this.markEffectsUnknown(t);
+        this.store.event(t,'NATIVE_FAILURE',{reasonCode:t.reasonCode});
+      });
+    } finally { if(!this.closed)this.releaseSlot(taskId); }
   }
   private failLaunch(taskId: string, reasonCode: string) {
     const live = this.live.get(taskId);
@@ -837,7 +868,9 @@ export class PiHost {
     };
     // Finish capturing the starting checkout before the engine can edit it.
     // A missing review remains observable without failing the user's coding task.
-    void startReview(this.store,task).then(send,send).catch(() => {
+    const freshCheckout=live.freshCheckout;
+    live.freshCheckout=false;
+    void startReview(this.store,task,freshCheckout).then(send,send).catch(() => {
       if (!this.closed && !live.stopping) this.failLaunch(task.taskId,'NATIVE_DISPATCH_FAILED');
     });
   }
@@ -903,7 +936,7 @@ export class PiHost {
   private event(taskId: string, live: Live, event: Row) {
     if (this.closed || this.live.get(taskId) !== live) return;
     let task = this.store.task(taskId);
-    if (live.stopping && !['stopped'].includes(event.type)) return;
+    if (live.stopping && !['stopped','workspace_command'].includes(event.type)) return;
     switch (event.type) {
       case 'ready':
         if (live.ready || task.intakeClosed) return;
@@ -988,10 +1021,17 @@ export class PiHost {
           if (op && op.taskId === taskId && op.state === 'DISPATCHING') { op.state = 'UNKNOWN'; op.detail = event.code; this.store.saveOperation(op); }
           return;
         }
+        if (this.config.desktopBuildTools && task.executionMode==='WORKSPACE_TASK') {
+          void this.closeFailedTurn(taskId,live,event.code);
+          return;
+        }
         this.update(taskId, t => { this.state(t, 'FAILED'); t.reasonCode = event.code; this.markEffectsUnknown(t); });
         this.failLaunch(taskId, event.code);
         return;
-      case 'tool_start': (task.effects ??= {})[event.toolCallId] = { toolName: event.toolName, status: 'STARTED', startedAt: now() }; this.store.event(task, 'TOOL_START', { toolName: event.toolName, toolCallId: event.toolCallId, isError: false, detail: event.detail ? publicText(String(event.detail).slice(0, 240)) : undefined }); break;
+      case 'workspace_command':
+        if(this.config.desktopBuildTools)recordCommand(this.store,task,{...event,output:redact(String(event.output ?? '').slice(-16384))});
+        return;
+      case 'tool_start': (task.effects ??= {})[event.toolCallId] = { toolName: event.toolName, status: 'STARTED', startedAt: now(), command: event.toolName==='bash' && this.config.desktopBuildTools ? redact(String(event.detail ?? '').slice(0,240)) : undefined }; this.store.event(task, 'TOOL_START', { toolName: event.toolName, toolCallId: event.toolCallId, isError: false, detail: event.detail ? publicText(String(event.detail).slice(0, 240)) : undefined }); break;
       case 'tool_end': { const entry = (task.effects ??= {})[event.toolCallId] ??= { toolName: event.toolName }; entry.status = 'SETTLED'; entry.settledAt = now(); entry.isError = event.isError ?? false; const preview = event.result != null ? publicText(String(event.result).slice(0, 4096)) : undefined; if (preview !== undefined) entry.resultPreview = preview; this.store.event(task, 'TOOL_END', { toolName: event.toolName, toolCallId: event.toolCallId, isError: event.isError ?? false, detail: event.detail ? publicText(String(event.detail).slice(0, 240)) : undefined, result: preview }); break; }
       case 'extension_error': this.store.event(task, 'EXTENSION_ERROR', { extensionPath: event.extensionPath, extensionEvent: event.event, error: publicText(String(event.error ?? '').slice(0, 500)) }); break;
       case 'gate_held':
@@ -1217,6 +1257,11 @@ export class PiHost {
     for (const w of live.resumeWaiters.values()) w(null); live.resumeWaiters.clear();
     const modelStopped = await this.terminate(live);
     const stopped = modelStopped && (!task.macToolBinding || this.store.task(taskId).macRemoteQuiescent === true);
+    if (stopped && this.config.desktopBuildTools) {
+      const reviewTask=this.store.task(taskId);
+      // The checkout is stable once our process tree is proven stopped.
+      await sealReview(this.store,{...reviewTask,state:'CANCELLED',reasonCode:deadlineCause?'TASK_DEADLINE_EXCEEDED':undefined}).catch(()=>{});
+    }
     this.update(taskId, t => {
       if (task.macToolBinding) t.localQuiescent = modelStopped;
       if (stopped) { t.quiescent = true; t.stopProof = { ownerBootId: this.bootId, pid: live.child.pid, method: this.quiescenceMethod, observedAt: now(), ...(live.runnerProof ?? {}) }; if (!['SUCCEEDED', 'FAILED', 'BUDGET_EXCEEDED', 'BINDING_UNAVAILABLE'].includes(t.state)) { this.state(t, 'CANCELLED'); if (deadlineCause) t.reasonCode = 'TASK_DEADLINE_EXCEEDED'; } }
@@ -3239,7 +3284,7 @@ export class PiHost {
               targetCommandId:task.currentCommandId, canStop:detail.capabilities.stop, queuedTurns:this.queuedTurns(task.taskId).map(op=>({requestKey:op.requestKey,text:publicText(op.request.content)})), canSteer:detail.capabilities.steer, canFollowUp:detail.capabilities.followUp, cursor:this.store.lastEventSeq(task.taskId),
               reviewTurns:this.store.db.prepare('SELECT key FROM operations WHERE task=? ORDER BY rowid').all(task.taskId)
                 .map(r=>String(r.key)).filter(key=>Object.hasOwn(task.turns,key)),
-              supportsReviewAnchors:true, supportsSurfaces:this.supportsSurfaces(task), reviewSummaries:reviewSummaries(this.store,task.taskId),
+              supportsReviewAnchors:true, supportsSurfaces:this.supportsSurfaces(task), toolchains:task.toolchains, reviewSummaries:reviewSummaries(this.store,task.taskId),
               messages:(task.publicMessages || []).slice(-60).map((m:Row) => ({role:m.role,text:m.reviewComment?.text ?? m.text,reviewAnchor:m.reviewComment?.anchor,turn:m.commandId})),
               recentTools:this.store.db.prepare("SELECT value FROM events WHERE task=? AND json_extract(value,'$.kind') IN ('TOOL_START','TOOL_END') ORDER BY seq DESC LIMIT 100").all(task.taskId).reverse().map(r=>JSON.parse(String(r.value))),
               preview:this.live.get(task.taskId)?.preview?.text || '', activity:rows.reverse().map(r=>JSON.parse(String(r.value))),

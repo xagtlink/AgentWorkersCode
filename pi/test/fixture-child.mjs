@@ -118,6 +118,13 @@ async function prompt(command) {
     finish(command.requestKey); return;
   }
   if (command.content === 'waiting') { inFlight = 'tool-wait-1'; send({ type: 'tool_start', toolName: 'write', toolCallId: 'tool-wait-1' }); setTimeout(() => { if (inFlight === 'tool-wait-1') { inFlight = null; send({ type: 'tool_end', toolName: 'write', toolCallId: 'tool-wait-1', isError: false }); tryQuiet(); } }, 250); return; }
+  if (['build-deadline','build-model-failure'].includes(command.content)) {
+    writeFileSync(join(config.workspace,'review.txt'),'captured before interruption\n');
+    send({type:'tool_start',toolName:'bash',toolCallId:'build',detail:'mvn verify'});
+    send({type:'workspace_command',toolCallId:'build',state:'RUNNING',output:'[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0 -- in com.example.FinishedTest\nWaiting for downstream work'});
+    if (command.content==='build-model-failure')setTimeout(()=>send({type:'failure',requestKey:command.requestKey,code:'MODEL_REQUEST_FAILED'}),100);
+    return;
+  }
   if (command.content === 'waiting-never') { inFlight = 'tool-stuck-1'; send({ type: 'tool_start', toolName: 'bash', toolCallId: 'tool-stuck-1' }); return; }
   if (command.content === 'fork-denied') {
     let probe;

@@ -38,6 +38,7 @@ export class Store {
     this.db.exec("CREATE INDEX IF NOT EXISTS tool_timeline ON events(task,seq) WHERE json_extract(value,'$.kind') IN ('TOOL_START','TOOL_END'); CREATE INDEX IF NOT EXISTS pending_follow_ups ON operations(task) WHERE json_extract(value,'$.kind')='QUEUED_FOLLOW_UP' AND json_extract(value,'$.state')='QUEUED';");
     // Derived, stable keyset index: task updates never move a directory entry.
     this.db.exec("CREATE TABLE IF NOT EXISTS task_directory (ordinal INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL UNIQUE); INSERT OR IGNORE INTO task_directory(task_id) SELECT id FROM tasks ORDER BY json_extract(value,'$.createdAt'),id;");
+    this.db.exec('CREATE TABLE IF NOT EXISTS command_reviews (task TEXT NOT NULL, turn TEXT NOT NULL, call TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(task,turn,call))');
     this.db.exec('CREATE TABLE IF NOT EXISTS turn_reviews (task TEXT NOT NULL, turn TEXT NOT NULL, segment TEXT NOT NULL, started TEXT NOT NULL, snapshot TEXT, review TEXT, PRIMARY KEY(task,turn))');
     this.db.exec('CREATE TABLE IF NOT EXISTS turn_review_summaries (task TEXT NOT NULL, turn TEXT NOT NULL, summary TEXT NOT NULL, PRIMARY KEY(task,turn))');
     const old = this.getMeta('identity');

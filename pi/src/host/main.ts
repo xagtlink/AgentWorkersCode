@@ -13,7 +13,7 @@ const workerToken = process.env[options['--token-env'] ?? 'WORKER_LOCAL_TOKEN'] 
 const desktop=mode==='serve'&&options['--discovery']==='desktop';
 const nonce=randomUUID();
 const state=options['--state']??(desktop?desktopState():join(homedir(), '.agent-gateway', 'pi', 'state'));
-const host = new PiHost({ macTools: MacTaskTools.fromEnvironment(), executionProfile: options['--execution-profile'], taskDeadlineMs: options['--task-deadline-ms'] === undefined ? undefined : Number(options['--task-deadline-ms']), state, token: desktop?desktopBearer(workerToken,nonce):workerToken });
+const host = new PiHost({ desktopBuildTools: desktop, macTools: MacTaskTools.fromEnvironment(), executionProfile: options['--execution-profile'], taskDeadlineMs: options['--task-deadline-ms'] === undefined ? undefined : Number(options['--task-deadline-ms']), state, token: desktop?desktopBearer(workerToken,nonce):workerToken });
 // Active registration: the owner mints a one-shot workerSecret on the gateway;
 // this worker redeems it once, advertising its own url + bearer. Retried —
 // a busy gateway must not kill the worker.

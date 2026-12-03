@@ -12,7 +12,7 @@ const token = 'deterministic-test-token-not-a-real-secret';
 function project() { const path = mkdtempSync(join(tmpdir(), 'nwf-pi-project-')); execFileSync('git', ['init', path], { stdio: 'ignore' }); writeFileSync(join(path, 'README.md'), 'baseline'); for (const args of [['add', '.'], ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'baseline']]) execFileSync('git', ['-C', path, ...args], { stdio: 'ignore' }); return path; }
 const fixture = fileURLToPath(new URL('./fixture-child.mjs', import.meta.url));
 async function wait(fn) { for (let n = 0; n < 200; n++) { const v = await fn(); if (v) return v; await new Promise(r => setTimeout(r, 25)); } throw new Error('WAIT_TIMEOUT'); }
-async function setup() { const state = mkdtempSync(join(tmpdir(), 'nwf-pi-state-')); const p = project(); const host = new PiHost({ state, token, childModule: fixture }); host.register('demo', p); const port = await host.listen(); return { host, state, project: p, call: client(port) }; }
+async function setup(desktopBuildTools=false) { const state = mkdtempSync(join(tmpdir(), 'nwf-pi-state-')); const p = project(); const host = new PiHost({ state, token, childModule: fixture, desktopBuildTools }); host.register('demo', p); const port = await host.listen(); return { host, state, project: p, call: client(port) }; }
 function client(port) { return async (path, body, headers = {}) => { const response = await fetch(`http://127.0.0.1:${port}${path.startsWith('/worker-host') ? '' : '/local/v1'}${path}`, { method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + token, ...(body ? { 'Content-Type': 'application/json', ...(body.requestKey ? { 'Idempotency-Key': body.requestKey } : {}) } : {}), ...headers }, body: body ? JSON.stringify(body) : undefined }); return { status: response.status, body: await response.json() }; }; }
 async function create(call, instruction = 'hello', extra = {}) { const pf = (await call('/task-preflights', { projectId: 'demo', engineId: 'sage-pi' })).body; const body = { requestKey: 'create-' + Math.random().toString(36).slice(2), projectId: 'demo', engineId: 'sage-pi', optionsRevision: pf.optionsRevision, instruction, ...extra }; const result = await call('/tasks', body); assert.equal(result.status, 202); return { request: body, taskId: result.body.taskId, receipt: result.body }; }
 const guard = t => ({ generation: t.generation, nativeSessionId: t.nativeSessionId, targetCommandId: t.currentCommandId });
@@ -267,6 +267,31 @@ test('serve --task-deadline-ms reaches task creation over real CLI plumbing', as
     assert.equal(c2.status, 202); assert.equal((await call('/tasks/' + c2.body.taskId)).body.deadlineMs, 90000);
   } finally { child.kill('SIGTERM'); await Promise.race([new Promise(d => child.once('exit', d)), new Promise(d => setTimeout(d, 5000))]); }
 });
+test('desktop retains completed suites, partial command log, and Diff on deadline or model failure', async () => {
+  const s = await setup(true);
+  try {
+    for (const mode of ['build-deadline','build-model-failure']) {
+      const {taskId}=await create(s.call,mode);
+      const base='/tasks/'+taskId;
+      if(mode==='build-deadline') {
+        await wait(async()=>s.host.store.db.prepare('SELECT 1 FROM command_reviews WHERE task=?').get(taskId));
+        await s.host.sweepTaskDeadlines(Date.now()+1000000);
+      }
+      const task=await wait(async()=>{
+        const detail=(await s.call(base)).body;
+        return ['CANCELLED','FAILED'].includes(detail.state) ? detail : null;
+      });
+      assert.equal(task.reasonCode,mode==='build-deadline'?'TASK_DEADLINE_EXCEEDED':'MODEL_REQUEST_FAILED');
+      const review=(await s.call(base+'/workspace-review?turn='+task.currentCommandId)).body;
+      assert.equal(review.coverage,'CAPTURED');
+      assert.match(review.files.find(f=>f.path==='review.txt').patch,/captured before interruption/);
+      assert.equal(review.tests[0].status,'PASSED');
+      assert.match(review.commands[0].output,/Waiting for downstream work/);
+      assert.equal(review.commands[0].state,mode==='build-deadline'?'TIMED_OUT':'INTERRUPTED');
+    }
+  } finally {await s.host.close();}
+});
+
 test('recorded task deadline drives sweepTaskDeadlines, not a hard-coded window', async () => {
   const s = await setup(); try {
     const c = await create(s.call, 'waiting-never', { deadlineMs: 60000 });

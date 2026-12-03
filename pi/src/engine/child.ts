@@ -2,6 +2,7 @@ import { createAgentSession, createEventBus, createExtensionRuntime, createMcpEx
 import { InMemoryCredentialStore, InMemoryModelsStore } from '@earendil-works/pi-ai';
 import { Type } from 'typebox';
 import { cloudFileAllowed } from './cloud-files.js';
+import { workspaceBash } from './workspace-bash.js';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -283,17 +284,20 @@ async function init(config: any) {
     ? toolAllowlist.filter(t => config.toolAllowlist.includes(t) || config.toolAllowlist.some((w: string) => w.endsWith('*') && t.startsWith(w.slice(0, -1))))
     : toolAllowlist;
   // No global profile, models.json, project extension, or unreviewed executable resource discovery.
+  const managedBash=config.workspaceCommands && effectiveAllowlist.includes('bash') ? [workspaceBash(config.workspace,send)] : [];
+  const toolchainNote = Array.isArray(config.toolchains) && config.toolchains.length
+    ? ' Repository toolchain selection: '+JSON.stringify(config.toolchains)+'. Check runtime versions before builds. If a required runtime is missing, report it. Bound every build/install command and report exits and tests separately.' : '';
   const resources: ResourceLoader = {
     getExtensions: () => ({ extensions, errors: extensionErrors, runtime: extensionRuntime }),
     getSkills: () => skillsResult, getPrompts: () => ({ prompts: [], diagnostics: [] }), getThemes: () => ({ themes: [], diagnostics: [] }),
     getAgentsFiles: () => ({ agentsFiles: [] }), getSystemPrompt: () => undefined, getSystemPromptSource: () => undefined,
-    getAppendSystemPrompt: () => [config.executionMode === 'CONTEXT_ONLY' ? 'Analyze only the explicitly supplied conversation and material text. No tools or workspace access are available. Do not claim any external observations or file effects.' : 'Work in the assigned workspace. Do not read or write outside this workspace. Never print credentials. Use ask_user when a user decision is necessary.'],
+    getAppendSystemPrompt: () => [config.executionMode === 'CONTEXT_ONLY' ? 'Analyze only the explicitly supplied conversation and material text. No tools or workspace access are available. Do not claim any external observations or file effects.' : 'Work in the assigned workspace. Do not read or write outside this workspace. Never print credentials. Use ask_user when a user decision is necessary.'+toolchainNote],
     getAppendSystemPromptSources: () => [], extendResources: () => {}, reload: async () => {},
   };
   manager = config.sessionFile ? SessionManager.open(config.sessionFile, config.sessionDir, config.workspace) : SessionManager.create(config.workspace, config.sessionDir);
   ({ session } = await createAgentSession({ cwd: config.workspace, agentDir, modelRuntime, model, thinkingLevel: config.model.effort ?? 'low', resourceLoader: resources,
     sessionManager: manager, settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
-    tools: effectiveAllowlist, customTools: config.executionMode === 'CONTEXT_ONLY' ? [] : [...surfaces,...(config.macCapabilities ?? []).map((tool: any) => ({
+    tools: effectiveAllowlist, customTools: config.executionMode === 'CONTEXT_ONLY' ? [] : [...managedBash,...surfaces,...(config.macCapabilities ?? []).map((tool: any) => ({
       ...tool,
       async execute(toolCallId: string, input: any, signal?: AbortSignal) {
         if (signal?.aborted || stopping) throw new Error('MAC_TOOLS_CLOSED');
