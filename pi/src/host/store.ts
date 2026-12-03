@@ -35,6 +35,7 @@ export class Store {
     try { this.owner.exec('PRAGMA busy_timeout=0; CREATE TABLE IF NOT EXISTS ownership (id INTEGER PRIMARY KEY); BEGIN EXCLUSIVE'); } catch { this.owner.close(); throw new Error('LOCAL_HOST_ALREADY_OWNS_STATE'); }
     this.db = new DatabaseSync(join(directory, 'ledger.sqlite'));
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS operations (key TEXT PRIMARY KEY,task TEXT NOT NULL,digest TEXT NOT NULL,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS events (task TEXT NOT NULL,seq INTEGER NOT NULL,value TEXT NOT NULL,PRIMARY KEY(task,seq)); CREATE TABLE IF NOT EXISTS artifacts (task TEXT NOT NULL,id TEXT NOT NULL,bytes BLOB NOT NULL,PRIMARY KEY(task,id)); CREATE TABLE IF NOT EXISTS child_messages (task TEXT NOT NULL,stream TEXT NOT NULL,seq INTEGER NOT NULL,collab TEXT,child TEXT,kind TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(stream,seq)); CREATE TABLE IF NOT EXISTS material_uploads (upload_key TEXT PRIMARY KEY,value TEXT NOT NULL);');
+    this.db.exec("CREATE INDEX IF NOT EXISTS tool_timeline ON events(task,seq) WHERE json_extract(value,'$.kind') IN ('TOOL_START','TOOL_END'); CREATE INDEX IF NOT EXISTS pending_follow_ups ON operations(task) WHERE json_extract(value,'$.kind')='QUEUED_FOLLOW_UP' AND json_extract(value,'$.state')='QUEUED';");
     // Derived, stable keyset index: task updates never move a directory entry.
     this.db.exec("CREATE TABLE IF NOT EXISTS task_directory (ordinal INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL UNIQUE); INSERT OR IGNORE INTO task_directory(task_id) SELECT id FROM tasks ORDER BY json_extract(value,'$.createdAt'),id;");
     this.db.exec('CREATE TABLE IF NOT EXISTS turn_reviews (task TEXT NOT NULL, turn TEXT NOT NULL, segment TEXT NOT NULL, started TEXT NOT NULL, snapshot TEXT, review TEXT, PRIMARY KEY(task,turn))');
@@ -68,6 +69,9 @@ export class Store {
     const value = { cursor: String(seq), sequence: String(seq), kind, occurredAt: now(), taskId: task.taskId, generation: task.generation, segmentId: task.segmentId, nativeSessionId: task.nativeSessionId, nativeTurnId: task.nativeTurnId, targetCommandId: task.currentCommandId, ...fields };
     this.db.prepare('INSERT INTO events VALUES (?,?,?)').run(task.taskId, seq, JSON.stringify(value));
     // Defer until the surrounding synchronous transaction has committed or rolled back.
+    const directory=Symbol.for('desktop-directory');
+    if(this.eventWake.listenerCount(directory)&&!['OUTPUT_DELTA','THINKING_DELTA','TOOL_START','TOOL_END','SURFACE_ACTION','ASSISTANT_MESSAGE'].includes(kind))
+      queueMicrotask(()=>this.eventWake.emit(directory));
     if (this.eventWake.listenerCount(task.taskId)) queueMicrotask(() => this.eventWake.emit(task.taskId));
     return value;
   }

@@ -4,6 +4,7 @@ import { Type } from 'typebox';
 import { cloudFileAllowed } from './cloud-files.js';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
 import { isNoForkProfile, RUNNER_PROFILE } from '../control/profiles.js';
 
@@ -25,6 +26,10 @@ const runnerRequests = new Map<string, (v: any) => void>();
 const surfaceRequests = new Map<string, (v:any)=>void>();
 let stopping = false;
 let directPrompt: { requestKey: string; waitingUser: boolean } | undefined;
+// Associate the SDK's native message object with its receipt. Two identical
+// instructions, or an extension rewriting their text, still have distinct identities.
+const submittingSteer = new AsyncLocalStorage<string>();
+const steeringReceipts = new WeakMap<object, string>();
 
 /** Boundary gate: while closed, the next autonomous model request is held inside
  *  `before_provider_request` and new tool admission is held inside `tool_call`
@@ -332,6 +337,14 @@ async function init(config: any) {
         return { content: [{ type: 'text', text: JSON.stringify(response) }], details: { inputRequestId } };
       },
     }] }));
+  // AgentSession.steer expands templates before calling the public Agent.steer
+  // method. Associate the resulting object on this session's private instance.
+  const enqueueSteer = session.agent.steer.bind(session.agent);
+  session.agent.steer = message => {
+    const key = submittingSteer.getStore();
+    if (key) steeringReceipts.set(message, key);
+    enqueueSteer(message);
+  };
   session.subscribe(event => {
     if (event.type === 'message_end' && event.message.role === 'assistant') {
       const message = event.message as any;
@@ -342,9 +355,14 @@ async function init(config: any) {
       send({ type: 'assistant', text: message.content.filter((p: any) => p.type === 'text').map((p: any) => p.text).join(''), usage: message.usage, failed, errorCode: failed ? cloudCode ?? 'MODEL_REQUEST_FAILED' : null });
     } else if (event.type === 'message_end' && event.message.role === 'user') {
       const content = event.message.content;
-      const requestKey = directPrompt?.waitingUser ? directPrompt.requestKey : undefined;
-      if (directPrompt) directPrompt.waitingUser = false;
-      send({ type: 'user_consumed', requestKey, text: typeof content === 'string' ? content : content.filter((p: any) => p.type === 'text').map((p: any) => p.text).join('') });
+      const text = typeof content === 'string' ? content : content.filter((p: any) => p.type === 'text').map((p: any) => p.text).join('');
+      let requestKey = steeringReceipts.get(event.message);
+      if (requestKey) steeringReceipts.delete(event.message);
+      else if (directPrompt?.waitingUser) {
+        directPrompt.waitingUser = false;
+        requestKey = directPrompt.requestKey;
+      }
+      send({ type: 'user_consumed', requestKey, text });
     } else if (event.type === 'message_update' && event.assistantMessageEvent?.type === 'text_delta') {
       // worker-events/1 OUTPUT_DELTA: the SDK already streams per-token text_delta
       // updates; forward just the increment so the host can keep the durable
@@ -426,7 +444,8 @@ process.on('message', (command: any) => {
       else send({ type: 'settled', requestKey: command.requestKey });
     } else if (command.type === 'steer') {
       await applyModel(command.model);
-      const disposition = await session.steer(command.content);
+      const activeSession = session;
+      const disposition = await submittingSteer.run(command.requestKey, () => activeSession.steer(command.content));
       send({ type: 'queued', requestKey: command.requestKey, disposition });
     } else if (command.type === 'answer') {
       const answer = questions.get(command.inputRequestId); if (!answer) throw new Error('NATIVE_INPUT_EXPIRED');

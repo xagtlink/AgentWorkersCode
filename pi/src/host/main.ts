@@ -1,3 +1,5 @@
+import {randomUUID} from 'node:crypto';
+import {desktopBearer,desktopState,publishDesktopEndpoint} from './desktop-endpoint.js';
 import { MacTaskTools } from './mac-tools.js';
 import { PiHost } from './server.js';
 import { request as httpsRequest } from 'node:https';
@@ -8,7 +10,10 @@ import { homedir } from 'node:os';
 const args = process.argv.slice(2); const mode = args.shift() ?? 'serve'; const options: Record<string, string> = {};
 for (let i = 0; i < args.length; i += 2) { if (!args[i].startsWith('--') || args[i + 1] === undefined) throw new Error('OPTION_VALUE_REQUIRED'); options[args[i]] = args[i + 1]; }
 const workerToken = process.env[options['--token-env'] ?? 'WORKER_LOCAL_TOKEN'] ?? (mode === 'init' ? 'registration-only-no-server-token' : '');
-const host = new PiHost({ macTools: MacTaskTools.fromEnvironment(), executionProfile: options['--execution-profile'], taskDeadlineMs: options['--task-deadline-ms'] === undefined ? undefined : Number(options['--task-deadline-ms']), state: options['--state'] ?? join(homedir(), '.agent-gateway', 'pi', 'state'), token: workerToken });
+const desktop=mode==='serve'&&options['--discovery']==='desktop';
+const nonce=randomUUID();
+const state=options['--state']??(desktop?desktopState():join(homedir(), '.agent-gateway', 'pi', 'state'));
+const host = new PiHost({ macTools: MacTaskTools.fromEnvironment(), executionProfile: options['--execution-profile'], taskDeadlineMs: options['--task-deadline-ms'] === undefined ? undefined : Number(options['--task-deadline-ms']), state, token: desktop?desktopBearer(workerToken,nonce):workerToken });
 // Active registration: the owner mints a one-shot workerSecret on the gateway;
 // this worker redeems it once, advertising its own url + bearer. Retried —
 // a busy gateway must not kill the worker.
@@ -31,7 +36,8 @@ if (mode === 'init') {
   const project = host.register(options['--project-id'], options['--project']); console.log(JSON.stringify({ registered: project.projectId, headRevision: project.headRevision, profileId: host.profileId, executionProfile: host.executionProfile })); await host.close();
 } else if (mode === 'serve') {
   const port = await host.listen(Number(options['--port'] ?? 0)); console.log('LOCAL_TASK_READY ' + JSON.stringify({ url: 'http://127.0.0.1:' + port, ...host.identity() }));
-  const standalone = options['--discovery'] === 'standalone';
+  if(desktop)publishDesktopEndpoint(state,'http://127.0.0.1:'+port,host.store.identity.storeId,nonce);
+  const standalone = desktop||options['--discovery'] === 'standalone';
   if (!standalone) registerToGateway(port);
   // Drop a registration card any local AgentLink service can pick up —
   // the file itself is the credential on a loopback-only trust boundary.

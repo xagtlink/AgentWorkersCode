@@ -1,3 +1,4 @@
+import {readDesktopEndpoint} from './desktop-endpoint.js';
 import { parseArgs } from 'node:util';
 import { randomUUID } from 'node:crypto';
 
@@ -11,14 +12,16 @@ async function main() {
   if (!action || !['start', 'status', 'review', 'receipt'].includes(action)) {
     throw new Error('Usage: sage-pi start --project ID --prompt TEXT [--request ID] | status/review --task ID | receipt --task ID --request ID');
   }
-  const endpoint = new URL(options.url || process.env.SAGE_PI_URL || '');
+  const explicit=options.url || process.env.SAGE_PI_URL;
+  const card=explicit?undefined:readDesktopEndpoint(process.env.WORKER_LOCAL_TOKEN||'');
+  const endpoint = new URL(explicit||card!.url);
   if (endpoint.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1' || endpoint.username || endpoint.password || endpoint.pathname !== '/' || endpoint.search || endpoint.hash) throw new Error('Expected local SAGE_PI_URL');
-  const token = process.env.WORKER_LOCAL_TOKEN;
+  const token = card?.token??process.env.WORKER_LOCAL_TOKEN;
   if (!token) throw new Error('WORKER_LOCAL_TOKEN is required');
   async function call(path: string, body?: Record<string, unknown>) {
     const response = await fetch(endpoint.origin + '/local/v1/' + path, {
       method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(30000),
-      headers: {authorization: 'Bearer ' + token, 'content-type': 'application/json', ...(body?.requestKey ? {'idempotency-key': String(body.requestKey)} : {})},
+      headers: {authorization: 'Bearer ' + token, ...(card?{'x-worker-local-store':card.storeId}:{}), 'content-type': 'application/json', ...(body?.requestKey ? {'idempotency-key': String(body.requestKey)} : {})},
       body: body ? JSON.stringify(body) : undefined,
     });
     const data = await response.json() as Record<string, any>;

@@ -66,6 +66,30 @@ test('compatible API durable same-key replay, followup, stop, sealed byte artifa
     assert.equal(readFileSync(join(d.workspace, 'dispatch-count.txt'), 'utf8').trim().split('\n').length, 2); await restarted.close();
   } finally { await s.host.close(); }
 });
+test('desktop queue survives client retries, seals the previous turn, and fences stale stops',async()=>{
+  const s=await setup();
+  try{
+    const created=await create(s.call,'question'),base='/tasks/'+created.taskId;
+    await wait(async()=>(await s.call(base+'/input-requests')).body.items[0]);
+    const initial=(await s.call(base)).body,guarded=guard(initial);
+    const q={...guarded,requestKey:'next-one',content:'question'};
+    assert.equal((await s.call(base+'/turn-queue',q)).body.state,'QUEUED');
+    assert.equal((await s.call(base+'/turn-queue',q)).body.state,'QUEUED');
+    assert.equal((await s.call(base+'/turn-queue',{...q,content:'changed'})).body.code,'IDEMPOTENCY_CONFLICT');
+    await s.call(base+'/turn-queue',{...q,requestKey:'next-two',content:'never start after stop'});
+    assert.deepEqual((await s.call(base+'/workbench-view')).body.queuedTurns.map(op=>op.requestKey),['next-one','next-two']);
+    await s.call(base+'/input-requests/q1/responses',{...guarded,requestKey:'release-first',response:{value:'yes'}});
+    const next=await wait(async()=>{const t=(await s.call(base)).body;return t.currentCommandId==='next-one'&&t.state==='RUNNING'&&t;});
+    assert.equal(next.nativeSessionId,initial.nativeSessionId);
+    assert.equal((await s.call(base+'/workspace-review?turn='+initial.currentCommandId)).body.coverage,'CAPTURED');
+    assert.equal((await s.call(base+'/commands',{...guarded,requestKey:'stale-stop',intent:'STOP'})).body.code,'NATIVE_TARGET_CHANGED');
+    const stopped=await s.call(base+'/commands',{...guard(next),requestKey:'stop-next',intent:'STOP'});
+    assert.equal(stopped.body.state,'APPLIED');
+    assert.equal((await s.call(base+'/interaction-requests/next-two')).body.state,'CANCELLED');
+    assert.equal((await s.call(base+'/turn-queue',q)).body.state,'CONSUMED');
+  }finally{await s.host.close();}
+});
+
 test('pending questions bind original generation and selection; steer has consumption evidence', async () => {
   const s = await setup(); try {
     const c = await create(s.call, 'question'); const q = await wait(async () => (await s.call(`/tasks/${c.taskId}/input-requests`)).body.items[0]);

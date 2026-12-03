@@ -109,6 +109,7 @@ export class PiHost {
     // rows and staged bytes must outlive the agent session that produced them.
     this.files = new FilesPool(this.store.directory);
     for (const task of this.store.tasks()) {
+      this.cancelQueuedTurns(task,'HOST_RESTARTED');
       if (task.state === 'PAUSED' && task.checkpointManifest && (process.platform === 'win32' || task.quiescent && task.stopProof?.method === this.quiescenceMethod)) {
         // Windows owns kill-on-close Jobs. macOS requires a prior durable no-fork
         // teardown proof; an abrupt crash without that proof stays UNKNOWN.
@@ -383,7 +384,10 @@ export class PiHost {
     return this.executionProfile==='native' && task.executionMode==='WORKSPACE_TASK' && !task.cloudDevOperation && process.env.SAGE_PI_CLOUD_DEV!=='1';
   }
   private state(task: Row, state: string) {
-    if(['CANCELLED','FAILED','BUDGET_EXCEEDED'].includes(state))this.surfaces.close(task.taskId);
+    if(['CANCELLED','FAILED','BUDGET_EXCEEDED','BINDING_UNAVAILABLE'].includes(state)){
+      this.cancelQueuedTurns(task,'TURN_ENDED_WITHOUT_SUCCESS');
+      void this.surfaces.close(task.taskId);
+    }
     task.state = state; task.turns[task.currentCommandId] = { state, nativeTurnId: task.nativeTurnId };
     // Timing fields carry real recorded facts only. The first terminal-state
     // transition of an execution episode stamps endedAt (completedAt for a
@@ -676,6 +680,7 @@ export class PiHost {
         this.update(taskId, t => {
           if (!live.stopping) {
             t.intakeClosed = true;
+            this.cancelQueuedTurns(t, 'NATIVE_PROCESS_EXITED');
             if (!TASK_TERMINAL_STATES.includes(t.state)) { this.state(t, 'UNKNOWN'); t.reasonCode = 'NATIVE_PROCESS_EXITED_UNCONFIRMED'; }
             this.markEffectsUnknown(t);
           }
@@ -720,6 +725,7 @@ export class PiHost {
     }
     this.update(taskId, t => {
       t.intakeClosed = true;
+      this.cancelQueuedTurns(t, reasonCode);
       if (!TASK_TERMINAL_STATES.includes(t.state)) {
         const undispatched = t.launchState !== 'DISPATCH_STARTED';
         this.state(t, undispatched ? 'FAILED' : 'UNKNOWN');
@@ -846,6 +852,29 @@ export class PiHost {
     if (this.config.faultPoint === 'dispatching') { process.exit(91); }
     this.sendTurn(task,live,requestKey,content);
   }
+  private queuedTurns(taskId:string):Row[] {
+    return this.store.db.prepare("SELECT value FROM operations WHERE task=? AND json_extract(value,'$.kind')='QUEUED_FOLLOW_UP' AND json_extract(value,'$.state')='QUEUED' ORDER BY rowid")
+      .all(taskId).map(row=>JSON.parse(String(row.value)));
+  }
+  private cancelQueuedTurns(task:Row,reason:string){
+    for(const op of this.queuedTurns(task.taskId)){
+      op.state='CANCELLED';op.reasonCode=reason;this.store.saveOperation(op);
+      this.store.event(task,'QUEUE_CANCELLED',{requestKey:op.requestKey,reasonCode:reason});
+    }
+  }
+  private enqueue(task:Row,body:Row){
+    const previous=this.replay(body);
+    if(previous){if(previous.taskId!==task.taskId)throw Error('IDEMPOTENCY_CONFLICT');return previous;}
+    this.guard(task,body);this.assertUnsealed(task);
+    if(task.state!=='RUNNING'||task.intakeClosed||!this.live.get(task.taskId)?.child.connected||this.transitionsInFlight.has(task.taskId))throw Error('NATIVE_NOT_RUNNING');
+    if(typeof body.content!=='string'||!body.content.trim()||Buffer.byteLength(body.content)>16384)throw Error('INVALID_NATIVE_CONTENT');
+    if(this.queuedTurns(task.taskId).length>=16)throw Error('TURN_QUEUE_FULL');
+    return this.store.transaction(()=>{
+      const op=this.store.accept(body.requestKey,task.taskId,body,{kind:'QUEUED_FOLLOW_UP',state:'QUEUED',ownerEpoch:task.ownerEpoch});
+      this.store.event(task,'TURN_QUEUED',{requestKey:op.requestKey});
+      return op;
+    });
+  }
   private finishReviewedTurn(taskId: string, live: Live, command: string) {
     this.settlingReviews.delete(live);
     if (this.closed || live.stopping || this.live.get(taskId) !== live) return;
@@ -859,6 +888,16 @@ export class PiHost {
     else if (!['BUDGET_EXCEEDED', 'BINDING_UNAVAILABLE'].includes(task.state)) { this.state(task, final); if (final === 'FAILED') task.reasonCode = task.nativeFailure; }
     task.nativeIdle = true;
     this.store.transaction(() => { this.store.save(task); this.store.event(task, 'NATIVE_SETTLED'); });
+    if(task.state==='SUCCEEDED'&&!task.intakeClosed&&!this.transitionsInFlight.has(taskId)){
+      const next=this.queuedTurns(taskId)[0];
+      if(next){
+        try{
+          if(next.request.generation!==task.generation||next.request.nativeSessionId!==task.nativeSessionId||next.ownerEpoch!==task.ownerEpoch)throw Error('QUEUE_TARGET_CHANGED');
+          this.interact(taskId,{...next.request,kind:'NATIVE_FOLLOW_UP',targetCommandId:command,nativeTurnId:task.nativeTurnId},'',next);
+          return;
+        }catch{this.cancelQueuedTurns(task,'QUEUE_DISPATCH_REJECTED');}
+      }
+    }else this.cancelQueuedTurns(task,'TURN_INTERRUPTED');
     if (!this.transitionsInFlight.has(taskId)) this.releaseSlot(taskId);
   }
   private event(taskId: string, live: Live, event: Row) {
@@ -1034,8 +1073,8 @@ export class PiHost {
     }
     return this.interact(task.taskId, body, context);
   }
-  interact(taskId: string, body: Row, reviewContext = '') {
-    const prior = this.replay(body); if (prior) { if (prior.taskId !== taskId) throw new Error('IDEMPOTENCY_CONFLICT'); return prior; }
+  interact(taskId: string, body: Row, reviewContext = '', queued?:Row) {
+    const prior = queued ? null : this.replay(body); if (prior) { if (prior.taskId !== taskId) throw new Error('IDEMPOTENCY_CONFLICT'); return prior; }
     const task = this.store.task(taskId); this.guard(task, body); this.assertUnsealed(task); const live = this.live.get(taskId);
     if (this.transitionsInFlight.has(taskId) || (live && this.settlingReviews.has(live))) throw new Error('LOCAL_TASK_BUSY');
     if (task.state === 'BUDGET_EXCEEDED') throw new Error('BUDGET_EXCEEDED');
@@ -1073,7 +1112,8 @@ export class PiHost {
     const model = body.kind === 'INPUT_RESPONSE' ? undefined : this.messageModel(task, body);
     const content = body.content + reviewContext + (attached?.injectedText ?? '');
     const op = this.store.transaction(() => {
-      const op = this.store.accept(body.requestKey, taskId, body, { state: 'DISPATCHING', dispatchStartedAt: now(), kind: body.kind });
+      const op = queued ?? this.store.accept(body.requestKey, taskId, body, { state: 'DISPATCHING', dispatchStartedAt: now(), kind: body.kind });
+      if(queued){op.state='DISPATCHING';op.dispatchStartedAt=now();this.store.saveOperation(op);}
       if (attached) { op.materials = attached.refs; this.materials.mark(attached.refs, 'BOUND', { boundTaskId: taskId, boundRequestKey: body.requestKey }); }
       if (model) { task.modelBinding = model; task.configuredModel = model.name; task.modelBindingDigest = digest(model); }
       if (body.kind === 'NATIVE_FOLLOW_UP') { this.archiveEffects(task); task.currentCommandId = body.requestKey; task.segmentId = randomUUID(); task.nativeIdle = false; task.deadlineEpochMillis = String(Date.now() + this.taskDeadlineMs(task)); delete task.nativeFailure; delete task.reasonCode; this.state(task, 'UNKNOWN'); }
@@ -1155,7 +1195,7 @@ export class PiHost {
     if (task.sealRequested) throw new Error('SOURCE_SEAL_IN_PROGRESS');
     const deadlineCause = ['deadline-' + task.segmentId, 'deadline-' + taskId].includes(body.requestKey);
     const op = this.store.accept(body.requestKey, taskId, body, { kind: 'STOP', state: 'UNKNOWN', detail: 'Owned writers not proven stopped' });
-    this.update(taskId, t => { t.intakeClosed = true; });
+    this.update(taskId, t => { t.intakeClosed = true; this.cancelQueuedTurns(t,'STOP_REQUESTED'); });
     await this.stopMacTools(taskId);
     await this.killTaskTerminals(taskId, 'TASK_STOP');
     // Parent STOP propagates to writable collaboration children: each running
@@ -3135,7 +3175,14 @@ export class PiHost {
       if (method === 'GET' && path.length === 1) {
         if (path[0] === 'identity') result = this.identity();
         if (path[0] === 'projects') result = { ...this.identity(), items: this.projects() };
-        if (path[0] === 'tasks' || path[0] === 'workbench-sessions') {
+        if(path[0]==='desktop-directory'){
+          res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-store'});res.write('data: refresh\n\n');
+          let timer:NodeJS.Timeout|undefined;
+          const notify=()=>{timer??=setTimeout(()=>{timer=undefined;if(!res.destroyed&&!res.writableNeedDrain)res.write('data: refresh\n\n');},100);};
+          this.store.eventWake.on(Symbol.for('desktop-directory'),notify);
+          res.once('close',()=>{clearTimeout(timer);this.store.eventWake.off(Symbol.for('desktop-directory'),notify);});return;
+        }
+        if (path[0] === 'tasks' || path[0] === 'desktop-tasks' || path[0] === 'workbench-sessions') {
           const workbench = path[0] === 'workbench-sessions';
           const allowed = workbench ? ['limit','cursor','projectId'] : ['limit','cursor'];
           if ([...url.searchParams.keys()].some(k => !allowed.includes(k) || url.searchParams.getAll(k).length > 1)) throw new Error('INVALID_QUERY');
@@ -3148,12 +3195,21 @@ export class PiHost {
           const session = (t: Row) => ({ ...summary(t), createdAt:t.createdAt,
             title:t.publicMessages?.find((m:Row)=>m.role === 'user')?.text?.trim().split(/\r?\n/,1)[0].slice(0,96),
             hasPendingInput:Object.values(t.inputRequests ?? {}).some((q: any) => q.state === 'PENDING' && q.generation === t.generation && q.targetCommandId === t.currentCommandId && q.nativeTurnId === t.nativeTurnId) });
-          result = { ...this.identity(), nextCursor: page.nextCursor, items: workbench ? page.items.filter(t=>t.projectId===project).map(session) : page.items.map(summary),
+          const desktopSummary=(t:Row)=>({...session(t),title:publicText(t.goal||'').split(/\r?\n/)[0].slice(0,110),projectName:basename(this.store.getMeta('project:'+t.projectId)?.path||t.projectId)});
+          result = { ...this.identity(), nextCursor: page.nextCursor, items: workbench ? page.items.filter(t=>t.projectId===project).map(session) : path[0]==='desktop-tasks' ? page.items.map(desktopSummary) : page.items.map(summary),
+            ...(path[0]==='desktop-tasks'&&!url.searchParams.has('cursor')?{pendingTasks:[...this.live.keys()].map(k=>desktopSummary(this.store.task(k))).filter(t=>t.hasPendingInput)}:{}),
             ...(workbench && !url.searchParams.has('cursor') ? { pendingTasks:[...this.live.keys()].map(key=>this.store.task(key)).filter(t=>t.projectId===project).map(session).filter(t=>t.hasPendingInput) } : {}) };
         }
         if (path[0] === 'engines') result = { ...this.identity(), items: [{ engineId: ENGINE_ID, version: PI_VERSION, executableDigest: this.engineBinding.digest, engineBindingDigest: this.engineBinding.digest, engineProvenanceKind: this.engineBinding.provenance.kind, profileId: this.profileId, executionProfile: this.executionProfile, supportsPause: true, supportsResume: true, ...this.executionAvailability(), executionPolicy: { profile: this.executionProfile, profileId: this.profileId, sandbox: this.executionProfile === RUNNER_PROFILE ? 'MODEL_NO_FORK_AND_REGISTERED_PROCESS_GROUPS' : isNoForkProfile(this.executionProfile) ? 'DENY_PROCESS_FORK' : 'UNDECLARED', osSandboxClaimed: isNoForkProfile(this.executionProfile), approvalPolicy: 'HUMAN_VIA_ASK_USER_TOOL', toolAdmission: 'NATIVE', toolAllowlist: this.executionTools, policyPresets: Object.keys(this.policyPresets()), frozen: false, semanticsNote: 'Engine-level defaults; a task freezes its policy at launch and never mutates it in-run' }, capabilities: { executionModes: ['WORKSPACE_TASK', 'CONTEXT_ONLY'], steer: true, followUp: true, stop: true, pause: true, resume: true, inputMethods: ['confirm', 'select', 'input'], environmentBinding: true, budget: true, writeScope: true, audit: true, diagnostics: true, contextPackages: true, auxiliarySessions: true, transitions: { sameEngine: true, crossEngine: false }, collaborations: { dag: true, isolatedCheckout: true, maxChildren: COLLAB_MAX_CHILDREN, maxActivePerTask: COLLAB_MAX_PER_TASK }, adoptions: { conflictCheck: true, partial: true, modes: ['ALL', 'FILES'] }, terminals: { pty: false, resize: false, maxPerTask: MAX_TERMINALS_PER_TASK, outputBuffer: TERMINAL_BUFFER, signals: ['TERM', 'KILL', 'INT'] }, mcpServers: { transport: 'stdio', exposure: 'direct', maxServers: 8, envIndirection: false }, skills: { managedProfileOnly: true, contentBinding: 'sha256' }, extensions: { managedProfileOnly: true, contentBinding: 'sha256' } } }] };
       }
       if (path.length === 1 && method === 'POST') {
+        if(path[0]==='desktop-projects'){
+          exact(body,['path']);
+          if(typeof body.path!=='string'||!isAbsolute(body.path))throw Error('SELECT_GIT_ROOT');
+          const root=realpathSync(body.path);
+          const project=this.register('repo-'+digest(process.platform==='win32'?root.toLowerCase():root).slice(0,20),root);
+          result={projectId:project.projectId,name:basename(root),hasUncommittedChanges:project.hasUncommittedChanges};
+        }
         if (path[0] === 'task-preflights') result = this.preflight(body);
         if (path[0] === 'tasks') { result = this.create(body); status = 202; }
       }
@@ -3180,11 +3236,12 @@ export class PiHost {
             result = {taskId:task.taskId, storeId:detail.storeId, projectId:task.projectId, state:task.state,
               goal:publicText(task.goal || ''), model:task.actualModel || task.configuredModel, reason:detail.reasonCode,
               generation:task.generation, segmentId:task.segmentId, nativeSessionId:task.nativeSessionId, nativeTurnId:task.nativeTurnId,
-              targetCommandId:task.currentCommandId, canSteer:detail.capabilities.steer, canFollowUp:detail.capabilities.followUp, cursor:this.store.lastEventSeq(task.taskId),
+              targetCommandId:task.currentCommandId, canStop:detail.capabilities.stop, queuedTurns:this.queuedTurns(task.taskId).map(op=>({requestKey:op.requestKey,text:publicText(op.request.content)})), canSteer:detail.capabilities.steer, canFollowUp:detail.capabilities.followUp, cursor:this.store.lastEventSeq(task.taskId),
               reviewTurns:this.store.db.prepare('SELECT key FROM operations WHERE task=? ORDER BY rowid').all(task.taskId)
                 .map(r=>String(r.key)).filter(key=>Object.hasOwn(task.turns,key)),
               supportsReviewAnchors:true, supportsSurfaces:this.supportsSurfaces(task), reviewSummaries:reviewSummaries(this.store,task.taskId),
               messages:(task.publicMessages || []).slice(-60).map((m:Row) => ({role:m.role,text:m.reviewComment?.text ?? m.text,reviewAnchor:m.reviewComment?.anchor,turn:m.commandId})),
+              recentTools:this.store.db.prepare("SELECT value FROM events WHERE task=? AND json_extract(value,'$.kind') IN ('TOOL_START','TOOL_END') ORDER BY seq DESC LIMIT 100").all(task.taskId).reverse().map(r=>JSON.parse(String(r.value))),
               preview:this.live.get(task.taskId)?.preview?.text || '', activity:rows.reverse().map(r=>JSON.parse(String(r.value))),
               questions:Object.values(task.inputRequests || {}).filter((q:any)=>q.state === 'PENDING' && q.targetCommandId === task.currentCommandId && q.generation === task.generation)};
             break;
@@ -3262,6 +3319,7 @@ export class PiHost {
         // 262144-aligned with per-chunk digest (the shape the gateway verifies).
         if (method === 'GET' && path.length === 7 && path[2] === 'files' && path[4] === 'chunks' && /^file-[a-f0-9]{64}$/.test(path[3])) result = this.files.chunk(task.taskId, path[3], path[5], path[6]);
         if (method === 'POST' && path.length === 3) {
+          if(path[2]==='turn-queue'){exact(body,['requestKey','generation','nativeSessionId','nativeTurnId','targetCommandId','content']);result=this.enqueue(task,body);status=202;}
           if (path[2] === 'messages') { exact(body, ['requestKey', 'kind', 'content', 'materials', 'reviewAnchor', 'model', 'effort', 'context', 'generation', 'nativeSessionId', 'nativeTurnId', 'targetCommandId']); result = await this.submitMessage(task, body); status = 202; }
           if (path[2] === 'commands') { const fields = ['requestKey', 'intent', 'generation', 'nativeSessionId', 'nativeTurnId', 'targetCommandId']; exact(body, body.intent === 'EXTEND_BUDGET' ? [...fields, 'budget'] : fields); result = { kind: 'WORKER_LOCAL', ...(await this.command(task.taskId, body)) }; status = 202; }
           if (path[2] === 'terminals') { result = this.createTerminal(task.taskId, body); status = 202; }

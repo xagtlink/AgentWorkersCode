@@ -20,7 +20,11 @@ Run the browser lease and replay regression with `$env:SAGE_TEST_BROWSER='1'` an
 
 ### Local CLI and Sage Code
 
-For a direct desktop session, load the machine's central environment in each PowerShell terminal using `. D:\project\env\env.ps1`. The host needs the configured model endpoint, model key and a local owner token. The CLI and desktop authenticate with the same `WORKER_LOCAL_TOKEN`. After building the Worker with `npm run build`, start it from the Worker package directory with a registered Git repository:
+The Windows Sage Code package starts its bundled Pi service on demand. Choose a Git repository with at least one commit and enter a task. Pi checks out the selected HEAD in its own workspace. The desktop can disconnect while the task continues. A local CLI with the central environment loaded can attach to the same service without setting `SAGE_PI_URL`. The default state directory is `~/.sage-pi/desktop`. The endpoint descriptor holds the local address and a per-boot nonce. The owner credential is derived from `WORKER_LOCAL_TOKEN`.
+
+Steering targets the running turn. A queued prompt runs as a separate turn in the same session after its predecessor's review is sealed. Stop, failure and host restart cancel pending queue entries. Each action retains its original receipt key.
+
+For an explicitly managed host, load the machine's central environment in each PowerShell terminal using `. D:\project\env\env.ps1`. The host needs the configured model endpoint, model key and a local owner token. The CLI and desktop authenticate with the same `WORKER_LOCAL_TOKEN`. After building the Worker with `npm run build`, start it from the Worker package directory with a registered Git repository:
 
 ```powershell
 $env:MODEL_DEFAULT_MODEL = $env:MODEL_NAME
