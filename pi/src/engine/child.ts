@@ -156,9 +156,9 @@ function installHttpDebugLog(sessionDir: string) {
         async pull(controller: any) {
           if (closed) return;
           try { const { done, value } = await reader.read(); if (done) { closed = true; log({ url, streamEndMs: Date.now() - t0 }); controller.close(); } else controller.enqueue(value); }
-          catch (e: any) { log({ url, streamErrMs: Date.now() - t0, name: e?.name, msg: String(e?.message ?? e).slice(0, 160), causeCode: e?.cause?.code, causeMsg: String(e?.cause?.message ?? '').slice(0, 160) }); throw e; }
+          catch (e: any) { if (!closed) log({ url, streamErrMs: Date.now() - t0, name: e?.name, msg: String(e?.message ?? e).slice(0, 160), causeCode: e?.cause?.code, causeMsg: String(e?.cause?.message ?? '').slice(0, 160) }); throw e; }
         },
-        cancel(reason: any) { return reader.cancel(reason); },
+        cancel(reason: any) { closed = true; return reader.cancel(reason); },
       } as any);
       return new Response(wrapped, { status: res.status, statusText: res.statusText, headers: res.headers });
     } catch (e: any) {
