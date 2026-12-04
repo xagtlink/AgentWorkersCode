@@ -59,7 +59,7 @@ export class TaskBrowser {
       role:e.getAttribute('role')||e.tagName.toLowerCase(),
       label:(e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.textContent||'').trim().slice(0,120)
     })))})));
-    const text=(await page.locator('body').innerText({timeout:2000})).slice(0,5000);
+    const text=(await page.locator('body').innerText({timeout:4000})).slice(0,5000);
     if(this.version!==version)throw Error('OBSERVATION_EXPIRED');
     this.observation=randomUUID();
     return {observation:this.observation,url:page.url(),title:await page.title(),text,elements};
@@ -76,13 +76,27 @@ export class TaskBrowser {
     } else {
       const h=this.refs[Number(input.element)];
       if(typeof input.element!=='string'||!/^\d+$/.test(input.element)||!h)throw Error('ELEMENT_NOT_FOUND');
-      if(input.action==='click') await h.click({timeout:2500});
+      // Dev-server pages navigate and re-render slowly; don't let playwright's
+      // implicit post-click navigation wait kill applied clicks. Dispatch and
+      // let the follow-up observe report the settled state.
+      if(input.action==='click') await h.click({timeout:6000,noWaitAfter:true});
       else if(input.action==='fill' && typeof input.text==='string' && input.text.length<=2048){
         if(await h.evaluate(e=>e.matches('input[type=password],input[type=file]'))) throw Error('PROTECTED_FIELD');
         await h.fill(input.text,{timeout:2500});
       } else throw Error('UNSUPPORTED_SURFACE_ACTION');
     }
-    return this.observe();
+    try{
+      return await this.observe();
+    }catch{
+      // Clicks and fills routinely navigate the page; a racing main-frame
+      // navigation invalidates element handles and innerText mid-observation.
+      // Wait for the page to settle, retry once, then degrade to a minimal
+      // navigated result so the caller re-observes instead of seeing the
+      // applied click misreported as a failed operation.
+      await page.waitForLoadState('domcontentloaded',{timeout:2500}).catch(()=>{});
+      try{return await this.observe();}catch{}
+      return {observation:'',url:page.url(),title:await page.title().catch(()=>''),text:'',elements:[],navigated:true};
+    }
   }
   async close(){await this.browser?.close();}
 }
