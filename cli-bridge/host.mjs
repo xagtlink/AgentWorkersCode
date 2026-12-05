@@ -1608,12 +1608,18 @@ const SPAWN_CTX = {
     dir: () => MCP_DIR,
     entry: () => mcpFilesEntry(),
     node: () => process.execPath,
-    env: (taskId) => ({
-      ...(executionPolicy(ledger.tasks[taskId]) ? { PAC_BOT_EXECUTION: '1',
-        PAC_ACCESS_MODE: ledger.tasks[taskId].accessMode ?? 'workspace', PAC_WORKSPACE_ROOT: spawnCwd(ledger.tasks[taskId]) } : {}),
-      PAC_BRIDGE_PORT: String(PORT), PAC_TASK_ID: taskId,
-      PAC_STORE_ID: ledger.storeId, PAC_FILES_KEY_FILE: FILES_KEY_FILE,
-    }),
+    env: (taskId) => {
+      const task = ledger.tasks[taskId];
+      return {
+        ...(executionPolicy(task) ? { PAC_BOT_EXECUTION: '1', PAC_ACCESS_MODE: task.accessMode ?? 'workspace',
+          PAC_WORKSPACE_ROOT: spawnCwd(task) } : {}),
+        // Ordinary Claude Desktop turns still use the vendor permission-prompt
+        // tool, which needs the explicit full-access choice from Control.
+        ...(ENGINE === 'claude-desktop' && task?.accessMode === 'open' ? { PAC_ACCESS_MODE: 'open' } : {}),
+        PAC_BRIDGE_PORT: String(PORT), PAC_TASK_ID: taskId,
+        PAC_STORE_ID: ledger.storeId, PAC_FILES_KEY_FILE: FILES_KEY_FILE,
+      };
+    },
     note: () => mcpToolsNote(),
   },
 };

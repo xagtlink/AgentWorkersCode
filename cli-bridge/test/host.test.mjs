@@ -7,7 +7,7 @@
 // and use --test-name-pattern='Codex reports an inaccessible model'.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, appendFileSync, mkdirSync, existsSync, rmSync, readFileSync, readdirSync, chmodSync, copyFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, appendFileSync, mkdirSync, existsSync, rmSync, readFileSync, readdirSync, chmodSync, copyFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
@@ -16,6 +16,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { createServer } from 'node:net';
 import { createServer as createHttpServer } from 'node:http';
+import { createInterface } from 'node:readline';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const HOST = process.env.PACKAGED_BOT_WORKER ?? join(ROOT, '..', 'host.mjs');
@@ -1166,6 +1167,61 @@ test('claude-desktop rides the managed claude lanes', async () => {
     assert.ok(argv.includes('--settings'), 'hook lane injects the payload file');
     assert.equal(argv[argv.indexOf('--disallowedTools') + 1], 'AskUserQuestion');
   } finally { h.close(); }
+});
+
+test('Claude Desktop phone sessions apply the picked mode to native permission prompts', async () => {
+  const h = await serve({}, null, 'claude-desktop');
+  const hold = join(h.state, 'hold');
+  writeFileSync(hold, '');
+  h.setConf({ hold });
+  try {
+    for (const accessMode of ['open', 'phone', 'workspace']) {
+      const index = h.argvLines().length;
+      const launch = await h.launch('Check the picked mode', { accessMode });
+      assert.equal(launch.status, 200, launch.text);
+      const id = launch.body.taskId;
+      const argv = await wait(() => h.argvLines()[index]);
+      const config = JSON.parse(readFileSync(argv[argv.indexOf('--mcp-config') + 1], 'utf8')).mcpServers.files;
+      assert.equal(config.env.PAC_ACCESS_MODE, accessMode === 'open' ? 'open' : undefined);
+      const proc = spawn(config.command, [realpathSync(config.args[0])], { env: { ...process.env, HOME: h.home, ...config.env },
+        stdio: ['pipe', 'pipe', 'inherit'] });
+      const responses = [];
+      const lines = createInterface({ input: proc.stdout });
+      lines.on('line', line => responses.push(JSON.parse(line)));
+      const send = (tool_name, input) => proc.stdin.write(JSON.stringify({ jsonrpc: '2.0',
+        id: responses.length + 1, method: 'tools/call', params: { name: 'permission_prompt', arguments: { tool_name, input } } }) + '\n');
+      const read = async index => {
+        const result = (await wait(() => responses[index])).result;
+        assert.equal(result.isError, undefined);
+        return JSON.parse(result.content[0].text);
+      };
+      const route = `/local/v1/tasks/${id}/input-requests`;
+      const pending = () => wait(async () => (await h.call(route)).body.items.find(row => row.state === 'PENDING'));
+      const answer = async (row, decision) => {
+        assert.equal((await h.call(`${route}/${row.inputRequestId}/responses`, { response: { decision } })).status, 200);
+      };
+      try {
+        send('Bash', { command: 'pwd' });
+        if (accessMode !== 'open') {
+          const card = await pending();
+          assert.equal(card.title, '运行 pwd');
+          await answer(card, '拒绝');
+          assert.equal((await read(0)).behavior, 'deny');
+        } else {
+          assert.equal((await read(0)).behavior, 'allow');
+          assert.deepEqual((await h.call(route)).body.items, []);
+        }
+        if (accessMode === 'open') {
+          const question = 'Which result do you want?';
+          send('AskUserQuestion', { questions: [{ question, options: [{ label: 'Summary' }] }] });
+          const card = await pending();
+          assert.equal(card.title, question);
+          await answer(card, 'Summary');
+          assert.deepEqual((await read(1)).updatedInput.answers, { [question]: 'Summary' });
+        }
+      } finally { lines.close(); proc.kill(); }
+    }
+  } finally { rmSync(hold, { force: true }); h.close(); }
 });
 
 // A phone user with several workspaces picks where a new session lives:
