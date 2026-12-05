@@ -10,6 +10,7 @@
 // claude turn — they are ledger-owned and surface under the `claude`
 // engine's listing with the usual 'phone' badge, exactly like sessions a
 // phone-launched claude turn creates today.
+import { sessionHookCommand } from '../hook-command.mjs';
 import { homedir } from 'node:os';
 import { existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
@@ -260,15 +261,14 @@ const touchMeta = (cliSessionId) => {
 
 // ---- phone-permission hook (session injection under this engine's key) ---
 const HOOK_DIR = join(homedir(), '.agent-gateway', 'hooks');
-const STAGED_HOOK = join(HOOK_DIR, 'agent_pre_tool.py');
 const hookIntent = () => {
   try {
     return JSON.parse(readFileSync(
       join(homedir(), '.agent-gateway', 'agent-hooks.json'), 'utf8'))?.['claude-desktop'] ?? null;
   } catch { return null; }
 };
-const globalEntryPresent = () => {
-  try { return readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8').includes('agent_pre_tool.py'); }
+const globalEntryPresent = command => {
+  try { return readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8').includes(command.includes('agent_pre_tool.mjs') ? 'agent_pre_tool.mjs' : 'agent_pre_tool.py'); }
   catch { return false; }
 };
 /** Approval channel for this engine — the same lanes the host picks for
@@ -285,14 +285,15 @@ const approvalChannel = () => {
 };
 const sessionHook = () => {
   const rec = hookIntent();
-  if (rec?.enabled !== true || !existsSync(STAGED_HOOK) || globalEntryPresent()) return null;
+  if (rec?.enabled !== true) return null;
   // Non-hook channels want no config entry: 'protocol' rides the spawn-time
   // permission surface, 'off' silences managed approval (same lanes the
   // host's sessionHook honors).
   if (rec.channel === 'protocol' || rec.channel === 'off') return null;
+  const command = sessionHookCommand('claude-desktop', rec.command);
+  if (!command || globalEntryPresent(command)) return null;
   return {
-    command: typeof rec.command === 'string' && rec.command
-      ? rec.command : `python3 ${STAGED_HOOK} claude-desktop`,
+    command,
     events: Array.isArray(rec.events) && rec.events.length ? rec.events : ['PreToolUse'],
     timeout: typeof rec.timeout === 'number' && rec.timeout > 0 ? rec.timeout : 360,
   };

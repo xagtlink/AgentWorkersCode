@@ -10,6 +10,7 @@
 // codex://threads/wake/<id> — the DESKTOP consumes the turn in place, in
 // the background, so app-open sessions queue instead of locking. The
 // desktop product is its own agent, not an alias of the codex CLI engine.
+import { sessionHookCommand } from '../hook-command.mjs';
 import { homedir } from 'node:os';
 import { existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync, createReadStream, openSync, readSync, closeSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
@@ -141,7 +142,7 @@ const headText = (file) => new Promise((resolveHead) => {
   } catch { resolveHead(''); }
 });
 
-const sessions = async ({ id, limit, before, mine } = {}) => {
+const sessions = async ({ id, limit, before, mine, acceptCwd } = {}) => {
   const out = [];
   // Newest-first: a `limit` stop yields the same page as scan-all + sort +
   // slice, and session ids are only filtered, never re-sorted.
@@ -158,6 +159,7 @@ const sessions = async ({ id, limit, before, mine } = {}) => {
     // Ours come back codex_exec-marked — `mine` carries the ledger ids.
     if (!isDesktop(data) && !mine?.has(sid)) continue;
     if (before && (at > before.at || (at === before.at && sid <= before.id))) continue;
+    if (acceptCwd && !acceptCwd(m.cwd)) continue;
     out.push({
       id: sid, transcriptPath: file, title: titleOf(file, data),
       cwd: typeof m.cwd === 'string' ? m.cwd : '',
@@ -204,8 +206,6 @@ const transcript = async (id, mine) => {
 
 // ---- phone-permission hook (same convention as the host's session
 // injection, keyed under this engine's own posture) ------------------------
-const HOOK_DIR = join(homedir(), '.agent-gateway', 'hooks');
-const STAGED_HOOK = join(HOOK_DIR, 'agent_pre_tool.py');
 const hookIntent = () => {
   try {
     return JSON.parse(readFileSync(
@@ -219,8 +219,12 @@ const agentMode = () => {
     return m === 'workspace' || m === 'open' ? m : 'phone';
   } catch { return 'phone'; }
 };
-const globalEntryPresent = () => {
-  try { return readFileSync(join(homedir(), '.codex', 'hooks.json'), 'utf8').includes('agent_pre_tool.py'); }
+const globalEntryPresent = command => {
+  try {
+    const settings = readFileSync(join(homedir(), '.codex', 'hooks.json'), 'utf8');
+    return command ? settings.includes(command.includes('agent_pre_tool.mjs') ? 'agent_pre_tool.mjs' : 'agent_pre_tool.py')
+      : /agent_pre_tool\.(?:py|mjs)\b/.test(settings);
+  }
   catch { return false; }
 };
 /** Approval channel for this engine — the same lanes the host picks: an
@@ -235,14 +239,15 @@ const approvalChannel = () => {
 };
 const sessionHook = () => {
   const rec = hookIntent();
-  if (rec?.enabled !== true || !existsSync(STAGED_HOOK) || globalEntryPresent()) return null;
+  if (rec?.enabled !== true) return null;
   // Non-hook channels want no config entry — 'protocol' cannot reach a
   // vendor prompt surface here, 'off' stops cards rather than silently
   // reviving them (same lanes the host's sessionHook honors).
   if (rec.channel === 'off' || rec.channel === 'protocol') return null;
+  const command = sessionHookCommand('codex-desktop', rec.command);
+  if (!command || globalEntryPresent(command)) return null;
   return {
-    command: typeof rec.command === 'string' && rec.command
-      ? rec.command : `python3 ${STAGED_HOOK} codex-desktop`,
+    command,
     events: Array.isArray(rec.events) && rec.events.length
       ? rec.events : ['PreToolUse', 'PermissionRequest'],
     timeout: typeof rec.timeout === 'number' && rec.timeout > 0 ? rec.timeout : 360,

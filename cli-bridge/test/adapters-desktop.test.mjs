@@ -99,6 +99,19 @@ test('codex-desktop claims only Codex Desktop rollouts', async () => {
   assert.equal(await ad.store.row('bbbbbbbb-0000-4000-8000-000000000002'), undefined);
 });
 
+test('workspace history filters newer unrelated desktop rollouts before limiting the page', async () => {
+  const home = fakeHome();
+  const ad = await loadAdapter('codex-desktop', home);
+  const other = 'eeeeeeee-0000-4000-8000-000000000005';
+  const file = join(home, '.codex', 'sessions', '2026', '11', '22', 'rollout-' + other + '.jsonl');
+  writeFileSync(file, codexRollout(other, '/other', 'Codex Desktop', 'outside'));
+  const { utimesSync } = await import('node:fs');
+  utimesSync(file, new Date(), new Date(Date.now() + 60000));
+  assert.equal((await ad.store.sessions({ limit: 1 }))[0].id, other);
+  const scoped = await ad.store.sessions({ limit: 1, acceptCwd: cwd => cwd === '/w/desk' });
+  assert.deepEqual(scoped.map(row => row.id), ['aaaaaaaa-0000-4000-8000-000000000001']);
+});
+
 test('codex-desktop spawn argv: app-server wrapper new + resume', async () => {
   const ad = await loadAdapter('codex-desktop', fakeHome());
   const fresh = ad.spawn.argv('do it', null, { taskId: 't1' }, { projectDir: '/p', model: '', skip: '' });

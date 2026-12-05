@@ -21,6 +21,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, readdirSync, lstatSync, realpathSync, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync, statSync, createReadStream } from 'node:fs';
 import { join, resolve, relative, isAbsolute, sep, dirname, basename } from 'node:path';
+import { hookPath, hookCommand, sessionHookCommand, quoteHookArg } from './adapters/hook-command.mjs';
 import { nativeImages } from './adapters/workbench-images.mjs';
 import { workbenchExtensions } from './adapters/workbench-extensions.mjs';
 import { readTurnReview } from './adapters/turn-review.mjs';
@@ -157,7 +158,7 @@ const hookIntent = (engine) => {
 };
 
 const ourEntryPresent = (settingsPath) => {
-  try { return readFileSync(settingsPath, 'utf8').includes('agent_pre_tool.py'); }
+  try { return /agent_pre_tool\.(?:mjs|py)\b/.test(readFileSync(settingsPath, 'utf8')); }
   catch { return false; }
 };
 
@@ -179,7 +180,6 @@ const ourLiveEntryPresent = (settingsPath, command) => {
 // config does not already carry our entry (a legacy global registration
 // covers this session — a second copy would ask the phone twice per call).
 const HOOK_DIR = join(homedir(), '.agent-gateway', 'hooks');
-const STAGED_HOOK = join(HOOK_DIR, 'agent_pre_tool.py');
 const GLOBAL_HOOK_FILE = {
   claude: join(homedir(), '.claude', 'settings.json'),
   codex: join(homedir(), '.codex', 'hooks.json'),
@@ -192,7 +192,7 @@ const DEFAULT_HOOK_TIMEOUT = { gemini: 360_000 };
 
 const sessionHook = (engine) => {
   const rec = hookIntent(engine);
-  if (rec?.enabled !== true || !existsSync(STAGED_HOOK)) return null;
+  if (rec?.enabled !== true) return null;
   // Non-hook channels want no config entry: 'protocol' rides the spawn-time
   // permission surface, 'off' silences managed approval — either way neither
   // argv injection nor a global entry applies.
@@ -206,8 +206,8 @@ const sessionHook = (engine) => {
   // entry counts as present only when it carries OUR exact command: a
   // corrupt file or a dead hand-edited command must not suppress injection
   // (a second live copy double-asks; a dead channel is worse).
-  const command = typeof rec.command === 'string' && rec.command
-    ? rec.command : `${process.env.AGENT_LINK_PYTHON || 'python3'} ${STAGED_HOOK} ${engine}`;
+  const command = sessionHookCommand(engine, rec.command);
+  if (!command) return null;
   const globalFile = GLOBAL_HOOK_FILE[engine];
   if (engine !== 'codex' && globalFile
         && ourLiveEntryPresent(globalFile, command)) return null;
@@ -259,7 +259,7 @@ const hookPayloadFile = (engine, inj) => {
 const tomlStr = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 
 // A phone-created Bot asks its own gateway even when owner-run CLI interception is off.
-const botHookPath = (entry) => join(dirname(entry.script), 'hooks', 'agent_pre_tool.py');
+const botHookPath = (entry) => hookPath(join(dirname(entry.script), 'hooks'));
 // Agent Link can also be registered in the user's hooks.json. Its ordinary
 // phone hook uses the host-wide gateway; this Bot has its own device-bound lane.
 const botGlobalHookStates = () => {
@@ -276,11 +276,8 @@ const botGlobalHookStates = () => {
   }
   return states;
 };
-const quoteHookArg = value => process.platform === 'win32'
-    ? '"' + value.replaceAll('"', '""') + '"' : "'" + value.replaceAll("'", "'\\''") + "'";
 const botWorkspaceHook = (entry) => {
-  return { command: [process.env.AGENT_LINK_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
-    botHookPath(entry), 'codex', '--bot-workspace'].map(quoteHookArg).join(' '),
+  return { command: hookCommand(botHookPath(entry), 'codex', '--bot-workspace'),
     events: ['PreToolUse'], timeout: 270 };
 };
 
@@ -3950,7 +3947,14 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         // Leave enough slots for the mobile-created rows we omit from the
         // unscoped desktop directory so they cannot consume a whole page.
         const scanLimit = pageLimit + 1 + (shared ? 0 : phoneIds.size);
-        const found = await STORES[engine].sessions({ before, limit: needle ? undefined : scanLimit });
+        const query = { before, acceptCwd: shared ? inRegisteredProject : undefined };
+        let found = await STORES[engine].sessions({ ...query, limit: needle ? undefined : scanLimit });
+        // Older store adapters apply their limit across all projects. Keep the
+        // lookahead row for the project cursor even when other projects fill the page.
+        if (shared && !needle && found.length === scanLimit
+            && found.some(row => !inRegisteredProject(row.cwd))) {
+          found = await STORES[engine].sessions(query);
+        }
         for (const { rawAt, transcriptPath, ...item } of found) {
           // Same project gate as the file branch — store rows carry cwd.
           if (shared && !inRegisteredProject(item.cwd)) continue;
@@ -4364,7 +4368,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     if (botMcp !== undefined && (ENGINE !== 'codex' || sharedSession || body.adoptSessionId !== undefined
         || !botMcp || typeof botMcp.instructions !== 'string' || Buffer.byteLength(botMcp.instructions) > 4096
         || typeof botMcp.node !== 'string' || !isAbsolute(botMcp.node) || !existsSync(botMcp.node)
-        || typeof botMcp.script !== 'string' || !isAbsolute(botMcp.script) || basename(botMcp.script) !== 'xagt-mcp.mjs' || !existsSync(botMcp.script)
+        || typeof botMcp.script !== 'string' || !isAbsolute(botMcp.script) || !['xagt-collab-mcp.mjs', 'xagt-mcp.mjs'].includes(basename(botMcp.script)) || !existsSync(botMcp.script)
         || !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(botMcp.origin) || !/^xbot-[a-zA-Z0-9_-]{43}$/.test(botMcp.token))) {
       fail('BOT_MCP_UNAVAILABLE', 409);
     }

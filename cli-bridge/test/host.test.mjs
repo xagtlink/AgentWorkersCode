@@ -1343,7 +1343,7 @@ test('Bot coordinator gets only its MCP on Codex launch and exposes the user goa
     const sid = randomUUID();
     const botRpcLog = join(h.state, 'bot-rpc.jsonl');
     h.setConf({ codex: true, sessionId: sid, botRpcLog });
-    const script = join(h.project, 'xagt-mcp.mjs');
+    const script = join(h.project, 'xagt-collab-mcp.mjs');
     writeFileSync(script, '');
     mkdirSync(join(h.project, 'hooks'));
     writeFileSync(join(h.project, 'hooks', 'agent_pre_tool.py'), '');
@@ -1390,7 +1390,7 @@ test('a phone-approved Bot starts and resumes the same scoped app-server thread'
   await new Promise(resolve => gateway.listen(0, '127.0.0.1', resolve));
   try {
     h.setConf({ codex: true, sessionId: sid });
-    const script = join(h.state, 'xagt-mcp.mjs');
+    const script = join(h.state, 'xagt-collab-mcp.mjs');
     writeFileSync(script, '');
     mkdirSync(join(h.state, 'hooks'));
     writeFileSync(join(h.state, 'hooks', 'agent_pre_tool.py'), '');

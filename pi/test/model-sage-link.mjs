@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { PiHost } from '../dist/host/server.js';
 
 const [command, ...adapterArgs] = process.argv.slice(2);
-assert.ok(command && adapterArgs.length, 'Expected Sage Link MCP executable and task grant');
+assert.ok(command && adapterArgs.length, 'Expected xagt-files-mcp executable and task grant');
 for (const key of ['MODEL_BASE_URL', 'MODEL_DEFAULT_MODEL', 'MODEL_API_KEY']) {
   assert.ok(process.env[key], key + ' required');
 }
@@ -44,12 +44,12 @@ try {
     requestKey: 'sage-link-mcp-scene', engineId: 'sage-pi', projectId: 'sage-link',
     optionsRevision: preflight.optionsRevision,
     instruction: [
-      'Run a file exchange with the authorized phone. Call the Sage Link list tool, then use its receive tool on the incoming transferId.',
+      'Run a file exchange with the authorized phone. Call the xagt-files-mcp list tool, then use its receive tool on the incoming transferId.',
       'Use the read tool to read the returned relativePath. Write the exact file text (including its final newline) to report.txt.',
-      'Use the Sage Link send tool with path report.txt and requestKey agent-report-1. Call the status tool for the returned transferId.',
+      'Use the xagt-files-mcp send tool with path report.txt and requestKey agent-report-1. Call the status tool for the returned transferId.',
       'Finish without asking a question. Do not access files outside the task directory.',
     ].join(' '),
-    mcpServers: [{ id: 'sage-link', command: resolve(command), args: adapterArgs[0] === '--bridge' ? adapterArgs : [resolve(adapterArgs[0])] }],
+    mcpServers: [{ id: 'xagt-files-mcp', command: resolve(command), args: adapterArgs[0] === '--bridge' ? adapterArgs : [resolve(adapterArgs[0])] }],
   });
   taskId = created.taskId;
   const deadline = Date.now() + 180_000;
@@ -63,15 +63,15 @@ try {
         items.push(...page.items);
         cursor = page.items.length === 100 ? page.cursor : null;
       } while (cursor);
-      const bound = items.find(e => e.kind === 'mcp.bound' && e.server === 'sage-link');
+      const bound = items.find(e => e.kind === 'mcp.bound' && e.server === 'xagt-files-mcp');
       assert.equal(bound?.toolCount, 5);
       const successful = new Set(items.filter(e => e.kind === 'TOOL_END' && !e.isError).map(e => e.toolCallId));
       for (const verb of ['list', 'receive', 'send', 'status']) {
         assert.ok(items.some(e => e.kind === 'TOOL_START' &&
-          e.toolName === 'mcp__sage_link__link_files_' + verb && successful.has(e.toolCallId)), verb);
+          e.toolName === 'mcp__xagt_files_mcp__link_files_' + verb && successful.has(e.toolCallId)), verb);
       }
       assert.ok(readFileSync(join(host.store.task(taskId).workspace, 'report.txt')).length);
-      console.log('Pi model invoked Sage Link list, receive, send and status successfully');
+      console.log('Pi model invoked xagt-files-mcp list, receive, send and status successfully');
       break;
     }
     if (['FAILED', 'STOPPED', 'BUDGET_EXCEEDED'].includes(task.state)) {
