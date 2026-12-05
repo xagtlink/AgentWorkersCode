@@ -2289,8 +2289,8 @@ const facts = (t) => ({
       ...(t.adoption.cwd ? { cwd: t.adoption.cwd } : {}) } } : {}),
   sideQuestionCount: (t.sideQuestions ?? []).length,
   sessionFiles: sessionFiles(t),
-  capabilities: { stop: live.has(t.taskId), pause: live.has(t.taskId) && t.state === 'RUNNING',
-                  resume: t.state === 'PAUSED' && !live.has(t.taskId),
+  capabilities: { stop: live.has(t.taskId) && t.state === 'RUNNING', pause: live.has(t.taskId) && t.state === 'RUNNING',
+                  resume: t.state === 'PAUSED' && t.quiescent === true && !live.has(t.taskId),
                   // ACCESS_MODE is always offerable: it stores on the task
                   // and takes effect at the next turn's spawn.
                   access_mode: true,
@@ -2399,6 +2399,8 @@ const memberMail = async (http, path, body, query) => {
   if (!res.ok) fail(data.code ?? 'MAIL_UPSTREAM_FAILED', res.status);
   return data;
 };
+
+const BLOCKING_INPUT_TIMEOUT_MS = 280_000;
 
 const MCP_FILES_SOURCE = `#!/usr/bin/env node
 // pac-files MCP server (stdio JSON-RPC, newline-delimited). Spawned by the
@@ -2513,11 +2515,11 @@ const mailList = (items) => items.map((m) =>
 // its own rules do not auto-approve, including AskUserQuestion. We forward to
 // the same input-request lane the phone already renders and translate the
 // answer back to the {behavior, updatedInput} wire shape.
-const PERM_WAIT_MS = 280000;
+const PERM_WAIT_MS = ${BLOCKING_INPUT_TIMEOUT_MS};
 const postCard = async (method, title, options, toolRequest) => {
   const requestId = 'ir-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
   await bridge('POST', '/input-requests', {
-    inputRequestId: requestId, method, title,
+    inputRequestId: requestId, method, title, blocking: true,
     ...(toolRequest ? { toolRequest } : {}),
     ...(options?.length ? { options } : {}),
   });
@@ -2528,6 +2530,7 @@ const waitAnswer = async (requestId) => {
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, ASK_POLL_MS));
     const q = await findRequest(requestId).catch(() => null);
+    if (q?.state === 'EXPIRED') return null;
     const a = answerOf(q);
     if (a !== null) return a;
   }
@@ -3590,12 +3593,16 @@ function currentWorkbenchTask(id) {
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
 }
 
+function pendingTurnInput(t, q) {
+  return q.state === 'PENDING' && t.state === 'RUNNING' && !t.quiescent && live.has(t.taskId)
+    && q.generation === t.generation && q.targetCommandId === t.currentCommandId
+    && (!q.nativeSessionId || q.nativeSessionId === t.nativeSessionId) && q.nativeTurnId === t.nativeTurnId
+    && (q.expiresAt ?? q.toolReview?.expiresAt ?? Infinity) > Date.now();
+}
+
 function workbenchRequests(t, includeExternal = false) {
-  if (!t || t.quiescent || !live.has(t.taskId)) return [];
-  return Object.values(t.inputRequests ?? {}).filter(q => q.state === 'PENDING'
-    && (includeExternal || !(t.botExecution && q.toolReview)) && q.generation === t.generation && q.targetCommandId === t.currentCommandId
-    && (!q.nativeSessionId || q.nativeSessionId === t.nativeSessionId)
-    && q.nativeTurnId === t.nativeTurnId && (!q.toolReview || q.toolReview.expiresAt > Date.now()));
+  return Object.values(t?.inputRequests ?? {}).filter(q => pendingTurnInput(t, q)
+    && (includeExternal || !(t.botExecution && q.toolReview)));
 }
 
 const routes = async (method, seg, taskId, body, query, req, desktopResponse = false) => {
@@ -4645,7 +4652,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
           turns: {}, items, coverage: 'BOUNDED_PUBLIC_MESSAGES', hasMore,
           cursor: hasMore ? String(nextSeq) : null };
       }
-      if (sub === 'input-requests') return { items: Object.values(t.inputRequests ?? {}) };
+      if (sub === 'input-requests') return { items: Object.values(t.inputRequests ?? {}).map(q =>
+        q.state === 'PENDING' && !pendingTurnInput(t, q) ? { ...q, state: 'EXPIRED' } : q) };
       if (sub === 'artifacts') return sealArtifacts(t);
       if (sub === 'events') {
         // worker-events/1 paged reconciliation — the same feed the phone's
@@ -4978,11 +4986,12 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       const options = Array.isArray(body.options)
         ? body.options.filter((o) => typeof o === 'string' && o.trim()).map((o) => o.trim()).slice(0, 8) : [];
       if (m === 'item/requestApproval' && options.length === 0) fail('INVALID_REQUEST', 400);
+      if (t.state !== 'RUNNING' || t.quiescent || !live.has(t.taskId)) fail('NATIVE_INPUT_EXPIRED', 409);
       t.inputRequests = t.inputRequests ?? {};
       if (t.inputRequests[body.inputRequestId]) fail('IDEMPOTENCY_CONFLICT', 409);
       const rows = Object.values(t.inputRequests);
       if (rows.length >= 16) {
-        const drop = rows.filter((q) => q.state !== 'PENDING').sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0]
+        const drop = rows.filter(q => !pendingTurnInput(t, q)).sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0]
           ?? rows.sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
         delete t.inputRequests[drop.inputRequestId];
       }
@@ -5007,6 +5016,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       }
       t.inputRequests[body.inputRequestId] = {
         ...(toolReview ? { toolReview } : {}),
+        ...(body.blocking === true ? { expiresAt: Date.now() + BLOCKING_INPUT_TIMEOUT_MS } : {}),
         inputRequestId: body.inputRequestId, method: m,
         title: body.title.slice(0, 512),
         ...(options.length ? { options } : {}),
@@ -5034,12 +5044,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
           result: { inputRequestId: rest[3], state: 'RESPONDED' },
         };
       }
-      if (q.state !== 'PENDING') fail('NATIVE_INPUT_EXPIRED', 409);
-      if (q.toolReview && (q.toolReview.expiresAt <= Date.now() || t.quiescent
-          || q.generation !== t.generation || q.nativeTurnId !== t.nativeTurnId
-          || q.targetCommandId !== t.currentCommandId || (q.nativeSessionId && q.nativeSessionId !== t.nativeSessionId))) {
-        fail('NATIVE_INPUT_EXPIRED', 409);
-      }
+      if (!pendingTurnInput(t, q)) fail('NATIVE_INPUT_EXPIRED', 409);
       if (body.botReview && (!t.botExecution || !q.toolReview || !['phone','controller'].includes(body.botReview.actor)
           || body.generation !== t.generation || body.nativeSessionId !== t.nativeSessionId
           || body.nativeTurnId !== t.nativeTurnId || body.targetCommandId !== t.currentCommandId)) fail('NATIVE_TARGET_CHANGED', 409);
