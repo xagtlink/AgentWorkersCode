@@ -189,6 +189,76 @@ test('desktop attention, native review and pinned decision share the original Cl
   } finally { h.close(); }
 });
 
+test('phone input stays actionable only on its running turn', async () => {
+  const h = await serve({}, null, 'claude-desktop');
+  const hold = join(h.state, 'hold');
+  writeFileSync(hold, '');
+  h.setConf({ hold });
+  try {
+    const launch = await h.launch('Wait for input', { accessMode: 'phone' });
+    assert.equal(launch.status, 200, launch.text);
+    const id = launch.body.taskId;
+    const task = `/local/v1/tasks/${id}`;
+    const inputs = `${task}/input-requests`;
+    await wait(async () => (await h.facts(id)).nativeSessionId);
+    const raise = inputRequestId => h.call(inputs, { inputRequestId, method: 'confirm', title: 'Continue?', blocking: true });
+    const list = async () => Object.fromEntries((await h.call(inputs)).body.items.map(row => [row.inputRequestId, row]));
+    const respond = (inputId, requestKey) => h.call(`${inputs}/${inputId}/responses`, { requestKey, response: { confirmed: true } });
+    const command = intent => h.call(`${task}/commands`, { requestKey: `control-${intent}`, intent });
+    assert.equal((await raise('first')).status, 200);
+    assert.equal((await raise('answered')).status, 200);
+    assert.equal((await respond('answered', 'once')).status, 200);
+    const originalTurn = pins(await h.facts(id));
+    const first = (await list()).first;
+    assert.equal(first.state, 'PENDING');
+    assert.ok(first.expiresAt > Date.now());
+
+    assert.equal((await command('PAUSE')).status, 200);
+    assert.equal(JSON.parse(readFileSync(join(h.state, 'ledger.json'))).tasks[id].inputRequests.first.state, 'EXPIRED');
+    assert.equal((await list()).first.state, 'EXPIRED');
+    assert.equal((await h.facts(id)).capabilities.stop, true);
+    assert.equal((await respond('first', 'too-late')).body.code, 'NATIVE_INPUT_EXPIRED');
+    assert.equal((await raise('paused')).body.code, 'NATIVE_INPUT_EXPIRED');
+    await h.quiescent(id);
+    assert.equal((await command('RESUME')).status, 200);
+    assert.equal((await raise('current')).status, 200);
+    const resumed = await list();
+    assert.equal(resumed.first.state, 'EXPIRED');
+    assert.equal(resumed.current.state, 'PENDING');
+    assert.equal(resumed.answered.state, 'RESPONDED');
+    assert.equal((await respond('answered', 'once')).body.state, 'ACKNOWLEDGED');
+
+    assert.equal((await h.call(task + '/commands', { ...originalTurn, intent: 'STOP', requestKey: 'late-stop' })).body.code, 'NATIVE_TARGET_CHANGED');
+    assert.equal((await h.facts(id)).state, 'RUNNING');
+    assert.equal((await command('STOP')).status, 200);
+    assert.equal((await list()).current.state, 'EXPIRED');
+    await h.quiescent(id);
+  } finally { rmSync(hold, { force: true }); h.close(); }
+});
+
+test('an approval can be ended before native initialization and while paused', async () => {
+  const h = await serve();
+  const hold = join(h.state, 'hold');
+  writeFileSync(hold, '');
+  h.setConf({ hold, noSession: true, pipeHoldMs: 4500 });
+  try {
+    const { taskId } = (await h.launch('Wait for an approval')).body;
+    const path = '/local/v1/tasks/' + taskId;
+    await wait(() => h.argvLines().length);
+    const facts = await h.facts(taskId);
+    const guard = pins(facts);
+    assert.equal(guard.nativeSessionId, null);
+    assert.ok(guard.nativeTurnId);
+    assert.equal((await h.call(path + '/input-requests', { inputRequestId: 'before-init', method: 'confirm', title: 'Continue?' })).status, 200);
+    assert.equal((await h.call(path + '/commands', { ...guard, intent: 'PAUSE', requestKey: 'park' })).status, 200);
+    assert.equal((await h.facts(taskId)).capabilities.stop, true);
+    assert.equal((await h.call(path + '/commands', { ...guard, intent: 'STOP', requestKey: 'end' })).body.state, 'APPLIED');
+    await h.quiescent(taskId);
+    assert.equal((await h.facts(taskId)).state, 'CANCELLED');
+    assert.equal(JSON.parse(readFileSync(join(h.state, 'ledger.json'))).tasks[taskId].inputRequests['before-init'].state, 'EXPIRED');
+  } finally { rmSync(hold, { force: true }); h.close(); }
+});
+
 test('handoff reserves one idle source, allows read-only questions and commits only the same target receipt', async () => {
   const h = await serve();
   try {

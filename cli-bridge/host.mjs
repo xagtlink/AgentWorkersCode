@@ -1685,7 +1685,8 @@ for (const t of Object.values(ledger.tasks)) {
   }
   // A PAUSED row could have been mid-kill when the host died — its child is
   // certainly gone now, so the parked session is truly quiescent.
-  if (t.state === 'PAUSED') t.quiescent = true;
+  if (t.state === 'PAUSED' || t.state === 'CANCELLED') t.quiescent = true;
+  expireInputs(t);
   // Side questions die with the child too — a parked RUNNING row would spin
   // forever on the phone.
   for (const q of t.sideQuestions ?? []) {
@@ -1953,7 +1954,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = []) => {
     for (const image of images) argv.push('--image', image);
   }
   const child = spawn(phoneBot ? process.execPath : resolved.cmd, argv, {
-    cwd,
+    cwd, detached: process.platform !== 'win32',
     env: { ...childEnv(t), ...(t.botMcp ? { XAGT_BOT_TOKEN: t.botMcp.token, AGENT_LINK_BOT_GATEWAY: t.botMcp.origin } : {}) },
     stdio: [phoneBot || claudeInput ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
@@ -2060,6 +2061,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = []) => {
     // forever — seal text with whatever arrived and mark any unclosed tool
     // call INTERRUPTED rather than implying success.
     sealOpenRows(t);
+    expireInputs(t);
     t.quiescent = true;
     t.updatedAt = now();
     if (t.state === 'CANCELLED' || t.state === 'PAUSED') { finishFollowUp(t.state); sealTurnFiles(t); save(); return; }
@@ -2090,9 +2092,32 @@ const dispatch = (t, instruction, requestKey, displayText, materials = []) => {
   save();
 };
 
+// A permission helper may still hold the adapter's pipes after its parent exits.
+function terminateTurnProcess(t, child) {
+  const signal = name => {
+    try {
+      if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, name);
+      else child.kill(name);
+    } catch (error) {
+      if (error.code !== 'ESRCH') console.error('Could not signal turn process:', error.code);
+    }
+  };
+  signal('SIGTERM');
+  setTimeout(() => {
+    if (live.get(t.taskId) !== child) return;
+    signal('SIGKILL');
+    // A detached helper can outlive the turn and keep its pipes open. Once
+    // the owned process exits, release those pipes so close can settle it.
+    const release = () => { child.stdout.destroy(); child.stderr.destroy(); };
+    if (child.exitCode !== null || child.signalCode !== null) release();
+    else child.once('exit', release);
+  }, 3000).unref();
+}
+
 const stopTask = (t) => {
   const child = live.get(t.taskId);
-  if (child) { try { child.kill('SIGTERM'); } catch {} setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 3000).unref(); }
+  if (child) terminateTurnProcess(t, child);
+  expireInputs(t);
   // CANCELLED is the request verdict; quiescent stays false until the owning
   // close confirms the child is actually gone — a dying process must not
   // already read as settled.
@@ -2107,7 +2132,8 @@ const stopTask = (t) => {
 // survives restarts and reboots; a real process freeze would not.
 const pauseTask = (t) => {
   const child = live.get(t.taskId);
-  if (child) { try { child.kill('SIGTERM'); } catch {} setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 3000).unref(); }
+  if (child) terminateTurnProcess(t, child);
+  expireInputs(t);
   // §2 PAUSED lands with the request, but quiescent waits for the owning
   // close — RESUME requires both, so a follow-up round can never start while
   // the dying process still holds this turn.
@@ -2289,8 +2315,9 @@ const facts = (t) => ({
       ...(t.adoption.cwd ? { cwd: t.adoption.cwd } : {}) } } : {}),
   sideQuestionCount: (t.sideQuestions ?? []).length,
   sessionFiles: sessionFiles(t),
-  capabilities: { stop: live.has(t.taskId), pause: live.has(t.taskId) && t.state === 'RUNNING',
-                  resume: t.state === 'PAUSED' && !live.has(t.taskId),
+  capabilities: { stop: (!TERMINAL.has(t.state) && !t.draft) || (t.state === 'CANCELLED' && !t.quiescent),
+                  pause: live.has(t.taskId) && t.state === 'RUNNING',
+                  resume: t.state === 'PAUSED' && t.quiescent === true && !live.has(t.taskId),
                   // ACCESS_MODE is always offerable: it stores on the task
                   // and takes effect at the next turn's spawn.
                   access_mode: true,
@@ -2399,6 +2426,8 @@ const memberMail = async (http, path, body, query) => {
   if (!res.ok) fail(data.code ?? 'MAIL_UPSTREAM_FAILED', res.status);
   return data;
 };
+
+const BLOCKING_INPUT_TIMEOUT_MS = 280_000;
 
 const MCP_FILES_SOURCE = `#!/usr/bin/env node
 // pac-files MCP server (stdio JSON-RPC, newline-delimited). Spawned by the
@@ -2513,11 +2542,11 @@ const mailList = (items) => items.map((m) =>
 // its own rules do not auto-approve, including AskUserQuestion. We forward to
 // the same input-request lane the phone already renders and translate the
 // answer back to the {behavior, updatedInput} wire shape.
-const PERM_WAIT_MS = 280000;
+const PERM_WAIT_MS = ${BLOCKING_INPUT_TIMEOUT_MS};
 const postCard = async (method, title, options, toolRequest) => {
   const requestId = 'ir-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
   await bridge('POST', '/input-requests', {
-    inputRequestId: requestId, method, title,
+    inputRequestId: requestId, method, title, blocking: true,
     ...(toolRequest ? { toolRequest } : {}),
     ...(options?.length ? { options } : {}),
   });
@@ -2528,6 +2557,7 @@ const waitAnswer = async (requestId) => {
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, ASK_POLL_MS));
     const q = await findRequest(requestId).catch(() => null);
+    if (q?.state === 'EXPIRED') return null;
     const a = answerOf(q);
     if (a !== null) return a;
   }
@@ -3590,12 +3620,26 @@ function currentWorkbenchTask(id) {
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
 }
 
+function expireInputs(t, obsolete = () => true) {
+  let changed = false;
+  for (const q of Object.values(t.inputRequests ?? {})) {
+    if (q.state !== 'PENDING' || !obsolete(q)) continue;
+    q.state = 'EXPIRED';
+    changed = true;
+  }
+  return changed;
+}
+
+function pendingTurnInput(t, q) {
+  return q.state === 'PENDING' && t.state === 'RUNNING' && !t.quiescent && live.has(t.taskId)
+    && q.generation === t.generation && q.targetCommandId === t.currentCommandId
+    && (!q.nativeSessionId || q.nativeSessionId === t.nativeSessionId) && q.nativeTurnId === t.nativeTurnId
+    && (q.expiresAt ?? q.toolReview?.expiresAt ?? Infinity) > Date.now();
+}
+
 function workbenchRequests(t, includeExternal = false) {
-  if (!t || t.quiescent || !live.has(t.taskId)) return [];
-  return Object.values(t.inputRequests ?? {}).filter(q => q.state === 'PENDING'
-    && (includeExternal || !(t.botExecution && q.toolReview)) && q.generation === t.generation && q.targetCommandId === t.currentCommandId
-    && (!q.nativeSessionId || q.nativeSessionId === t.nativeSessionId)
-    && q.nativeTurnId === t.nativeTurnId && (!q.toolReview || q.toolReview.expiresAt > Date.now()));
+  return Object.values(t?.inputRequests ?? {}).filter(q => pendingTurnInput(t, q)
+    && (includeExternal || !(t.botExecution && q.toolReview)));
 }
 
 const routes = async (method, seg, taskId, body, query, req, desktopResponse = false) => {
@@ -4645,7 +4689,10 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
           turns: {}, items, coverage: 'BOUNDED_PUBLIC_MESSAGES', hasMore,
           cursor: hasMore ? String(nextSeq) : null };
       }
-      if (sub === 'input-requests') return { items: Object.values(t.inputRequests ?? {}) };
+      if (sub === 'input-requests') {
+        if (expireInputs(t, q => !pendingTurnInput(t, q))) save();
+        return { items: Object.values(t.inputRequests ?? {}) };
+      }
       if (sub === 'artifacts') return sealArtifacts(t);
       if (sub === 'events') {
         // worker-events/1 paged reconciliation — the same feed the phone's
@@ -4935,6 +4982,12 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         if (prior.taskId !== t.taskId || prior.hash !== cmdHash) fail('IDEMPOTENCY_PAYLOAD_MISMATCH', 409);
         return receipt(prior);
       }
+      // Recheck the gateway's turn pins at the point of effect. A resume can
+      // rotate the turn between its initial read and delivery of this command.
+      if (intent === 'STOP' && ('generation' in body || 'targetCommandId' in body || 'nativeTurnId' in body || 'nativeSessionId' in body)
+          && (body.generation !== t.generation || body.targetCommandId !== t.currentCommandId
+              || (body.nativeTurnId ?? null) !== (t.nativeTurnId ?? null)
+              || (body.nativeSessionId ?? null) !== (t.nativeSessionId ?? null))) fail('NATIVE_TARGET_CHANGED', 409);
       if (intent === 'PAUSE' && !live.has(t.taskId)) fail('NATIVE_ACTION_UNSUPPORTED', 409);
       // §2 PAUSED marks the request, not the exit — the old child must have
       // closed (out of `live`) before a follow-up round may dispatch, or its
@@ -4978,11 +5031,12 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       const options = Array.isArray(body.options)
         ? body.options.filter((o) => typeof o === 'string' && o.trim()).map((o) => o.trim()).slice(0, 8) : [];
       if (m === 'item/requestApproval' && options.length === 0) fail('INVALID_REQUEST', 400);
+      if (t.state !== 'RUNNING' || t.quiescent || !live.has(t.taskId)) fail('NATIVE_INPUT_EXPIRED', 409);
       t.inputRequests = t.inputRequests ?? {};
       if (t.inputRequests[body.inputRequestId]) fail('IDEMPOTENCY_CONFLICT', 409);
       const rows = Object.values(t.inputRequests);
       if (rows.length >= 16) {
-        const drop = rows.filter((q) => q.state !== 'PENDING').sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0]
+        const drop = rows.filter(q => !pendingTurnInput(t, q)).sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0]
           ?? rows.sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
         delete t.inputRequests[drop.inputRequestId];
       }
@@ -5007,6 +5061,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       }
       t.inputRequests[body.inputRequestId] = {
         ...(toolReview ? { toolReview } : {}),
+        ...(body.blocking === true ? { expiresAt: Date.now() + BLOCKING_INPUT_TIMEOUT_MS } : {}),
         inputRequestId: body.inputRequestId, method: m,
         title: body.title.slice(0, 512),
         ...(options.length ? { options } : {}),
@@ -5034,12 +5089,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
           result: { inputRequestId: rest[3], state: 'RESPONDED' },
         };
       }
-      if (q.state !== 'PENDING') fail('NATIVE_INPUT_EXPIRED', 409);
-      if (q.toolReview && (q.toolReview.expiresAt <= Date.now() || t.quiescent
-          || q.generation !== t.generation || q.nativeTurnId !== t.nativeTurnId
-          || q.targetCommandId !== t.currentCommandId || (q.nativeSessionId && q.nativeSessionId !== t.nativeSessionId))) {
-        fail('NATIVE_INPUT_EXPIRED', 409);
-      }
+      if (!pendingTurnInput(t, q)) fail('NATIVE_INPUT_EXPIRED', 409);
       if (body.botReview && (!t.botExecution || !q.toolReview || !['phone','controller'].includes(body.botReview.actor)
           || body.generation !== t.generation || body.nativeSessionId !== t.nativeSessionId
           || body.nativeTurnId !== t.nativeTurnId || body.targetCommandId !== t.currentCommandId)) fail('NATIVE_TARGET_CHANGED', 409);
