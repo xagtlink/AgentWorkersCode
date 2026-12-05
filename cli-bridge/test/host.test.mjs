@@ -208,12 +208,15 @@ test('phone input stays actionable only on its running turn', async () => {
     assert.equal((await raise('first')).status, 200);
     assert.equal((await raise('answered')).status, 200);
     assert.equal((await respond('answered', 'once')).status, 200);
+    const originalTurn = pins(await h.facts(id));
     const first = (await list()).first;
     assert.equal(first.state, 'PENDING');
     assert.ok(first.expiresAt > Date.now());
 
     assert.equal((await command('PAUSE')).status, 200);
+    assert.equal(JSON.parse(readFileSync(join(h.state, 'ledger.json'))).tasks[id].inputRequests.first.state, 'EXPIRED');
     assert.equal((await list()).first.state, 'EXPIRED');
+    assert.equal((await h.facts(id)).capabilities.stop, true);
     assert.equal((await respond('first', 'too-late')).body.code, 'NATIVE_INPUT_EXPIRED');
     assert.equal((await raise('paused')).body.code, 'NATIVE_INPUT_EXPIRED');
     await h.quiescent(id);
@@ -225,9 +228,34 @@ test('phone input stays actionable only on its running turn', async () => {
     assert.equal(resumed.answered.state, 'RESPONDED');
     assert.equal((await respond('answered', 'once')).body.state, 'ACKNOWLEDGED');
 
+    assert.equal((await h.call(task + '/commands', { ...originalTurn, intent: 'STOP', requestKey: 'late-stop' })).body.code, 'NATIVE_TARGET_CHANGED');
+    assert.equal((await h.facts(id)).state, 'RUNNING');
     assert.equal((await command('STOP')).status, 200);
     assert.equal((await list()).current.state, 'EXPIRED');
     await h.quiescent(id);
+  } finally { rmSync(hold, { force: true }); h.close(); }
+});
+
+test('an approval can be ended before native initialization and while paused', async () => {
+  const h = await serve();
+  const hold = join(h.state, 'hold');
+  writeFileSync(hold, '');
+  h.setConf({ hold, noSession: true, pipeHoldMs: 4500 });
+  try {
+    const { taskId } = (await h.launch('Wait for an approval')).body;
+    const path = '/local/v1/tasks/' + taskId;
+    await wait(() => h.argvLines().length);
+    const facts = await h.facts(taskId);
+    const guard = pins(facts);
+    assert.equal(guard.nativeSessionId, null);
+    assert.ok(guard.nativeTurnId);
+    assert.equal((await h.call(path + '/input-requests', { inputRequestId: 'before-init', method: 'confirm', title: 'Continue?' })).status, 200);
+    assert.equal((await h.call(path + '/commands', { ...guard, intent: 'PAUSE', requestKey: 'park' })).status, 200);
+    assert.equal((await h.facts(taskId)).capabilities.stop, true);
+    assert.equal((await h.call(path + '/commands', { ...guard, intent: 'STOP', requestKey: 'end' })).body.state, 'APPLIED');
+    await h.quiescent(taskId);
+    assert.equal((await h.facts(taskId)).state, 'CANCELLED');
+    assert.equal(JSON.parse(readFileSync(join(h.state, 'ledger.json'))).tasks[taskId].inputRequests['before-init'].state, 'EXPIRED');
   } finally { rmSync(hold, { force: true }); h.close(); }
 });
 
