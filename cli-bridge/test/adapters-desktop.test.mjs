@@ -10,6 +10,7 @@ import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createServer } from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const HOST = join(ROOT, '..', 'host.mjs');
@@ -97,6 +98,29 @@ test('codex-desktop claims only Codex Desktop rollouts', async () => {
   ]);
   assert.equal(await ad.store.transcript('bbbbbbbb-0000-4000-8000-000000000002'), null);
   assert.equal(await ad.store.row('bbbbbbbb-0000-4000-8000-000000000002'), undefined);
+});
+
+test('desktop catalog uses native names and activity, preserving rollouts and engine ownership', async () => {
+  const home = fakeHome();
+  const desktop = 'aaaaaaaa-0000-4000-8000-000000000001';
+  const cli = 'bbbbbbbb-0000-4000-8000-000000000002';
+  const archive = 'cccccccc-0000-4000-8000-000000000003';
+  const dir = join(home, '.codex', 'sessions', '2026', '11', '22');
+  const archived = join(dir, 'rollout-2026-11-22T00-00-02-' + archive + '.jsonl');
+  writeFileSync(archived, codexRollout(archive, '/w/desk', 'Codex Desktop', 'archived transcript'));
+  const db = new DatabaseSync(join(home, '.codex', 'state_5.sqlite'));
+  db.exec('CREATE TABLE threads(id TEXT, rollout_path TEXT, name TEXT, title TEXT, recency_at_ms INTEGER, archived INTEGER)');
+  const insert = db.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?)');
+  insert.run(desktop, join(dir, 'rollout-2026-11-22T00-00-00-' + desktop + '.jsonl'), 'Renamed in Codex', 'raw title', 200, 0);
+  insert.run(cli, join(dir, 'rollout-2026-11-22T00-00-01-' + cli + '.jsonl'), 'CLI thread', '', 300, 0);
+  insert.run(archive, archived, 'Archived', '', 400, 1);
+  db.close();
+  const adapter = await loadAdapter('codex-desktop', home);
+  const page = await adapter.store.sessions({ limit: 1 });
+  assert.deepEqual(page.map(({ id, title, rawAt }) => ({ id, title, rawAt })),
+    [{ id: desktop, title: 'Renamed in Codex', rawAt: 200 }]);
+  assert.deepEqual(await adapter.store.sessions({ before: { id: desktop, at: 200 } }), []);
+  assert.equal((await adapter.store.row(archive)).id, archive);
 });
 
 test('workspace history filters newer unrelated desktop rollouts before limiting the page', async () => {

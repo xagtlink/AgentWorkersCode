@@ -475,6 +475,8 @@ test('phone Codex Desktop timeline resumes by cursor and displays cross-workspac
     const delta = await waiting;
     assert.deepEqual(delta.body.items.map(x => [x.id,x.kind,x.review]), [['8','change_summary',{ files:1, partial:false, added:1, removed:1 }]]);
     const latest = await h.call(timeline(inside)+'&limit=2');
+    assert.deepEqual(latest.body.items.filter(x => x.role === 'assistant').map(x => x.text), ['I will check','done']);
+    assert.ok(latest.body.items.length > 2);
     const earlier = await h.call(timeline(inside)+'&before='+latest.body.before);
     assert.deepEqual([...earlier.body.items,...latest.body.items].map(x=>x.id), ['1','2','3','4','5','6','7','8']);
     const review = await h.call(timeline(inside)+'&reviewTurn=turn-1');
