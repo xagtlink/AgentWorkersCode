@@ -13,11 +13,13 @@
 import { sessionHookCommand } from '../hook-command.mjs';
 import { homedir } from 'node:os';
 import { existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync, createReadStream, openSync, readSync, closeSync } from 'node:fs';
-import { join, basename, dirname } from 'node:path';
+import { join, basename, dirname, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { zstdDecompressSync, createZstdDecompress } from 'node:zlib';
 
-const SESSIONS = join(homedir(), '.codex', 'sessions');
+const CODEX_DIR = join(homedir(), '.codex');
+const SESSIONS = join(CODEX_DIR, 'sessions');
 // A desktop turn must spawn the app's OWN bundled engine, not whatever
 // `codex` PATH resolves to: the bundled app-server stamps threads
 // originator:"agent-link"/source:"vscode" — first-class in the app's
@@ -142,31 +144,65 @@ const headText = (file) => new Promise((resolveHead) => {
   } catch { resolveHead(''); }
 });
 
+// Use the desktop's persisted names and activity dates when its local
+// index is available. Rollout metadata still determines engine and scope.
+function desktopThreadMetadata(id) {
+  const items = new Map();
+  let db;
+  try {
+    const candidates = readdirSync(CODEX_DIR).filter(name => /^state_\d+\.sqlite$/.test(name));
+    const latest = candidates.sort((a, b) => Number(b.match(/\d+/)[0]) - Number(a.match(/\d+/)[0]))[0];
+    if (!latest) return items;
+    db = new DatabaseSync(join(CODEX_DIR, latest), { readOnly: true });
+    const columns = new Set(db.prepare('PRAGMA table_info(threads)').all().map(row => row.name));
+    const optional = ['name', 'recency_at_ms', 'updated_at_ms', 'updated_at', 'archived']
+      .map(name => columns.has(name) ? name : 'NULL AS ' + name);
+    const select = 'SELECT id, rollout_path, title, ' + optional.join(', ') + ' FROM threads';
+    const rows = id === undefined ? db.prepare(select).iterate() : db.prepare(select + ' WHERE id = ?').iterate(id);
+    for (const row of rows) {
+      if (typeof row.rollout_path === 'string' && row.rollout_path) items.set(resolve(row.rollout_path), row);
+    }
+  } catch { /* Older or unavailable desktop index: use the rollout. */ }
+  finally { db?.close(); }
+  return items;
+}
+
 const sessions = async ({ id, limit, before, mine, acceptCwd } = {}) => {
   const out = [];
-  // Newest-first: a `limit` stop yields the same page as scan-all + sort +
-  // slice, and session ids are only filtered, never re-sorted.
-  const sorted = files()
-    .map(f => { try { const s = lstatSync(f); return s.isFile() ? { f, at: s.mtimeMs } : null; } catch { return null; } })
-    .filter(Boolean)
-    .sort((a, b) => b.at - a.at);
-  for (const { f: file, at } of sorted) {
+  const metadata = desktopThreadMetadata(id);
+  const sorted = files().flatMap(file => {
+    try {
+      const stat = lstatSync(file);
+      if (!stat.isFile()) return [];
+      const thread = metadata.get(resolve(file));
+      const at = [thread?.recency_at_ms, thread?.updated_at_ms, thread?.updated_at * 1000, stat.mtimeMs]
+        .find(value => Number.isFinite(value) && value > 0 && value <= 8.64e15) ?? 0;
+      return [{ file, at, thread }];
+    } catch { return []; }
+  }).sort((a, b) => b.at - a.at);
+  const seen = new Set();
+  for (const { file, at, thread } of sorted) {
+    if (limit !== undefined && out.length >= limit && at < out[limit - 1].rawAt) break;
     const data = await headText(file);
     const m = meta(data);
     const sid = typeof m.id === 'string' && m.id ? m.id
       : (basename(file).match(/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/i) ?? [])[1];
-    if (!sid || (id !== undefined && sid !== id)) continue;
-    // Ours come back codex_exec-marked — `mine` carries the ledger ids.
+    if (!sid || (id !== undefined && sid !== id) || seen.has(sid)) continue;
     if (!isDesktop(data) && !mine?.has(sid)) continue;
-    if (before && (at > before.at || (at === before.at && sid <= before.id))) continue;
+    const indexed = thread?.id === sid ? thread : null;
+    if (id === undefined && indexed?.archived === 1) continue;
     if (acceptCwd && !acceptCwd(m.cwd)) continue;
+    // The newest representation owns the ID, including on following pages.
+    seen.add(sid);
+    if (before && (at > before.at || (at === before.at && sid <= before.id))) continue;
+    const name = [indexed?.name, indexed?.title].find(value =>
+      typeof value === 'string' && value.trim() && !value.startsWith('<') && !value.startsWith('# AGENTS.md'));
     out.push({
-      id: sid, transcriptPath: file, title: titleOf(file, data),
+      id: sid, transcriptPath: file, title: name?.trim().slice(0, 512) ?? titleOf(file, data),
       cwd: typeof m.cwd === 'string' ? m.cwd : '',
       at: new Date(at).toISOString(), rawAt: at,
     });
     if (id !== undefined) break;
-    if (limit !== undefined && out.length >= limit) break;
   }
   out.sort((a, b) => b.rawAt - a.rawAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return limit !== undefined ? out.slice(0, limit) : out;
