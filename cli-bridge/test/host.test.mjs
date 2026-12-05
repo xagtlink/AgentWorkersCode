@@ -380,6 +380,10 @@ test('phone Codex Desktop timeline resumes by cursor and displays cross-workspac
     assert.equal(page.body.projection, 'codex-desktop-timeline/1');
     assert.deepEqual(page.body.items.map(x => x.kind ?? x.text), ['question','I will check','command','image_view','image_view','edit','done']);
     assert.equal(page.body.items.at(-1).final, true);
+    const edit = page.body.items.find(x => x.kind === 'edit');
+    assert.equal(edit.turnId, 'turn-1');
+    assert.deepEqual(edit.editPaths, ['report.md']);
+    assert.equal(edit.editPartial, false);
     const command = page.body.items.find(x => x.kind === 'command');
     assert.equal(command.commandName,'git');
     assert.equal(command.commandArguments,"-C '/fixture path' status --short && curl -H 'Authorization: Bearer •••' --token •••");
@@ -417,6 +421,9 @@ test('phone Codex Desktop timeline resumes by cursor and displays cross-workspac
     assert.equal(existsSync(sibling), false);
     assert.equal(existsSync(moved), false);
     const crossWorkspaceSummary = await h.call(timeline(inside)+'&after=8');
+    const crossWorkspaceEdit = crossWorkspaceSummary.body.items[0];
+    assert.equal(crossWorkspaceEdit.turnId, 'turn-2');
+    assert.deepEqual(crossWorkspaceEdit.editPaths, [sibling, 'deleted.md', moved]);
     assert.deepEqual(crossWorkspaceSummary.body.items.at(-1).review, { files:3, partial:false, added:2, removed:3 });
     const crossWorkspaceReview = await h.call(timeline(inside)+'&reviewTurn=turn-2');
     assert.deepEqual(crossWorkspaceReview.body.review.changes.map(c => c.path), [sibling, 'deleted.md', 'settings.swift']);

@@ -123,14 +123,18 @@ export async function readTurnReview(file, cwd, selected, engine = 'codex') {
     files: turn?.files ?? [], partial: !!turn?.partial, limitedHistory: start > 0 };
 }
 
+export function reviewPathLabel(cwd, name, displayPath) {
+  return typeof name === 'string' && name.length > 0 && name.length <= 1024 && !name.includes('\0')
+    ? displayPath(resolve(cwd, name)) : null;
+}
+
 // Workbench uses workspace-relative labels. A desktop session review can
 // also display paths recorded for changes in its other workspaces.
 export function appendReviewChanges(turn, cwd, item, displayPath = file => relativeFile(cwd, file)) {
   const eventId = item.id ?? item.call_id;
   if (eventId && turn.nativeIds.has(eventId)) return false;
   if (eventId) turn.nativeIds.add(eventId);
-  const label = name => typeof name === 'string' && name.length > 0 && name.length <= 1024 && !name.includes('\0')
-    ? displayPath(resolve(cwd, name)) : null;
+  const label = name => reviewPathLabel(cwd, name, displayPath);
   for (const [name, change] of Object.entries(item.changes ?? {})) {
     const path = label(name);
     if (!path || !change || typeof change !== 'object') { turn.partial = true; continue; }

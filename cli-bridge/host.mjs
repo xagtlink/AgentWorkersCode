@@ -3877,6 +3877,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         ...(mobileDesktop && m.final ? {final:true} : {}),
         ...(mobileDesktop && m.kind === 'command' ? {action:m.action, status:m.status, exitCode:m.exitCode,
           commandName:m.commandName, commandArguments:m.commandArguments} : {}),
+        ...(mobileDesktop && m.kind === 'edit' ? {turnId:m.turnId, editPaths:m.editPaths, editPartial:m.editPartial} : {}),
         ...(mobileDesktop && m.imageRef ? {imageRef:m.imageRef} : {}),
         ...(mobileDesktop && m.review ? {turnId:m.turnId, review:m.review} : {}),
         ...(rich && m.reviewTurnId ? {reviewTurnId:m.reviewTurnId} : {}) };

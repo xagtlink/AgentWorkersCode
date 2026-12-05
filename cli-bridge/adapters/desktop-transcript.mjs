@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
-import { appendReviewChanges } from './turn-review.mjs';
+import { appendReviewChanges, reviewPathLabel } from './turn-review.mjs';
 
 export const desktopProjection = 'codex-desktop-timeline/1';
 const maxRollout = 96 * 1024 * 1024;
@@ -90,6 +90,25 @@ function reviewSummary(review) {
     ...(!review.partial && !repeated ? { added, removed } : {}) };
 }
 
+function editPreview(changes, cwd, displayPath) {
+  const paths = new Set();
+  let partial = false;
+  for (const [name, change] of Object.entries(changes)) {
+    const path = reviewPathLabel(cwd, change?.move_path || name, displayPath);
+    if (!path || Buffer.byteLength(path) > 1024 || !change || typeof change !== 'object') {
+      partial = true;
+      continue;
+    }
+    if (paths.has(path)) continue;
+    if (paths.size === 12) {
+      partial = true;
+      break;
+    }
+    paths.add(path);
+  }
+  return { editPaths: [...paths], editPartial: partial || paths.size === 0 };
+}
+
 export function projectDesktopTranscript(raw, cwd) {
   // The selected session's native events already contain the patches. The
   // recorded path is a label, including for files in another workspace.
@@ -166,9 +185,12 @@ export function projectDesktopTranscript(raw, cwd) {
         const review = reviews.get(id);
         if (review.sealed) continue;
         const change = item ?? p;
-        if (!change.changes || typeof change.changes !== 'object' || Array.isArray(change.changes)) review.partial = true;
-        if (appendReviewChanges(review, id === turn ? turnCwd : cwd, change, displayPath)) {
-          rows.push({ role: 'tool', kind: 'edit', text: '' });
+        const hasChanges = change.changes && typeof change.changes === 'object' && !Array.isArray(change.changes);
+        if (!hasChanges) review.partial = true;
+        const executionCwd = id === turn ? turnCwd : cwd;
+        if (appendReviewChanges(review, executionCwd, change, displayPath)) {
+          const preview = editPreview(hasChanges ? change.changes : {}, executionCwd, displayPath);
+          rows.push({ role: 'tool', kind: 'edit', text: '', turnId: id, ...preview });
         }
       } else if (['task_complete','turn_complete','turn_aborted'].includes(p.type)) {
         const id = p.turn_id ?? turn;
