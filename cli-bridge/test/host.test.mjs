@@ -359,7 +359,7 @@ test('phone Codex Desktop timeline resumes by cursor and displays cross-workspac
       meta(inside, h.project),
       evt('turn-1','task_started'), message('question','user'), message('I will check'),
       evt('turn-1','item_completed',{ type: 'CommandExecution', id: 'exec', status: 'completed',
-        exit_code: 0, command: 'private command', aggregated_output: 'private output', parsed_cmd: [{ type: 'read' }] }),
+        exit_code: 0, command: ['/bin/zsh','-lc',"git -C '/fixture path' status --short && curl -H 'Authorization: Bearer fixture-credential' --token fixture-argument"], aggregated_output: 'private output', parsed_cmd: [{ type: 'read' }] }),
       call('image-call-1'),
       evt('turn-1','item_completed',{ type: 'ImageView', id: 'img-1', path: '/not/read-at-all.jpg' }),
       result('image-call-1','data:image/png;base64,'+wide.toString('base64')),
@@ -380,7 +380,10 @@ test('phone Codex Desktop timeline resumes by cursor and displays cross-workspac
     assert.equal(page.body.projection, 'codex-desktop-timeline/1');
     assert.deepEqual(page.body.items.map(x => x.kind ?? x.text), ['question','I will check','command','image_view','image_view','edit','done']);
     assert.equal(page.body.items.at(-1).final, true);
-    assert.doesNotMatch(page.text, /private command|private output|not\/read|base64|example\.invalid/);
+    const command = page.body.items.find(x => x.kind === 'command');
+    assert.equal(command.commandName,'git');
+    assert.equal(command.commandArguments,"-C '/fixture path' status --short && curl -H 'Authorization: Bearer •••' --token •••");
+    assert.doesNotMatch(page.text, /fixture-credential|fixture-argument|private output|not\/read|base64|example\.invalid/);
     const [ref1, ref2] = page.body.items.filter(x => x.kind === 'image_view').map(x => x.imageRef);
     const image = async (ref, index) => h.call(timeline(inside) + '&imageRef=' + ref + '&imageIndex=' + index);
     const parts = await Promise.all([image(ref1,0),image(ref1,1)]);

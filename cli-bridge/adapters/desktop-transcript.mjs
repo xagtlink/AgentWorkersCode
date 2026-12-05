@@ -12,6 +12,53 @@ const imageChunkBytes = 96 * 1024;
 const boundedID = /^[\w.-]{1,128}$/;
 const cache = new Map();
 
+const shellNames = new Set(['zsh', 'bash', 'sh', 'dash', 'fish', 'ksh']);
+const executableName = value => value.split(/[/\\]/).at(-1);
+const credentialPrefixes = [
+  /\b(?:proxy-)?authorization[ \t]*:[ \t]*(?:bearer|basic)[ \t]+/,
+  /\b(?:[A-Z0-9]+_)*(?:TOKEN|PASSWORD|PASSWD|PASSPHRASE|SECRET(?:_KEY)?|API_KEY|ACCESS_KEY|PRIVATE_KEY|DATABASE_URL|CONNECTION_STRING)\b["']?[ \t]*[:=][ \t]*/,
+  /--(?:access-token|refresh-token|token|password|passwd|passphrase|secret|api-key|client-secret|authorization)(?:=|[ \t]+)/,
+];
+const credentialValue = /(?:"(?:\\.|[^"\r\n\\])*(?:"|$)|'[^'\r\n]*(?:'|$)|[^\s;|&"']+)/;
+const inlineCredential = new RegExp('(' + credentialPrefixes.map(p => p.source).join('|') + ')' + credentialValue.source, 'gi');
+
+function splitCommand(line) {
+  const first = /^\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([\w./-]+))(?=\s|$)/.exec(line);
+  if (!first) return null;
+  const name = executableName(first[1] ?? first[2] ?? first[3]);
+  return { name, args: line.slice(first[0].length).trimStart() };
+}
+
+function visibleArguments(args) {
+  // Command lines are public to this session reader. Mask credential values
+  // before bounding the display, including values passed via headers or URLs.
+  const clean = args.slice(0, 16_384)
+    .replace(inlineCredential, '$1•••')
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s\/@"']+:[^\s\/@"']+@/gi, '$1•••@');
+  const chars = Array.from(clean);
+  return (chars.length > 1600 || args.length > 16_384) ? chars.slice(0, 1600).join('') + '…' : clean;
+}
+
+function commandPresentation(source) {
+  let command;
+  if (typeof source === 'string') {
+    command = splitCommand(source) ?? { args: source };
+  } else if (Array.isArray(source) && source.length && source.every(v => typeof v === 'string')) {
+    const [exec, ...argv] = source;
+    const name = executableName(exec);
+    if (shellNames.has(name) && argv.length === 2 && /^-[a-z]*c$/.test(argv[0])) {
+      command = splitCommand(argv[1]) ?? { name, args: argv[1] };
+    } else {
+      command = { name, args: argv.map(arg => /^[\w@%+:=,./~-]+$/.test(arg) ? arg : JSON.stringify(arg)).join(' ') };
+    }
+  } else {
+    return {};
+  }
+  const name = command.name?.trim();
+  const args = visibleArguments(command.args.trim());
+  return { ...(name ? { commandName: name.slice(0, 96) } : {}), ...(args ? { commandArguments: args } : {}) };
+}
+
 function imageBytes(part) {
   if (part?.type !== 'input_image' || typeof part.image_url !== 'string'
       || part.image_url.length > Math.ceil(maxImage / 3) * 4 + 32) return null;
@@ -105,7 +152,8 @@ export function projectDesktopTranscript(raw, cwd) {
         const status = item.status === 'failed' || exitCode !== undefined && exitCode !== 0 ? 'failed'
           : ['declined','cancelled','canceled'].includes(item.status) ? 'cancelled'
           : item.status === 'completed' || exitCode === 0 ? 'completed' : 'unknown';
-        rows.push({ role: 'tool', kind: 'command', text: '', action, status, exitCode });
+        rows.push({ role: 'tool', kind: 'command', text: '', action, status, exitCode,
+          ...commandPresentation(item.command) });
       } else if (item?.type === 'ImageView') {
         const ref = createHash('sha256').update(JSON.stringify([p.turn_id ?? turn, nativeID, rows.length])).digest('hex');
         rows.push({ role: 'tool', kind: 'image_view', text: '', imageRef: ref });

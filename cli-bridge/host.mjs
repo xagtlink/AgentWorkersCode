@@ -3875,7 +3875,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       return { id:String(start + index + 1), role:m.role, text:stripPhoneTools(text), truncated:text.length < m.text.length,
         ...(m.kind ? {kind:m.kind} : {}), ...(m.tool ? {tool:m.tool} : {}), ...(m.error ? {error:true} : {}),
         ...(mobileDesktop && m.final ? {final:true} : {}),
-        ...(mobileDesktop && m.kind === 'command' ? {action:m.action, status:m.status, exitCode:m.exitCode} : {}),
+        ...(mobileDesktop && m.kind === 'command' ? {action:m.action, status:m.status, exitCode:m.exitCode,
+          commandName:m.commandName, commandArguments:m.commandArguments} : {}),
         ...(mobileDesktop && m.imageRef ? {imageRef:m.imageRef} : {}),
         ...(mobileDesktop && m.review ? {turnId:m.turnId, review:m.review} : {}),
         ...(rich && m.reviewTurnId ? {reviewTurnId:m.reviewTurnId} : {}) };
