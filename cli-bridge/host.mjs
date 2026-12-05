@@ -3908,6 +3908,20 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     const cursor = reset ? undefined : after;
     const end = Math.min(messages.length, cursor !== undefined ? cursor + limit : before === undefined ? messages.length : before - 1);
     let start = cursor === undefined ? Math.max(0, end - limit) : Math.min(cursor, end);
+    if (mobileDesktop && cursor === undefined) {
+      // The phone reads a conversation plus its evidence. Command-heavy turns
+      // should not fill a history page before the reader reaches the dialogue.
+      // Keep event ordinals and apply the existing response byte limit below.
+      const floor = Math.max(0, end - 256);
+      let conversationMessages = 0;
+      start = end;
+      while (start > floor && conversationMessages < limit) {
+        const event = messages[--start];
+        if ((event.role === 'user' || event.role === 'assistant') && !event.kind && event.text.trim()) {
+          conversationMessages++;
+        }
+      }
+    }
     function richText(text) {
       // Bound the encoded wire payload even for control characters, preserving
       // Unicode scalars and the vendor's original whitespace.
