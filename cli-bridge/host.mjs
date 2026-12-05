@@ -25,6 +25,7 @@ import { hookPath, hookCommand, sessionHookCommand, quoteHookArg } from './adapt
 import { nativeImages } from './adapters/workbench-images.mjs';
 import { workbenchExtensions } from './adapters/workbench-extensions.mjs';
 import { readTurnReview } from './adapters/turn-review.mjs';
+import { desktopProjection, readDesktopTranscript, desktopReview, desktopImage } from './adapters/desktop-transcript.mjs';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -3764,19 +3765,53 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         || after !== undefined && (projectId === null || before !== undefined || !Number.isSafeInteger(after) || after < 0)
         || wait !== undefined && (after === undefined || !Number.isSafeInteger(wait) || wait < 1 || wait > 8)
         || liveSeq !== undefined && (!Number.isSafeInteger(liveSeq) || liveSeq < 0)) fail('INVALID_REQUEST', 400);
-    const file = !STORES[engine] ? vendorFile(engine, id) : undefined;
+    const mobileDesktop = projectId !== null && engine === 'codex-desktop' && query.get('display') === 'control';
+    const reviewTurn = query.get('reviewTurn'), imageRef = query.get('imageRef'), imageIndex = query.get('imageIndex');
+    const detail = reviewTurn !== null || imageRef !== null || imageIndex !== null;
+    if (detail && (!mobileDesktop || before !== undefined || after !== undefined || wait !== undefined
+        || (reviewTurn !== null && (!/^[\w.-]{1,128}$/.test(reviewTurn) || imageRef !== null || imageIndex !== null))
+        || (reviewTurn === null && (!/^[a-f0-9]{64}$/.test(imageRef ?? '') || !/^(?:0|[1-9]\d?)$/.test(imageIndex ?? ''))))) {
+      fail('INVALID_REQUEST', 400);
+    }
     const stored = await STORES[engine]?.row(id);
+    const file = !STORES[engine] ? vendorFile(engine, id) : mobileDesktop ? stored?.transcriptPath : undefined;
     if (!file && !stored) fail('SESSION_NOT_FOUND', 404);
-    sweepSessionImages(engine, id);
     // Store adapters carry cwd on the session row itself; file engines read
     // it out of the transcript. A missing cwd fails the project check.
+    let cwd;
     if (projectId !== null) {
-      const cwd = file ? sessionCwd(file) : stored?.cwd;
+      cwd = stored?.cwd ?? (file ? sessionCwd(file) : undefined);
       if (!inRegisteredProject(cwd)) fail('SESSION_NOT_FOUND', 404);
       rememberMentionRoot(id, cwd);
     }
+    const envelope = { schemaVersion: 'worker-vendor-transcript/1', sessionId: id, engine,
+      ...(projectId !== null ? { projectId } : {}),
+      ...(mobileDesktop ? { projection: desktopProjection } : {}) };
+    const readMobile = () => {
+      if (!file) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
+      return readDesktopTranscript(file, cwd);
+    };
+    let mobile;
+    if (mobileDesktop) {
+      try { mobile = readMobile(); }
+      catch (err) {
+        if (err.message === 'DESKTOP_TIMELINE_TOO_LARGE' || err.code === 'ERR_BUFFER_TOO_LARGE') fail('DESKTOP_TIMELINE_TOO_LARGE', 422);
+        fail('LOCAL_SOURCE_UNAVAILABLE', 503);
+      }
+    }
+    if (detail) {
+      if (reviewTurn !== null) {
+        const review = desktopReview(mobile, reviewTurn);
+        if (!review) fail('DESKTOP_REVIEW_UNAVAILABLE', 404);
+        return { ...envelope, items: [], review };
+      }
+      const image = desktopImage(mobile, imageRef, Number(imageIndex));
+      if (!image) fail('DESKTOP_IMAGE_UNAVAILABLE', 404);
+      return { ...envelope, items: [], image };
+    }
+    sweepSessionImages(engine, id);
     const rich = projectId !== null && query.get('display') === 'workbench';
-    let messages = file ? transcriptMessages(file, undefined, rich) : await STORES[engine].transcript(id);
+    let messages = mobile?.rows ?? (file ? transcriptMessages(file, undefined, rich) : await STORES[engine].transcript(id));
     if (!messages) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
     // A spawned session's delta-grown tail rides outside the numeric file
     // ids — the client echoes its `seq` as liveSeq so it polls only for
@@ -3792,7 +3827,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     // rewrites some CLIs do. Clients re-issue on return, so idle cost is one
     // request per S seconds, not fixed polling.
     const tailStale = () => !tail || tail.seq <= (liveSeq ?? 0);
-    if (wait !== undefined && file && messages.length <= after && tailStale()) {
+    if (wait !== undefined && file && messages.length <= after && (!mobileDesktop || messages.length === after) && tailStale()) {
       const until = Date.now() + wait * 1000;
       let stamp; try { stamp = statSync(file); } catch { stamp = undefined; }
       while (Date.now() < until && !req.destroyed) {
@@ -3802,19 +3837,27 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
             const now = statSync(file);
             if (now.mtimeMs !== stamp.mtimeMs || now.size !== stamp.size) {
               stamp = now;
-              const fresh = transcriptMessages(file, undefined, rich);
-              if (fresh.length > messages.length) messages = fresh;
+              if (mobileDesktop) {
+                mobile = readMobile();
+                messages = mobile.rows;
+              } else {
+                const fresh = transcriptMessages(file, undefined, rich);
+                if (fresh.length > messages.length) messages = fresh;
+              }
             }
           } catch { stamp = undefined; }
         }
         tail = liveTail(id);
         dedupeTail();
-        if (messages.length > after || !tailStale()) break;
+        if ((mobileDesktop ? messages.length !== after : messages.length > after) || !tailStale()) break;
         if (!stamp && !tail) break;
       }
     }
-    const end = Math.min(messages.length, after !== undefined ? after + limit : before === undefined ? messages.length : before - 1);
-    let start = after === undefined ? Math.max(0, end - limit) : Math.min(after, end);
+    if (mobileDesktop && !inRegisteredProject(cwd)) fail('SESSION_NOT_FOUND', 404);
+    const reset = mobileDesktop && after !== undefined && after > messages.length;
+    const cursor = reset ? undefined : after;
+    const end = Math.min(messages.length, cursor !== undefined ? cursor + limit : before === undefined ? messages.length : before - 1);
+    let start = cursor === undefined ? Math.max(0, end - limit) : Math.min(cursor, end);
     function richText(text) {
       // Bound the encoded wire payload even for control characters, preserving
       // Unicode scalars and the vendor's original whitespace.
@@ -3828,19 +3871,23 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     }
     const visible = messages.slice(start,end).map((m,index) => {
       const cap = m.kind === 'thinking' ? 1200 : 4000;
-      const text = rich ? richText(m.text) : m.text.slice(0,cap);
+      const text = rich || mobileDesktop ? richText(m.text) : m.text.slice(0,cap);
       return { id:String(start + index + 1), role:m.role, text:stripPhoneTools(text), truncated:text.length < m.text.length,
         ...(m.kind ? {kind:m.kind} : {}), ...(m.tool ? {tool:m.tool} : {}), ...(m.error ? {error:true} : {}),
+        ...(mobileDesktop && m.final ? {final:true} : {}),
+        ...(mobileDesktop && m.kind === 'command' ? {action:m.action, status:m.status, exitCode:m.exitCode} : {}),
+        ...(mobileDesktop && m.imageRef ? {imageRef:m.imageRef} : {}),
+        ...(mobileDesktop && m.review ? {turnId:m.turnId, review:m.review} : {}),
         ...(rich && m.reviewTurnId ? {reviewTurnId:m.reviewTurnId} : {}) };
     });
-    if (rich) {
+    if (rich || mobileDesktop) {
       let bytes = 0, count = 0;
-      for (const item of after === undefined ? [...visible].reverse() : visible) {
+      for (const item of cursor === undefined ? [...visible].reverse() : visible) {
         bytes += Buffer.byteLength(JSON.stringify(item));
         if (bytes > 185000 && count > 0) break;
         count++;
       }
-      if (after === undefined) { start += visible.length - count; visible.splice(0,visible.length-count); }
+      if (cursor === undefined) { start += visible.length - count; visible.splice(0,visible.length-count); }
       else visible.length = count;
     }
     const liveText = tail && (rich ? richText(tail.text) : tail.text.slice(0,4000));
@@ -3850,15 +3897,14 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     let live = liveTaskForSession(id) !== null || tail?.done === false;
     try { live = live || !!file && Date.now() - statSync(file).mtimeMs < 15000; } catch { /* keep prior verdict */ }
     return {
-      schemaVersion: 'worker-vendor-transcript/1', sessionId: id, engine,
-      ...(projectId !== null ? { projectId } : {}),
+      ...envelope, ...(reset ? { reset: true } : {}),
       ...(live ? { live: true } : {}),
       ...(before === undefined ? historyModelFacts(engine, id, file ?? stored?.transcriptPath ?? await STORES[engine]?.sessionFile?.(id)) : {}),
       items: [...visible,
       ...(tail ? [{ id: 'live', role: tail.kind === 'thinking' ? 'thinking' : 'assistant',
                     text: liveText, truncated: tail.text.length > liveText.length,
                     kind: tail.kind ?? 'live', seq: tail.seq, done: tail.done }] : [])],
-      ...(start > 0 && after === undefined ? { before: String(start + 1) } : {}),
+      ...(start > 0 && cursor === undefined ? { before: String(start + 1) } : {}),
     };
   }
 

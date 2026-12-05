@@ -115,32 +115,40 @@ export async function readTurnReview(file, cwd, selected, engine = 'codex') {
     const item = p.type === 'item_completed' && p.item?.type === 'FileChange' ? p.item
       : p.type === 'patch_apply_end' && p.success === true ? p : null;
     if (!item || (item !== p && !['completed','succeeded'].includes(item.status))) continue;
-    const eventId = item.id ?? item.call_id;
-    if (eventId && turn.nativeIds.has(eventId)) continue;
-    if (eventId) turn.nativeIds.add(eventId);
-    for (const [name, change] of Object.entries(item.changes ?? {})) {
-      const path = relativeFile(cwd, name);
-      if (!path || !change || typeof change !== 'object') { turn.partial = true; continue; }
-      const movedTo = relativeFile(cwd, change.move_path);
-      if (change.move_path && !movedTo) { turn.partial = true; continue; }
-      const patch = patchFor(change);
-      if (typeof patch !== 'string' || turn.files.length >= 24 || turn.length >= maxText) { turn.partial = true; continue; }
-      const normalized = patch.replace(/\r\n/g,'\n').replace(/\n$/, '');
-      // Account for names as well as text. The Windows pipe UTF-8 frame
-      // may encode each Unicode character as a six-byte JSON escape.
-      const remaining = Math.max(0, maxText - turn.length - path.length - (movedTo?.length ?? 0));
-      if (!remaining) { turn.partial = true; continue; }
-      let text = normalized.slice(0,remaining);
-      if (text.length < normalized.length) {
-        turn.partial = true;
-        text = text.slice(0,Math.max(0,text.lastIndexOf('\n')));
-      }
-      turn.length += path.length + (movedTo?.length ?? 0) + Math.min(normalized.length,remaining);
-      turn.files.push({ path, kind: change.type, patch: text, movedTo: movedTo ?? undefined });
-    }
+    appendReviewChanges(turn, cwd, item);
   }
   const list = [...turns.values()].reverse();
   const turn = selected ? turns.get(selected) : list[0];
   return { turns: list.map(t => ({ id: t.id, at: t.at })), turnId: turn?.id ?? null,
     files: turn?.files ?? [], partial: !!turn?.partial, limitedHistory: start > 0 };
+}
+
+// Workbench uses workspace-relative labels. A desktop session review can
+// also display paths recorded for changes in its other workspaces.
+export function appendReviewChanges(turn, cwd, item, displayPath = file => relativeFile(cwd, file)) {
+  const eventId = item.id ?? item.call_id;
+  if (eventId && turn.nativeIds.has(eventId)) return false;
+  if (eventId) turn.nativeIds.add(eventId);
+  const label = name => typeof name === 'string' && name.length > 0 && name.length <= 1024 && !name.includes('\0')
+    ? displayPath(resolve(cwd, name)) : null;
+  for (const [name, change] of Object.entries(item.changes ?? {})) {
+    const path = label(name);
+    if (!path || !change || typeof change !== 'object') { turn.partial = true; continue; }
+    const movedTo = change.move_path ? label(change.move_path) : null;
+    if (change.move_path && !movedTo) { turn.partial = true; continue; }
+    const patch = patchFor(change);
+    if (typeof patch !== 'string' || turn.files.length >= 24 || turn.length >= maxText) { turn.partial = true; continue; }
+    const normalized = patch.replace(/\r\n/g,'\n').replace(/\n$/, '');
+    // Account for names as well as text in the bounded response.
+    const remaining = Math.max(0, maxText - turn.length - path.length - (movedTo?.length ?? 0));
+    if (!remaining) { turn.partial = true; continue; }
+    let text = normalized.slice(0,remaining);
+    if (text.length < normalized.length) {
+      turn.partial = true;
+      text = text.slice(0,Math.max(0,text.lastIndexOf('\n')));
+    }
+    turn.length += path.length + (movedTo?.length ?? 0) + Math.min(normalized.length,remaining);
+    turn.files.push({ path, kind: change.type, patch: text, movedTo: movedTo ?? undefined });
+  }
+  return true;
 }

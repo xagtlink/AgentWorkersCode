@@ -7,7 +7,7 @@
 // and use --test-name-pattern='Codex reports an inaccessible model'.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, readFileSync, readdirSync, chmodSync, copyFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, appendFileSync, mkdirSync, existsSync, rmSync, readFileSync, readdirSync, chmodSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
@@ -332,6 +332,94 @@ test('shared Codex history stays in the registered workspace and supports increm
     assert.equal((await h.call(`/local/v1/history/sessions/${outside}?${query}`)).status, 404);
     assert.equal((await h.launch('reject out of scope', { sharedSession: true, adoptSessionId: outside })).status, 404);
     assert.equal((await h.call('/local/v1/history?engine=codex&projectId=other&limit=20')).status, 400);
+  } finally { h.close(); }
+});
+
+test('phone Codex Desktop timeline resumes by cursor and displays cross-workspace changes from the selected session', async () => {
+  const h = await serve({}, null, 'codex-desktop');
+  try {
+    const inside = randomUUID(), outside = randomUUID();
+    const sessions = join(h.home, '.codex', 'sessions');
+    mkdirSync(sessions, { recursive: true });
+    const file = id => join(sessions, `rollout-${id}.jsonl`);
+    const meta = (id, cwd) => ({ type: 'session_meta', payload: { id, cwd, originator: 'Codex Desktop' } });
+    const row = (type, payload) => ({ type, payload });
+    const evt = (id, type, item = undefined) => row('event_msg', { turn_id: id, type, item });
+    const message = (text, role = 'assistant', phase = 'commentary') => row('response_item', { type: 'message', role, phase, content: [{ text }] });
+    const call = id => row('response_item', { type: 'custom_tool_call', call_id: id, name: 'exec' });
+    const result = (id, url) => row('response_item', { type: 'custom_tool_call_output', call_id: id, output: [{ type: 'input_image', image_url: url }] });
+    const patch = { type: 'update', unified_diff: '@@ -1 +1 @@\n-old\n+new' };
+    const encode = rows => rows.map(r => JSON.stringify(r)).join('\n') + '\n';
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQMHAAAAEEAJGibWOuAAAAAElFTkSuQmCC','base64');
+    const sibling = join(h.home, 'other-repository', 'account.swift');
+    const moved = join(h.home, 'second-repository', 'new-settings.swift');
+    const wide = Buffer.concat([png, Buffer.alloc(100 * 1024)]);
+    writeFileSync(file(outside), encode([meta(outside, h.home), message('outside')]));
+    writeFileSync(file(inside), encode([
+      meta(inside, h.project),
+      evt('turn-1','task_started'), message('question','user'), message('I will check'),
+      evt('turn-1','item_completed',{ type: 'CommandExecution', id: 'exec', status: 'completed',
+        exit_code: 0, command: 'private command', aggregated_output: 'private output', parsed_cmd: [{ type: 'read' }] }),
+      call('image-call-1'),
+      evt('turn-1','item_completed',{ type: 'ImageView', id: 'img-1', path: '/not/read-at-all.jpg' }),
+      result('image-call-1','data:image/png;base64,'+wide.toString('base64')),
+      call('image-call-2'),
+      evt('turn-1','item_completed',{ type: 'ImageView', id: 'img-2', path: sibling }),
+      result('image-call-2','https://example.invalid/never-fetch.png'),
+      evt('turn-1','item_completed',{ type: 'FileChange', id: 'diff-1', status: 'completed',
+        changes: { [join(h.project,'report.md')]: patch } }),
+      message('done','assistant','final_answer'),
+    ]));
+    const url = id => '/local/v1/history/sessions/' + id;
+    const scope = '?engine=codex-desktop&projectId=workspace';
+    const timeline = id => url(id) + scope + '&display=control';
+    const old = await h.call(url(inside) + scope);
+    assert.deepEqual(old.body.items.map(x => x.text), ['question','I will check','done']);
+    const page = await h.call(timeline(inside));
+    assert.equal(page.status, 200, page.text);
+    assert.equal(page.body.projection, 'codex-desktop-timeline/1');
+    assert.deepEqual(page.body.items.map(x => x.kind ?? x.text), ['question','I will check','command','image_view','image_view','edit','done']);
+    assert.equal(page.body.items.at(-1).final, true);
+    assert.doesNotMatch(page.text, /private command|private output|not\/read|base64|example\.invalid/);
+    const [ref1, ref2] = page.body.items.filter(x => x.kind === 'image_view').map(x => x.imageRef);
+    const image = async (ref, index) => h.call(timeline(inside) + '&imageRef=' + ref + '&imageIndex=' + index);
+    const parts = await Promise.all([image(ref1,0),image(ref1,1)]);
+    assert.deepEqual(parts.map(p => p.body.image.hasMore), [true, false]);
+    assert.deepEqual(Buffer.concat(parts.map(p => Buffer.from(p.body.image.data,'base64'))), wide);
+    assert.equal(parts[0].body.image.sha256, createHash('sha256').update(wide).digest('hex'));
+    assert.equal((await image(ref2,0)).status, 404);
+    assert.equal((await h.call(url(inside)+'?engine=codex-desktop&display=control&imageRef='+ref1+'&imageIndex=0')).status, 400);
+    assert.equal((await h.call(timeline(outside))).status, 404);
+
+    const waiting = h.call(timeline(inside) + '&after=7&wait=3');
+    await new Promise(resolve => setTimeout(resolve, 150));
+    appendFileSync(file(inside), encode([evt('turn-1','task_complete')]));
+    const delta = await waiting;
+    assert.deepEqual(delta.body.items.map(x => [x.id,x.kind,x.review]), [['8','change_summary',{ files:1, partial:false, added:1, removed:1 }]]);
+    const latest = await h.call(timeline(inside)+'&limit=2');
+    const earlier = await h.call(timeline(inside)+'&before='+latest.body.before);
+    assert.deepEqual([...earlier.body.items,...latest.body.items].map(x=>x.id), ['1','2','3','4','5','6','7','8']);
+    const review = await h.call(timeline(inside)+'&reviewTurn=turn-1');
+    assert.deepEqual(review.body.review.changes,[{ path:'report.md', kind:'update', patch:patch.unified_diff }]);
+    assert.equal((await h.call(timeline(inside)+'&reviewTurn=unrelated')).status,404);
+
+    appendFileSync(file(inside), encode([
+      evt('turn-2','task_started'),
+      evt('turn-2','item_completed',{ type:'FileChange', id:'diff-2', status:'completed', changes:{
+        [sibling]: patch, [join(h.project, 'deleted.md')]: { type:'delete', content:'gone\n' },
+        [join(h.project, 'settings.swift')]: { ...patch, move_path: moved },
+      } }),
+      evt('turn-2','task_complete'),
+    ]));
+    assert.equal(existsSync(sibling), false);
+    assert.equal(existsSync(moved), false);
+    const crossWorkspaceSummary = await h.call(timeline(inside)+'&after=8');
+    assert.deepEqual(crossWorkspaceSummary.body.items.at(-1).review, { files:3, partial:false, added:2, removed:3 });
+    const crossWorkspaceReview = await h.call(timeline(inside)+'&reviewTurn=turn-2');
+    assert.deepEqual(crossWorkspaceReview.body.review.changes.map(c => c.path), [sibling, 'deleted.md', 'settings.swift']);
+    assert.equal(crossWorkspaceReview.body.review.changes[0].patch, patch.unified_diff);
+    assert.equal(crossWorkspaceReview.body.review.changes[2].movedTo, moved);
+    assert.equal((await h.call(timeline(outside)+'&reviewTurn=turn-2')).status,404);
   } finally { h.close(); }
 });
 

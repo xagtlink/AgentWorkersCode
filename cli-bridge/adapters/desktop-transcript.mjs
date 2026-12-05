@@ -1,0 +1,169 @@
+import { createHash } from 'node:crypto';
+import { readFileSync, statSync } from 'node:fs';
+import { isAbsolute, relative, sep } from 'node:path';
+import { zstdDecompressSync } from 'node:zlib';
+import { appendReviewChanges } from './turn-review.mjs';
+
+export const desktopProjection = 'codex-desktop-timeline/1';
+const maxRollout = 96 * 1024 * 1024;
+const maxImage = 4 * 1024 * 1024;
+const maxCachedImages = 8 * 1024 * 1024;
+const imageChunkBytes = 96 * 1024;
+const boundedID = /^[\w.-]{1,128}$/;
+const cache = new Map();
+
+function imageBytes(part) {
+  if (part?.type !== 'input_image' || typeof part.image_url !== 'string'
+      || part.image_url.length > Math.ceil(maxImage / 3) * 4 + 32) return null;
+  const match = /^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/]+={0,2})$/.exec(part.image_url);
+  if (!match || match[2].length % 4 !== 0) return null;
+  const bytes = Buffer.from(match[2], 'base64');
+  const png = bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'));
+  const jpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  return bytes.length <= maxImage && (match[1] === 'image/png' ? png : jpeg)
+    ? { bytes, mediaType: match[1], digest: createHash('sha256').update(bytes).digest('hex') } : null;
+}
+
+function reviewSummary(review) {
+  const names = new Set(review.files.map(file => file.movedTo ?? file.path));
+  const repeated = new Set(review.files.flatMap(file => [file.path, file.movedTo].filter(Boolean))).size
+    !== review.files.reduce((count, file) => count + (file.movedTo ? 2 : 1), 0);
+  let added = 0, removed = 0;
+  for (const { patch } of review.files) {
+    let old = 0, next = 0;
+    for (const line of patch.split('\n')) {
+      const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+      if (hunk) { old = Number(hunk[1] ?? 1); next = Number(hunk[2] ?? 1); }
+      else if (line.startsWith('+') && next > 0) { added++; next--; }
+      else if (line.startsWith('-') && old > 0) { removed++; old--; }
+      else if (line.startsWith(' ') && old > 0 && next > 0) { old--; next--; }
+    }
+  }
+  return { files: names.size, partial: review.partial,
+    ...(!review.partial && !repeated ? { added, removed } : {}) };
+}
+
+export function projectDesktopTranscript(raw, cwd) {
+  // The selected session's native events already contain the patches. The
+  // recorded path is a label, including for files in another workspace.
+  const displayPath = file => {
+    const path = relative(cwd, file);
+    if (!path) return null;
+    if (path === '..' || path.startsWith('..' + sep) || isAbsolute(path)) return file;
+    return path.split(sep).join('/');
+  };
+  const rows = [], reviews = new Map(), images = new Map(), seen = new Set();
+  const calls = new Map();
+  let turn, turnCwd = cwd, cachedBytes = 0;
+  for (const line of raw.split('\n')) {
+    if (!line) continue;
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    const p = row?.payload;
+    if (!p) continue;
+    if ((row.type === 'turn_context' || row.type === 'event_msg' && p.type === 'task_started')
+        && typeof p.turn_id === 'string' && boundedID.test(p.turn_id) && p.turn_id !== turn) {
+      turn = p.turn_id;
+      turnCwd = cwd;
+      calls.clear();
+    }
+    if (row.type === 'turn_context' && p.turn_id === turn && typeof p.cwd === 'string' && isAbsolute(p.cwd)) turnCwd = p.cwd;
+    if (row.type === 'response_item' && p.type === 'message' && ['user', 'assistant'].includes(p.role)) {
+      const text = (Array.isArray(p.content) ? p.content : []).flatMap(c => typeof c?.text === 'string' ? [c.text] : []).join('\n');
+      const clean = text.trim();
+      if (clean && !clean.startsWith('<') && !(p.role === 'user' && clean.startsWith('# AGENTS.md'))) {
+        rows.push({ role: p.role, text, ...(p.phase === 'final_answer' ? { final: true } : {}) });
+      }
+    } else if (row.type === 'response_item' && ['function_call','custom_tool_call'].includes(p.type)
+        && typeof p.call_id === 'string' && boundedID.test(p.call_id)) {
+      if (calls.size >= 64) calls.clear();
+      calls.set(p.call_id, []);
+    } else if (row.type === 'response_item' && ['function_call_output','custom_tool_call_output'].includes(p.type)) {
+      const pending = calls.get(p.call_id);
+      calls.delete(p.call_id);
+      // ImageView alone has no bytes or call id. Only attach inline bytes
+      // when exactly one active call saw exactly one image. Never open a
+      // filename or fetch a URL supplied by an event.
+      if (pending?.length !== 1 || !Array.isArray(p.output)) continue;
+      const parts = p.output.filter(x => x?.type === 'input_image');
+      const data = parts.length === 1 ? imageBytes(parts[0]) : null;
+      if (!data || cachedBytes + data.bytes.length > maxCachedImages) continue;
+      images.set(pending[0].ref, data);
+      cachedBytes += data.bytes.length;
+    } else if (row.type === 'event_msg') {
+      const item = p.type === 'item_completed' ? p.item : null;
+      const nativeID = typeof item?.id === 'string' && boundedID.test(item.id) ? item.id : null;
+      if (item?.type === 'CommandExecution' || item?.type === 'ImageView') {
+        const key = nativeID && JSON.stringify([p.turn_id ?? turn, item.type, nativeID]);
+        if (key && seen.has(key)) continue;
+        if (key) seen.add(key);
+      }
+      if (item?.type === 'CommandExecution') {
+        const exitCode = Number.isSafeInteger(item.exit_code) ? item.exit_code : undefined;
+        const types = new Set((Array.isArray(item.parsed_cmd) ? item.parsed_cmd : []).map(c => c?.type));
+        const action = types.size === 1 && ['search','read','list_files'].includes([...types][0]) ? [...types][0] : 'command';
+        const status = item.status === 'failed' || exitCode !== undefined && exitCode !== 0 ? 'failed'
+          : ['declined','cancelled','canceled'].includes(item.status) ? 'cancelled'
+          : item.status === 'completed' || exitCode === 0 ? 'completed' : 'unknown';
+        rows.push({ role: 'tool', kind: 'command', text: '', action, status, exitCode });
+      } else if (item?.type === 'ImageView') {
+        const ref = createHash('sha256').update(JSON.stringify([p.turn_id ?? turn, nativeID, rows.length])).digest('hex');
+        rows.push({ role: 'tool', kind: 'image_view', text: '', imageRef: ref });
+        if (calls.size === 1) calls.values().next().value.push({ ref });
+      } else if (item?.type === 'FileChange' && ['completed','succeeded'].includes(item.status)
+          || p.type === 'patch_apply_end' && p.success === true) {
+        const id = p.turn_id ?? turn;
+        if (typeof id !== 'string' || !boundedID.test(id)) continue;
+        if (!reviews.has(id)) reviews.set(id, { files: [], length: 0, partial: false, nativeIds: new Set() });
+        const review = reviews.get(id);
+        if (review.sealed) continue;
+        const change = item ?? p;
+        if (!change.changes || typeof change.changes !== 'object' || Array.isArray(change.changes)) review.partial = true;
+        if (appendReviewChanges(review, id === turn ? turnCwd : cwd, change, displayPath)) {
+          rows.push({ role: 'tool', kind: 'edit', text: '' });
+        }
+      } else if (['task_complete','turn_complete','turn_aborted'].includes(p.type)) {
+        const id = p.turn_id ?? turn;
+        const review = reviews.get(id);
+        if (review && !review.sealed) {
+          review.sealed = true;
+          rows.push({ role: 'tool', kind: 'change_summary', text: '', turnId: id, review: reviewSummary(review) });
+        }
+        if (id === turn) calls.clear();
+      }
+    }
+  }
+  return { rows, reviews, images };
+}
+
+export function readDesktopTranscript(file, cwd) {
+  const stamp = statSync(file, { bigint: true });
+  if (stamp.size > BigInt(maxRollout)) throw new Error('DESKTOP_TIMELINE_TOO_LARGE');
+  const key = JSON.stringify([file, cwd]);
+  const fingerprint = [stamp.ino, stamp.size, stamp.mtimeNs, stamp.ctimeNs].join(':');
+  const existing = cache.get(key);
+  if (existing?.fingerprint === fingerprint) return existing.value;
+  const raw = readFileSync(file);
+  if (raw.length > maxRollout) throw new Error('DESKTOP_TIMELINE_TOO_LARGE');
+  const data = file.endsWith('.zst') ? zstdDecompressSync(raw, { maxOutputLength: maxRollout }) : raw;
+  const value = projectDesktopTranscript(data.toString('utf8'), cwd);
+  cache.delete(key);
+  cache.set(key, { fingerprint, value });
+  if (cache.size > 4) cache.delete(cache.keys().next().value);
+  return value;
+}
+
+export function desktopReview(value, id) {
+  const review = value.reviews.get(id);
+  if (!review?.sealed) return null;
+  return { turnId: id, ...reviewSummary(review), changes: review.files };
+}
+
+export function desktopImage(value, ref, index) {
+  const image = value.images.get(ref);
+  const start = index * imageChunkBytes;
+  if (!image || start >= image.bytes.length) return null;
+  const slice = image.bytes.subarray(start, start + imageChunkBytes);
+  return { ref, index, bytes: image.bytes.length, mediaType: image.mediaType, sha256: image.digest,
+    data: slice.toString('base64'), hasMore: start + slice.length < image.bytes.length };
+}
