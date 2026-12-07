@@ -28,6 +28,11 @@ const argv = process.argv.slice(2);
 // real turn invocations so tests can count dispatches.
 if (conf.argvLog && !argv.includes('--version')) appendFileSync(conf.argvLog, JSON.stringify(argv) + '\n');
 if (argv.includes('--version')) { console.log('fixture-cli 0.0.0'); process.exit(0); }
+if (conf.approvalEnvLog) appendFileSync(conf.approvalEnvLog, JSON.stringify({
+  requestKey: process.env.AGENT_LINK_APPROVAL_REQUEST_KEY,
+  backendStoreId: process.env.AGENT_LINK_APPROVAL_STORE_ID,
+  sessionTitle: process.env.AGENT_LINK_APPROVAL_SESSION_TITLE,
+}) + '\n');
 if (conf.pipeHoldMs) {
   spawn(process.execPath, ['-e', `setTimeout(() => {}, ${Number(conf.pipeHoldMs)})`],
     { stdio: ['ignore', 1, 2], detached: true, windowsHide: true }).unref();
@@ -101,30 +106,52 @@ if (Array.isArray(conf.deltas) && conf.deltas.length) {
   // A transcript file with the user row exists from the start (as a real CLI
   // writes); the sealed assistant row lands just before the result emit.
   const file = conf.sessionDir && sid ? join(conf.sessionDir, sid + '.jsonl') : null;
-  const line = (type, text) => JSON.stringify({ type, cwd: conf.cwd ?? '',
-    message: { role: type, content: [{ type: 'text', text }] } }) + '\n';
+  const line = (type, content) => JSON.stringify({ type, cwd: conf.cwd ?? '', entrypoint: 'sdk-cli',
+    message: { role: type, content } }) + '\n';
   if (file) {
     mkdirSync(conf.sessionDir, { recursive: true });
-    writeFileSync(file, line('user', 'fixture prompt'));
+    writeFileSync(file, line('user', [{ type: 'text', text: 'fixture prompt' }]));
   }
   let i = 0;
-  const events = [];
+  const events = [{ type: 'stream_event', event: { type: 'message_start' } }];
+  const content = [];
   if (Array.isArray(conf.thinkDeltas) && conf.thinkDeltas.length) {
     events.push({ type: 'stream_event', event: { type: 'content_block_start', index: 0,
       content_block: { type: 'thinking', thinking: '' } } });
     for (const d of conf.thinkDeltas) events.push({ type: 'stream_event',
       event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: d } } });
     events.push({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } });
+    content.push({ type: 'thinking', thinking: conf.thinkDeltas.join('') });
   }
+  if (conf.streamTool) {
+    const toolIndex = content.length;
+    const tool = { type: 'tool_use', id: 'read-1', name: 'Read', input: { file_path: 'sample.txt' } };
+    events.push({ type: 'stream_event', event: { type: 'content_block_start', index: toolIndex,
+      content_block: { ...tool, input: {} } } },
+    { type: 'stream_event', event: { type: 'content_block_delta', index: toolIndex,
+      delta: { type: 'input_json_delta', partial_json: JSON.stringify(tool.input) } } },
+    { type: 'stream_event', event: { type: 'content_block_stop', index: toolIndex } });
+    content.push(tool);
+  }
+  const textIndex = content.length;
+  events.push({ type: 'stream_event', event: { type: 'content_block_start', index: textIndex,
+    content_block: { type: 'text', text: '' } } });
   for (const d of conf.deltas) events.push({ type: 'stream_event',
-    event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: d } } });
+    event: { type: 'content_block_delta', index: textIndex, delta: { type: 'text_delta', text: d } } });
+  events.push({ type: 'stream_event', event: { type: 'content_block_stop', index: textIndex } });
+  content.push({ type: 'text', text: conf.reply ?? 'fixture reply' });
   const tick = setInterval(() => {
     if (i < events.length) {
       emit(events[i++]);
     } else {
       clearInterval(tick);
-      if (file) appendFileSync(file, line('assistant', conf.reply ?? 'fixture reply'));
-      done();
+      // Claude Code may deliver one completed assistant record per block.
+      for (const block of content) {
+        if (file) appendFileSync(file, line('assistant', [block]));
+        emit({ type: 'assistant', message: { content: [block] } });
+      }
+      emit({ type: 'result', subtype: 'success', is_error: false, session_id: sid, result: 'fixture done' });
+      process.exit(0);
     }
   }, conf.deltaMs ?? 80);
 } else if (conf.hold) {

@@ -6,10 +6,8 @@
 // runs turns through `claude --resume` — the desktop product is its own
 // agent, not an alias of the claude CLI engine.
 //
-// Sessions WE spawn write entrypoint:"cli" transcripts like any headless
-// claude turn — they are ledger-owned and surface under the `claude`
-// engine's listing with the usual 'phone' badge, exactly like sessions a
-// phone-launched claude turn creates today.
+// Sessions we spawn write CLI-marked transcripts. Their desktop registration
+// (or the spawning worker's ledger) identifies them as Claude Desktop sessions.
 import { sessionHookCommand } from '../hook-command.mjs';
 import { homedir } from 'node:os';
 import { existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
@@ -55,6 +53,15 @@ const metaFiles = () => {
   return out;
 };
 
+const desktopRegistrations = function* () {
+  for (const file of metaFiles()) {
+    try {
+      const meta = JSON.parse(readFileSync(file, 'utf8'));
+      if (typeof meta?.cliSessionId === 'string' && meta.cliSessionId) yield { file, meta };
+    } catch { /* Ignore unreadable registrations. */ }
+  }
+};
+
 const transcripts = () => {
   const out = [];
   const walk = (dir, depth) => {
@@ -88,11 +95,9 @@ const firstUserText = (data) => {
 
 const sessions = ({ id, limit, before, mine } = {}) => {
   const rows = new Map(); // cliSessionId -> record
-  for (const file of metaFiles()) {
-    let m;
-    try { m = JSON.parse(readFileSync(file, 'utf8')); } catch { continue; }
-    const sid = typeof m?.cliSessionId === 'string' ? m.cliSessionId : '';
-    if (!sid || m.isArchived === true) continue;
+  for (const { meta: m } of desktopRegistrations()) {
+    const sid = m.cliSessionId;
+    if (m.isArchived === true) continue;
     if (id !== undefined && sid !== id) continue;
     const at = Number(m.lastActivityAt ?? m.createdAt ?? 0);
     if (!rows.has(sid) || (rows.get(sid).rawAt ?? 0) < at) {
@@ -146,9 +151,7 @@ const transcript = (id, mine) => {
     const body = readFileSync(file, 'utf8');
     // Not ours: the claude CLI engine owns unmarked transcripts — answering
     // here would shadow it on a bridge that only claims desktop files.
-    // Ledger-spawned ids (`mine`) are the exception: they carry the same
-    // unmarked entrypoint but belong on this surface.
-    if (!isDesktop(body) && !mine?.has(id)) return null;
+    if (!isDesktop(body) && !mine?.has(id) && !metaFileFor(id)) return null;
     const out = [];
     for (const line of body.split('\n')) {
       if (!line.trim()) continue;
@@ -206,11 +209,7 @@ const gitAnchors = (cwd) => {
 };
 
 const metaFileFor = (cliSessionId) => {
-  for (const file of metaFiles()) {
-    try {
-      if (JSON.parse(readFileSync(file, 'utf8'))?.cliSessionId === cliSessionId) return file;
-    } catch {}
-  }
+  for (const { file, meta } of desktopRegistrations()) if (meta.cliSessionId === cliSessionId) return file;
   return '';
 };
 
@@ -317,29 +316,6 @@ const hookPayloadFile = (inj) => {
   return file;
 };
 
-// growLive/sealLive mirror the host's streaming-row convention so token
-// deltas render as one in-progress assistant row on the phone.
-const msgId = () => 'msg-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
-const growLive = (task, delta) => {
-  const m = task.publicMessages?.[task.publicMessages.length - 1];
-  if (m && m.role === 'assistant' && m.textComplete === false) {
-    m.text += delta; m.updatedAt = new Date().toISOString(); return;
-  }
-  const at = new Date().toISOString();
-  task.publicMessages.push({
-    messageId: msgId(), sequence: String(task.publicMessages.length + 1), revision: '0',
-    role: 'assistant', text: delta, textTruncated: false,
-    status: 'IN_PROGRESS', occurredAt: at, updatedAt: at, textComplete: false,
-  });
-};
-const sealLive = (task, finalText) => {
-  const m = task.publicMessages?.[task.publicMessages.length - 1];
-  if (!m || m.role !== 'assistant' || m.textComplete !== false) return false;
-  if (typeof finalText === 'string' && finalText.trim()) m.text = finalText;
-  m.textComplete = true; m.status = 'COMPLETED'; m.updatedAt = new Date().toISOString();
-  return true;
-};
-
 // Per-task --mcp-config payload — same shape the host writes for the claude
 // CLI engine: a stdio `files` server bound to this task's PAC credentials.
 const filesConfig = (task, files) => {
@@ -371,6 +347,7 @@ export default {
   claims: {
     engine: 'claude',
     test: (head) => isDesktop(head),
+    sessionIds: () => Array.from(desktopRegistrations(), ({ meta }) => meta.cliSessionId),
   },
   supported: () => true,
   spawn: {
@@ -410,41 +387,13 @@ export default {
         ...files,
       ];
     },
-    /** stream-json — identical shape to the claude CLI engine's events. */
-    onEvent: (row, task, addMessage) => {
-      if (row.type === 'system' && row.subtype === 'init' && typeof row.session_id === 'string') {
-        task.nativeSessionId = row.session_id;
+    onEvent: (row, task, addMessage, ctx) => {
+      const verdict = ctx.claudeEvent(row, task, addMessage);
+      if (task.taskId && row.type === 'system' && row.subtype === 'init' && typeof row.session_id === 'string') {
         registerMeta(task, row.session_id, task.desktopCwd || task.cwd || '');
       }
-      if (row.type === 'stream_event') {
-        const ev = row.event ?? {};
-        if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta'
-            && typeof ev.delta.text === 'string' && ev.delta.text) {
-          growLive(task, ev.delta.text);
-        }
-        return null;
-      }
-      if (row.type === 'assistant' && row.message && Array.isArray(row.message.content)) {
-        const text = row.message.content
-          .filter(b => b && b.type === 'text' && typeof b.text === 'string')
-          .map(b => b.text).join('\n');
-        if (text.trim() && !sealLive(task, text)) addMessage('assistant', text);
-      }
-      if (row.type === 'result') {
-        if (typeof row.session_id === 'string') task.nativeSessionId = row.session_id;
-        if (typeof row.result === 'string' && row.result.trim()) task.output = row.result;
-        const ok = row.subtype === 'success' && row.is_error !== true;
-        if (ok) touchMeta(task.nativeSessionId);
-        if (!ok) {
-          const raw = String(task.output ?? '').toLowerCase();
-          if (['login expired', 'not logged in', 'please run /login', 'invalid api key',
-               'authentication_failed', 'invalid credentials'].some(k => raw.includes(k))) {
-            addMessage('assistant', '登录态失效：请在这台电脑上重新登录该 CLI（如 /login），然后重发消息。');
-          }
-        }
-        return ok ? 'SUCCEEDED' : 'FAILED';
-      }
-      return null;
+      if (task.taskId && verdict === 'SUCCEEDED') touchMeta(task.nativeSessionId);
+      return verdict;
     },
   },
   store: {

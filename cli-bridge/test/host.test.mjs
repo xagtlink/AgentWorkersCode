@@ -45,6 +45,19 @@ async function serve(env = {}, executableOverride = null, engine = 'claude') {
   const state = mkdtempSync(join(tmpdir(), 'cb-state-'));
   const project = mkdtempSync(join(tmpdir(), 'cb-project-'));
   const home = mkdtempSync(join(tmpdir(), 'cb-home-'));
+  const desktopProcesses = join(home, 'desktop-processes');
+  const bin = join(home, 'bin');
+  const desktopApp = {
+    'claude-desktop': '/Applications/Claude.app/Contents/MacOS/Claude',
+    'codex-desktop': '/Applications/ChatGPT.app/Contents/MacOS/ChatGPT',
+  }[engine];
+  const setDesktopAppRunning = (running) => writeFileSync(desktopProcesses,
+    running ? desktopApp + '\n' : '/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper\n');
+  if (desktopApp && process.platform === 'darwin') {
+    mkdirSync(bin);
+    setDesktopAppRunning(true);
+    writeFileSync(join(bin, 'ps'), `#!/bin/sh\nif [ "$*" = '-ax -o comm=' ]; then exec /bin/cat "${desktopProcesses}"; fi\nexec /bin/ps "$@"\n`, { mode: 0o755 });
+  }
   const conf = join(state, 'fixture-conf.json');
   const argvLog = join(state, 'argv.log');
   writeFileSync(conf, JSON.stringify({ argvLog }));
@@ -56,6 +69,7 @@ async function serve(env = {}, executableOverride = null, engine = 'claude') {
     '--project', project,
     ...(executableOverride === 'none' ? [] : ['--executable', executable])], {
     env: { ...process.env, WORKER_LOCAL_TOKEN: TOKEN, HOME: home, USERPROFILE: home,
+      ...(desktopApp && process.platform === 'darwin' ? { PATH: bin + ':' + process.env.PATH } : {}),
       FIXTURE_CONF: conf, CLI_BRIDGE_WATCH_TICK_MS: '60', ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -75,7 +89,7 @@ async function serve(env = {}, executableOverride = null, engine = 'claude') {
   await wait(async () => (await call('/local/v1/identity')).status === 200)
     .catch((e) => { child.kill('SIGKILL'); throw new Error(`bridge did not start: ${stderr}\n${e}`); });
   const h = {
-    port, state, project, home, argvLog, call, child,
+    port, state, project, home, argvLog, call, child, setDesktopAppRunning,
     stderr: () => stderr,
     setConf: (o) => writeFileSync(conf, JSON.stringify({ argvLog, ...o })),
     facts: async (id) => (await call(`/local/v1/tasks/${id}`)).body,
@@ -90,6 +104,48 @@ async function serve(env = {}, executableOverride = null, engine = 'claude') {
     close: () => { try { child.kill('SIGKILL'); } catch {} },
   };
   return h;
+}
+
+for (const engine of ['claude-desktop', 'codex-desktop']) {
+  test(`${engine} stops admitting new turns when its Mac app quits`, { skip: process.platform !== 'darwin' }, async () => {
+    const h = await serve({}, null, engine);
+    try {
+      const launch = await h.launch('', { requestKey: 'desktop-draft' });
+      assert.equal(launch.status, 200, launch.text);
+      h.setDesktopAppRunning(false);
+      const catalog = await h.call('/local/v1/engines');
+      const row = catalog.body.items[0];
+      assert.equal(row.available, false);
+      assert.equal(row.reasonCode, 'DESKTOP_APP_NOT_RUNNING');
+      assert.equal(row.capabilities.sharedSessions, true);
+      assert.equal((await h.call('/local/v1/history')).status, 200);
+      const checkRejected = async (reply) => {
+        const result = await reply;
+        assert.equal(result.status, 409, result.text);
+        assert.equal(result.body.code, 'DESKTOP_APP_NOT_RUNNING');
+      };
+      const preflight = () => h.call('/local/v1/task-preflights', { projectId: 'workspace', engineId: engine });
+      const stopped = await preflight();
+      assert.equal(stopped.status, 200, stopped.text);
+      assert.equal(stopped.body.reasonCode, 'DESKTOP_APP_NOT_RUNNING');
+      assert.equal(stopped.body.available, false);
+      await checkRejected(h.launch('not ready'));
+      const taskId = launch.body.taskId;
+      const draft = await h.facts(taskId);
+      await checkRejected(h.call(`/local/v1/tasks/${taskId}/messages`, {
+        ...pins(draft), requestKey: 'desktop-message', kind: 'NATIVE_FOLLOW_UP', content: 'wait for the app',
+      }));
+      assert.equal((await h.facts(taskId)).draft, true);
+      assert.equal((await h.launch('', { requestKey: 'desktop-draft' })).body.taskId, taskId);
+      assert.equal(h.argvLines().length, 0);
+      h.setDesktopAppRunning(true);
+      assert.equal((await h.call('/local/v1/engines')).body.items[0].reasonCode, undefined);
+      const running = await preflight();
+      assert.equal(running.status, 200);
+      assert.equal(running.body.reasonCode, undefined);
+      assert.equal((await h.launch('')).status, 200);
+    } finally { h.close(); }
+  });
 }
 
 test('workbench uploads a real image, starts a scoped Codex turn and sends the image to the app server', async () => {
@@ -144,6 +200,30 @@ test('workspace mentions search the registered session cwd and return bounded na
 const pins = (facts) => ({
   generation: facts.generation, nativeSessionId: facts.nativeSessionId,
   nativeTurnId: facts.nativeTurnId, targetCommandId: facts.currentCommandId,
+});
+
+test('managed Claude Desktop approvals carry the current dispatch and original conversation title',
+    { skip: process.platform !== 'darwin' }, async () => {
+  const h = await serve({}, null, 'claude-desktop');
+  try {
+    const approvalEnvLog = join(h.state, 'approval-env.log');
+    h.setConf({ approvalEnvLog });
+    const first = 'mobile-' + 'a'.repeat(64);
+    const second = 'mobile-' + 'b'.repeat(64);
+    const title = '工作区多少文件';
+    const launch = await h.launch(title, { requestKey: first });
+    assert.equal(launch.status, 200, launch.text);
+    const id = launch.body.taskId;
+    await h.quiescent(id);
+    const followUp = await h.call(`/local/v1/tasks/${id}/messages`, {
+      ...pins(await h.facts(id)), kind: 'NATIVE_FOLLOW_UP', content: '只看 Markdown 文件', requestKey: second,
+    });
+    assert.equal(followUp.status, 200, followUp.text);
+    await h.quiescent(id);
+    const { storeId } = (await h.call('/local/v1/identity')).body;
+    assert.deepEqual(readFileSync(approvalEnvLog, 'utf8').trim().split('\n').map(JSON.parse),
+      [first, second].map(requestKey => ({ requestKey, backendStoreId: storeId, sessionTitle: title })));
+  } finally { h.close(); }
 });
 
 const writeClaudeSession = (home, uuid, cwd) => {
@@ -893,19 +973,19 @@ test('ACCESS_MODE command stores the mode; next turn spawns with it', async () =
 
 // Live tail — a spawned turn's stream_event deltas ride the transcript as a
 // `live` item so long-poll clients see text grow between file writes.
-test('transcript serves the spawned session live tail and wakes on deltas', async () => {
-  const h = await serve();
+for (const engine of ['claude', 'claude-desktop']) test(`${engine} transcript streams thinking and text before sealing separate blocks`, async () => {
+  const h = await serve({}, null, engine);
   try {
     const sid = randomUUID();
     const sessionDir = join(h.home, '.claude', 'projects', 'p1');
     h.setConf({ sessionId: sid, cwd: h.project, sessionDir,
       thinkDeltas: ['Let me ', 'reason ', 'about ', 'this ', 'carefully ', 'first.'],
       deltas: ['Hello ', 'stream ', 'of ', 'tokens ', 'right ', 'now!'],
-      deltaMs: 200, reply: 'Hello stream of tokens right now!' });
-    const r = await h.launch('go');
+      streamTool: true, deltaMs: 160, reply: 'Hello stream of tokens right now!' });
+    const r = await h.launch('go', { sharedSession: true });
     assert.equal(r.status, 200, r.text);
     const id = r.body.taskId;
-    const path = `/local/v1/history/sessions/${sid}?engine=claude&projectId=workspace&limit=20`;
+    const path = `/local/v1/history/sessions/${sid}?engine=${engine}&projectId=workspace&limit=20`;
     // The tail appears as soon as the first delta lands — thinking blocks
     // stream first, so the opening tail is the thinking buffer.
     const first = await wait(async () => {
@@ -921,18 +1001,25 @@ test('transcript serves the spawned session live tail and wakes on deltas', asyn
     const grown = await wait(async () => {
       const t = await h.call(`${path}&after=1&wait=5&liveSeq=${first.seq}`);
       const tail = t.body.items?.find(i => i.id === 'live');
-      return tail && (tail.seq > first.seq || tail.done) ? tail : null;
+      return tail?.kind === 'thinking' && tail.seq > first.seq && tail.text.length > first.text.length ? tail : null;
     });
+    const partial = await wait(async () => {
+      const t = await h.call(`${path}&after=1&wait=5&liveSeq=${grown.seq}`);
+      const tail = t.body.items?.find(i => i.id === 'live' && i.kind === 'live' && !i.done);
+      return tail?.text && tail.text !== 'Hello stream of tokens right now!' ? tail : null;
+    });
+    assert.equal(partial.seq > grown.seq, true);
     await h.terminal(id);
     // Once the file carries the sealed row the tail dedupes away — the same
     // text now lives under its numeric id.
-    const settled = await wait(async () => {
-      const t = await h.call(`${path}&after=1&wait=1&liveSeq=${grown.seq}`);
-      const items = t.body.items ?? [];
-      if (items.some(i => i.id === 'live')) return null;
-      return items.find(i => i.text === 'Hello stream of tokens right now!');
-    });
-    assert.ok(settled);
+    const settled = await h.call(`${path}&after=1&liveSeq=${partial.seq}`);
+    assert.deepEqual(settled.body.items.map(row => [row.kind, row.text]), [
+      ['thinking', 'Let me reason about this carefully first.'],
+      ['tool_use', 'Read sample.txt'],
+      [undefined, 'Hello stream of tokens right now!'],
+    ]);
+    const publicMessages = await h.call(`/local/v1/tasks/${id}/messages`);
+    assert.deepEqual(publicMessages.body.items.map(row => row.role), ['user', 'thinking', 'tool', 'assistant']);
   } finally { h.close(); }
 });
 

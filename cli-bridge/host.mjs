@@ -445,81 +445,11 @@ const ENGINES = {
         task.nativeSessionId = row.session_id;
       }
       if (row.type === 'stream_event') {
-        const ev = row.event ?? {};
-        const idx = ev.index;
-        if (ev.type === 'content_block_start' && typeof idx === 'number') {
-          task._sawBlocks = true;
-          const b = ev.content_block ?? {};
-          if (b.type === 'thinking' || b.type === 'redacted_thinking') {
-            task._liveThinking = '';
-            task._liveThinkingDone = false;
-            (task._liveBlocks ??= {})[idx] =
-              keyedRow(task, `cb${idx}`, 'thinking');
-          } else if (b.type === 'tool_use') {
-            (task._liveBlocks ??= {})[idx] = keyedRow(task, `cb${idx}`, 'tool',
-              { toolName: b.name, toolUseId: b.id });
-          }
-        } else if (ev.type === 'content_block_delta' && typeof idx === 'number') {
-          const d = ev.delta ?? {};
-          if (d.type === 'text_delta' && typeof d.text === 'string' && d.text) {
-            growLive(task, d.text);
-          } else if (d.type === 'thinking_delta' && typeof d.thinking === 'string') {
-            growLiveThinking(task, d.thinking);
-            const r = (task._liveBlocks ??= {})[idx] ??= keyedRow(task, `cb${idx}`, 'thinking');
-            r.text = (r.text + d.thinking).slice(0, 8192);
-            r.updatedAt = now();
-          } else if (d.type === 'input_json_delta' && typeof d.partial_json === 'string') {
-            const r = task._liveBlocks?.[idx];
-            if (r?.role === 'tool') {
-              r.toolInput = ((r.toolInput ?? '') + d.partial_json).slice(0, 8192);
-              r.text = toolLine(r);
-              r.updatedAt = now();
-            }
-          }
-        } else if (ev.type === 'content_block_stop' && typeof idx === 'number') {
-          if (task._liveThinking !== undefined) {
-            task._liveThinkingDone = true;
-            task.liveSeq = ++liveSeqCounter;
-          }
-          const r = task._liveBlocks?.[idx];
-          if (r) {
-            r.textComplete = true;
-            r.status = 'COMPLETED';
-            if (r.role === 'tool') {
-              if (r.toolStatus === 'RUNNING') r.toolStatus = 'COMPLETED';
-              try { r.toolInputJson = JSON.parse(r.toolInput); } catch {}
-              r.text = toolLine(r);
-            }
-            delete task._liveBlocks[idx];
-          }
-        }
+        applyClaudeDelta(task, row.event ?? {});
         return null;
       }
       if (row.type === 'assistant' && row.message && Array.isArray(row.message.content)) {
-        task._liveThinking = undefined; // message complete — file row owns it now
-        // The completed row seals the delta-grown buffer rather than adding a
-        // duplicate of the same text. Without partial events (older/limited
-        // streams), fold each block in order so thinking/tool rows land in
-        // their true positions instead of all after the text.
-        if (task._sawBlocks) {
-          const text = row.message.content
-            .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
-            .map((b) => b.text).join('\n');
-          if (text.trim() && !sealLive(task, text)) addMessage('assistant', text);
-        } else {
-          for (const b of row.message.content) {
-            if (b?.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
-              addMessage('assistant', b.text);
-            } else if (b?.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) {
-              addMessage('thinking', b.thinking);
-            } else if (b?.type === 'tool_use' && b.name) {
-              toolDone(task, { toolName: b.name, toolUseId: b.id,
-                toolInputJson: b.input,
-                toolInput: typeof b.input === 'string' ? b.input
-                  : b.input ? JSON.stringify(b.input) : '' });
-            }
-          }
-        }
+        completeClaudeBlocks(task, row.message.content, addMessage);
       }
       // tool_result blocks ride "user"-typed rows — they are engine
       // internals, never chat messages: update the matching tool row and
@@ -866,7 +796,7 @@ const decodeSession = (file) => file.endsWith('.zst')
 
 /** Bounded head read for list paths — session_meta/cwd and the first user
  * turn live at the top of a transcript, and adapter claims already cap
- * their detection window at 256KB (fileClaimedBy), so a 256KB head
+ * their detection window at 256KB (fileClaimsFor), so a 256KB head
  * preserves listing semantics without decoding multi-MB transcripts per
  * file on every poll. .zst streams decompress through a bounded input
  * slice — a truncated tail just ends the window early; whole-document
@@ -1059,11 +989,12 @@ const sessionID = (file) => (basename(file).match(
 const validSessionID = (id) => typeof id === 'string' && /^[0-9A-Za-z][0-9A-Za-z._-]{5,127}$/.test(id);
 const vendorFile = (engine, id) => {
   const root = SESSION_ROOTS[engine]?.();
+  const claimed = fileClaimsFor(engine);
   return root ? historyFiles(engine, root).find(file =>
     sessionID(file) === id && lstatSync(file, { throwIfNoEntry: false })?.isFile()
     // A file claimed by another adapter's surface is not ours to read or
     // resume — route the request to the claiming engine's bridge.
-    && !fileClaimedBy(engine, decodeSession(file))
+    && !claimed(id, decodeSession(file))
   ) : undefined;
 };
 // Cache only model facts. Polling and list refreshes can read the same native
@@ -1159,11 +1090,11 @@ const ownSpawnedIds = () => new Set(Object.values(ledger?.tasks ?? {})
 //   manifest: { id, kind:'spawn'|'store'|'both', displayName?,
 //               detect?: { process?: { exe, posix?, excludeArgv? },
 //                          binCandidates?: () => string[], configDirs? } }
-//   spawn?:  { bin, argv(instruction, sessionId, task, ctx), onEvent(row, task, add) }
+//   spawn?:  { bin, argv(instruction, sessionId, task, ctx), onEvent(row, task, add, ctx) }
 //   store?:  { sessions({id?,limit?,before?,mine?}), transcript(id,mine?), row(id,mine?) }
 //     mine = Set of session ids this worker spawned — the store serves them
 //     even when their files lack the adapter's ownership marker.
-//   claims?: { engine, test(head) } — two engines can share one vendor file
+//   claims?: { engine, test(head), sessionIds?() } — two engines can share one vendor file
 //     store (Codex.app writes into ~/.codex/sessions beside the CLI). A claim
 //     says "in <engine>'s SESSION_ROOTS, files matching test() are mine": the
 //     sharer engine's history/transcript/adopt paths drop them so each file
@@ -1234,7 +1165,7 @@ const loadAdapters = async () => {
       }
       if (typeof ad?.claims?.test === 'function'
           && typeof ad.claims.engine === 'string' && ADAPTER_ID.test(ad.claims.engine)) {
-        FILE_CLAIMS.push({ owner: id, engine: ad.claims.engine, test: ad.claims.test });
+        FILE_CLAIMS.push({ owner: id, ...ad.claims });
       }
       const det = ad?.manifest?.detect?.process;
       if (det?.exe) {
@@ -1273,12 +1204,16 @@ const LIVE_PROCS = [
 const FILE_CLAIMS = [];
 /** Which adapter claims this file, if any — tested on the decoded head so a
  * .zst rollout still partitions correctly. */
-const fileClaimedBy = (engine, data) => {
-  for (const c of FILE_CLAIMS) {
-    if (c.engine !== engine || c.owner === engine) continue;
-    try { if (c.test(String(data ?? '').slice(0, 262144))) return c.owner; } catch { /* claim checks never break listing */ }
-  }
-  return null;
+const fileClaimsFor = (engine) => {
+  const claims = FILE_CLAIMS.filter(c => c.engine === engine && c.owner !== engine).map(c => {
+    let ids;
+    try { if (c.sessionIds) ids = new Set(c.sessionIds()); } catch { /* Header claims still apply. */ }
+    return { ...c, ids };
+  });
+  return (id, data) => claims.some(c => {
+    try { return c.ids?.has(id) || c.test(String(data ?? '').slice(0, 262144)); }
+    catch { return false; }
+  });
 };
 
 /** Working directory a session file belongs to. Claude transcripts stamp cwd
@@ -1391,6 +1326,23 @@ const liveCliProcessesUncached = (includeOneShots = false) => {
   }
   return out;
 };
+
+const desktopExecutables = {
+  'claude-desktop': /\/Claude\.app\/Contents\/MacOS\/Claude$/,
+  'codex-desktop': /\/(?:ChatGPT\.app\/Contents\/MacOS\/ChatGPT|Codex\.app\/Contents\/MacOS\/Codex)$/,
+};
+function desktopAppNotRunning(engineId) {
+  const executable = desktopExecutables[engineId];
+  if (process.platform !== 'darwin' || !executable) return false;
+  try {
+    const processes = execFileSync('ps', ['-ax', '-o', 'comm='], { encoding: 'utf8', timeout: 2000 });
+    return !processes.split('\n').some(path => executable.test(path.trim()));
+  } catch { return false; }
+}
+
+function requireDesktopApp(engineId = ENGINE) {
+  if (desktopAppNotRunning(engineId)) fail('DESKTOP_APP_NOT_RUNNING', 409);
+}
 
 /** Pids that are this host's descendants — spawned one-shots (`claude -p`,
  * `codex exec`) share the vendor argv shape with external invocations, so
@@ -1538,11 +1490,12 @@ if (cmd === 'history') {
       const files = historyFiles(engineName, root)
         .map(f => { try { return { f, at: lstatSync(f).mtimeMs }; } catch { return null; } })
         .filter(Boolean).sort((a, b) => b.at - a.at).slice(0, limit);
+      const claimed = fileClaimsFor(engineName);
       const sessions = files.flatMap(({ f, at }) => {
         let title = '';
         try {
           const data = decodeSession(f);
-          if (fileClaimedBy(engineName, data)) return [];
+          if (claimed(sessionID(f), data)) return [];
           {
             const first = transcriptMessages(f, data)
               .find(m => m.role === 'user' && !m.text.startsWith('# AGENTS.md'));
@@ -1604,6 +1557,7 @@ const resolved = EXECUTABLE ? resolvePath(EXECUTABLE) : engine ? resolveBin(engi
 // function-valued so it reads live ledger state when a spawn actually runs.
 const SPAWN_CTX = {
   model: MODEL, stateDir: STATE_DIR, projectDir: PROJECT_DIR, skip: SKIP, botClaudePermissions,
+  claudeEvent: ENGINES.claude.onEvent,
   files: {
     dir: () => MCP_DIR,
     entry: () => mcpFilesEntry(),
@@ -1708,16 +1662,6 @@ const msgId = () => 'msg-' + randomUUID();
 
 const task = (id) => ledger.tasks[id] ?? fail('REQUEST_NOT_FOUND', 404);
 
-/** Append a token delta to the trailing in-progress assistant row — one row,
- * same messageId, growing text; the phone renders it as streaming output. */
-/** Thinking deltas ride a private buffer — thinking is not a publicMessage
- * role, so it streams through the transcript tail only. */
-const growLiveThinking = (t, delta) => {
-  t.liveSeq = ++liveSeqCounter;
-  t._liveThinking = (t._liveThinking ?? '') + delta;
-  t._liveThinkingDone = false;
-};
-
 /** One still-open transcript row (text deltas grow it in place; thinking
  * and tool-call rows share the same machinery so they stream too). */
 const pushRow = (t, fields) => {
@@ -1800,6 +1744,83 @@ const toolDone = (t, fields) => {
   return row;
 };
 
+// Block indexes restart at each Claude message. Completed events can carry
+// a single block, so match them to the streamed rows before adding anything.
+const claudeStreamBlocks = new WeakMap();
+const claudeBlockRole = type => ({ text: 'assistant', thinking: 'thinking', tool_use: 'tool' })[type];
+const claudeBlockText = block => block?.type === 'thinking' ? block.thinking : block?.text;
+const claudeToolFields = block => ({ toolName: block.name, toolUseId: block.id,
+  toolInputJson: block.input, toolInput: typeof block.input === 'string' ? block.input : JSON.stringify(block.input ?? '') });
+
+const sealClaudeBlock = (task, row) => {
+  row.textComplete = true;
+  row.status = 'COMPLETED';
+  if (row.role === 'tool') {
+    if (row.toolStatus === 'RUNNING') row.toolStatus = 'COMPLETED';
+    row.text = toolLine(row);
+  }
+  row.updatedAt = now();
+  task.liveSeq = ++liveSeqCounter;
+};
+
+const applyClaudeDelta = (task, event) => {
+  if (event.type === 'message_start') { claudeStreamBlocks.delete(task); return; }
+  if (!Number.isInteger(event.index)) return;
+  const blocks = claudeStreamBlocks.get(task) ?? new Map();
+  claudeStreamBlocks.set(task, blocks);
+  const block = event.content_block;
+  const delta = event.delta;
+  const snapshots = event.type === 'content_block_start';
+  const role = snapshots ? claudeBlockRole(block?.type)
+    : delta?.type === 'text_delta' ? 'assistant' : delta?.type === 'thinking_delta' ? 'thinking' : undefined;
+  let entry = blocks.get(event.index);
+  if (!entry && role) {
+    const fields = role === 'tool' ? { ...claudeToolFields(block), toolStatus: 'RUNNING' } : {};
+    entry = { row: pushRow(task, { role, text: claudeBlockText(block) ?? '', ...fields }) };
+    blocks.set(event.index, entry);
+  }
+  if (!entry) return;
+  const row = entry.row;
+  if (event.type === 'content_block_stop') {
+    if (row.role === 'tool') {
+      try { row.toolInputJson = JSON.parse(row.toolInput); } catch { /* Keep partial input. */ }
+    }
+    sealClaudeBlock(task, row);
+  } else if (event.type === 'content_block_delta') {
+    const text = role === 'thinking' ? delta.thinking : delta?.text;
+    if (role === row.role && typeof text === 'string') row.text = (row.text + text).slice(0, 8192);
+    else if (row.role === 'tool' && delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
+      row.toolInput = ((entry.partialInput ?? '') + delta.partial_json).slice(0, 8192);
+      entry.partialInput = row.toolInput;
+      delete row.toolInputJson;
+      row.text = toolLine(row);
+    } else return;
+    row.updatedAt = now();
+    task.liveSeq = ++liveSeqCounter;
+  }
+};
+
+const completeClaudeBlocks = (task, content, addMessage) => {
+  const streamed = [...(claudeStreamBlocks.get(task)?.values() ?? [])];
+  for (const block of content) {
+    const role = claudeBlockRole(block?.type);
+    if (!role) continue;
+    const text = claudeBlockText(block);
+    const match = streamed.find(({ row, confirmed }) => !confirmed && row.role === role
+      && (role === 'tool' ? row.toolUseId === block.id : typeof text === 'string' && text.startsWith(row.text)));
+    if (match) {
+      match.confirmed = true;
+      if (role === 'tool') Object.assign(match.row, claudeToolFields(block));
+      else match.row.text = text;
+      sealClaudeBlock(task, match.row);
+    } else if (role === 'tool' && block.name) {
+      toolDone(task, claudeToolFields(block));
+    } else if (typeof text === 'string' && text.trim()) {
+      addMessage(role, text);
+    }
+  }
+};
+
 /** Seal the trailing live row once the engine emits the completed message. */
 const sealLive = (t, finalText) => {
   const m = t.publicMessages[t.publicMessages.length - 1];
@@ -1843,11 +1864,11 @@ const liveTaskForSession = (sessionId) => {
 const liveTail = (sessionId) => {
   const t = liveTaskForSession(sessionId);
   const m = t?.publicMessages[t.publicMessages.length - 1];
+  if (isClaudeEngine && m?.role === 'thinking' && m.text) {
+    return { seq: t.liveSeq ?? 0, text: m.text, done: m.textComplete !== false, kind: 'thinking' };
+  }
   if (m?.role === 'assistant' && m.text) {
     return { seq: t.liveSeq ?? 0, text: m.text, done: m.textComplete === true, kind: 'live' };
-  }
-  if (typeof t?._liveThinking === 'string' && t._liveThinking) {
-    return { seq: t.liveSeq ?? 0, text: t._liveThinking, done: t._liveThinkingDone === true, kind: 'thinking' };
   }
   return null;
 };
@@ -1870,6 +1891,9 @@ const addMessage = (t, role, text, requestKey, status) => {
 // user's normal environment minus worker credentials.
 const CHILD_ENV = { ...process.env };
 delete CHILD_ENV.WORKER_LOCAL_TOKEN;
+delete CHILD_ENV.AGENT_LINK_APPROVAL_REQUEST_KEY;
+delete CHILD_ENV.AGENT_LINK_APPROVAL_STORE_ID;
+delete CHILD_ENV.AGENT_LINK_APPROVAL_SESSION_TITLE;
 // Mark every spawned CLI as a phone session — the PreToolUse hook sees the
 // marker and takes the phone-approval channel unconditionally. Sessions the
 // owner runs themselves (terminal/desktop) carry no marker and fall to the
@@ -1905,6 +1929,14 @@ const spawnCwd = (t) => t.cwd && existsSync(t.cwd) ? t.cwd
 // the vendor file records it verbatim, so strip it anywhere the raw text
 // is surfaced (transcript rows AND derived titles).
 const stripPhoneTools = (text) => text.replace(/\n\n\[Phone tools\][\s\S]*$/, '');
+
+const fileSessionTitle = (file, firstText) => {
+  try {
+    const custom = JSON.parse(readFileSync(join(dirname(file), basename(file, '.jsonl'), 'custom-title.json'), 'utf8'));
+    if (typeof custom?.customTitle === 'string' && custom.customTitle) return custom.customTitle.slice(0, 512);
+  } catch { /* No user title. */ }
+  return firstText ? stripPhoneTools(firstText).slice(0, 80) : '';
+};
 
 // The claude wording follows the approval lane: on the protocol lane the
 // native AskUserQuestion card is ours (permission_prompt forwards it to the
@@ -1953,9 +1985,20 @@ const dispatch = (t, instruction, requestKey, displayText, materials = []) => {
   } else if (!phoneBot && ENGINE === 'codex') {
     for (const image of images) argv.push('--image', image);
   }
+  const sessionTitle = (t.adoption?.sessionTitle
+    || t.publicMessages?.find((message) => message.role === 'user')?.text
+    || t.instruction || '').split('\n', 1)[0].trim().slice(0, 160).replace(/\0/g, '');
   const child = spawn(phoneBot ? process.execPath : resolved.cmd, argv, {
     cwd, detached: process.platform !== 'win32',
-    env: { ...childEnv(t), ...(t.botMcp ? { XAGT_BOT_TOKEN: t.botMcp.token, AGENT_LINK_BOT_GATEWAY: t.botMcp.origin } : {}) },
+    env: {
+      ...childEnv(t),
+      ...(requestKey.startsWith('mobile-') ? {
+        AGENT_LINK_APPROVAL_REQUEST_KEY: requestKey,
+        AGENT_LINK_APPROVAL_STORE_ID: ledger.storeId,
+        AGENT_LINK_APPROVAL_SESSION_TITLE: sessionTitle,
+      } : {}),
+      ...(t.botMcp ? { XAGT_BOT_TOKEN: t.botMcp.token, AGENT_LINK_BOT_GATEWAY: t.botMcp.origin } : {}),
+    },
     stdio: [phoneBot || claudeInput ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
   if (claudeInput) {
@@ -1989,8 +2032,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = []) => {
   // Per-turn live-row maps reset — keyed thinking/tool rows from a previous
   // turn must never be mutated by a new turn's same-looking ids.
   t._liveRows = {};
-  t._liveBlocks = {};
-  t._sawBlocks = false;
+  claudeStreamBlocks.delete(t);
   t.updatedAt = now();
   addMessage(t, 'user', displayText ?? instruction, requestKey);
   // §2 callbacks outlive their spawn: a close/stdout/timer landing after a
@@ -2047,7 +2089,8 @@ const dispatch = (t, instruction, requestKey, displayText, materials = []) => {
       if (!line.trim()) continue;
       let row;
       try { row = JSON.parse(line); } catch { continue; }
-      const verdict = (executionApproval ? ENGINES.codex : engine).onEvent(row, t, (role, text, status) => addMessage(t, role, text, requestKey, status));
+      const verdict = (executionApproval ? ENGINES.codex : engine).onEvent(row, t,
+        (role, text, status) => addMessage(t, role, text, requestKey, status), SPAWN_CTX);
       if (verdict) t.pendingVerdict = verdict;
       t.updatedAt = now();
     }
@@ -2258,7 +2301,7 @@ const runSideQuestion = (t, q, previous) => {
       const line = buf.slice(0, i); buf = buf.slice(i + 1);
       if (!line.trim()) continue;
       let row; try { row = JSON.parse(line); } catch { continue; }
-      eng.onEvent(row, probe, collect);
+      eng.onEvent(row, probe, collect, SPAWN_CTX);
       flushProgress();
     }
     if (buf.length > (1 << 20)) buf = buf.slice(-(1 << 20));
@@ -3384,6 +3427,8 @@ const preflight = () => {
   return {
     schemaVersion: 'worker-local-preflight/1',
     projectId: PROJECT_ID, engineId: ENGINE, engineVersion,
+    // Owner scope validation also calls preflight for readable workspaces.
+    ...(desktopAppNotRunning(ENGINE) ? { available: false, reasonCode: 'DESKTOP_APP_NOT_RUNNING' } : {}),
     optionsRevision: digest([PROJECT_ID, ENGINE, engineVersion]),
     profileId: 'MANAGED', executionProfile: 'vendor-cli-v1',
     loadsUserExtensions: false, headRevision: null, hasUncommittedChanges: false,
@@ -3602,7 +3647,7 @@ async function workspaceFileSearch(project, query) {
       const root = SESSION_ROOTS[ENGINE]?.();
       const file = root && historyFiles(ENGINE, root).find(f => sessionID(f) === sessionId && lstatSync(f, { throwIfNoEntry: false })?.isFile());
       const head = file && await sessionHead(file);
-      cwd = head && !fileClaimedBy(ENGINE, head) && sessionCwd(file, head);
+      cwd = head && !fileClaimsFor(ENGINE)(sessionId, head) && sessionCwd(file, head);
     }
   }
   if (!inRegisteredProject(cwd)) fail('FILE_SEARCH_WORKSPACE_UNAVAILABLE', 409);
@@ -3721,7 +3766,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       const root = SESSION_ROOTS[ENGINE]?.();
       const file = root && historyFiles(ENGINE, root).find(f => sessionID(f) === id && lstatSync(f, {throwIfNoEntry:false})?.isFile());
       const head = file && await sessionHead(file);
-      const cwd = head && !fileClaimedBy(ENGINE, head) && sessionCwd(file, head);
+      const cwd = head && !fileClaimsFor(ENGINE)(id, head) && sessionCwd(file, head);
       if (!cwd || !inRegisteredProject(cwd)) fail('SESSION_NOT_FOUND', 404);
       try { return { sessionId:id, ...await readTurnReview(file,cwd,query.get('turnId'),ENGINE) }; }
       catch (err) { fail(err.message === 'REVIEW_TOO_LARGE' ? 'REVIEW_TOO_LARGE' : 'LOCAL_SOURCE_UNAVAILABLE', 422); }
@@ -3784,6 +3829,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     // launch pickers while 'AVAILABLE' keeps the row grantable.
     return { ...identity(), items: [engine ? { engineId: ENGINE, engineVersion, version: engineVersion,
       availability: 'AVAILABLE', profileId: 'MANAGED', sourceKind: 'cli',
+      // The bridge and stored history remain reachable while the app is closed.
+      ...(desktopAppNotRunning(ENGINE) ? { available: false, reasonCode: 'DESKTOP_APP_NOT_RUNNING' } : {}),
       capabilities: { executionModes: ['WORKSPACE_TASK'], steer: false, followUp: true,
                       ...(sharedSessionsSupported ? { sharedSessions: true } : {}),
                       ...(filesMcpSupported ? { phoneTools: true } : {}),
@@ -3824,7 +3871,9 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       fail('INVALID_REQUEST', 400);
     }
     const stored = await STORES[engine]?.row(id);
-    const file = !STORES[engine] ? vendorFile(engine, id) : mobileDesktop ? stored?.transcriptPath : undefined;
+    const claudeDesktop = engine === 'claude-desktop';
+    let file = !STORES[engine] ? vendorFile(engine, id) :
+      mobileDesktop || claudeDesktop ? stored?.transcriptPath : undefined;
     if (!file && !stored) fail('SESSION_NOT_FOUND', 404);
     // Store adapters carry cwd on the session row itself; file engines read
     // it out of the transcript. A missing cwd fails the project check.
@@ -3861,14 +3910,16 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     }
     sweepSessionImages(engine, id);
     const rich = projectId !== null && query.get('display') === 'workbench';
-    let messages = mobile?.rows ?? (file ? transcriptMessages(file, undefined, rich) : await STORES[engine].transcript(id));
+    let messages = mobile?.rows ?? (file ? transcriptMessages(file, undefined, rich) :
+      claudeDesktop ? [] : await STORES[engine].transcript(id));
     if (!messages) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
     // A spawned session's delta-grown tail rides outside the numeric file
     // ids — the client echoes its `seq` as liveSeq so it polls only for
     // change, and the sealed text is dropped once the file catches up.
     let tail = liveTail(id);
     const dedupeTail = () => {
-      if (tail && messages.length && messages[messages.length - 1].text === tail.text) tail = null;
+      const last = messages.at(-1);
+      if (tail && last?.text === tail.text && last.kind === (tail.kind === 'live' ? undefined : tail.kind)) tail = null;
     };
     dedupeTail();
     // Long-poll: `after=N&wait=S` holds the reply until the vendor file grows
@@ -3877,15 +3928,17 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     // rewrites some CLIs do. Clients re-issue on return, so idle cost is one
     // request per S seconds, not fixed polling.
     const tailStale = () => !tail || tail.seq <= (liveSeq ?? 0);
-    if (wait !== undefined && file && messages.length <= after && (!mobileDesktop || messages.length === after) && tailStale()) {
+    if (wait !== undefined && (file || claudeDesktop && liveTaskForSession(id))
+        && messages.length <= after && (!mobileDesktop || messages.length === after) && tailStale()) {
       const until = Date.now() + wait * 1000;
       let stamp; try { stamp = statSync(file); } catch { stamp = undefined; }
       while (Date.now() < until && !req.destroyed) {
         await new Promise((resolve) => setTimeout(resolve, 200));
-        if (stamp) {
+        if (!file && claudeDesktop) file = await STORES[engine].sessionFile?.(id);
+        if (file) {
           try {
             const now = statSync(file);
-            if (now.mtimeMs !== stamp.mtimeMs || now.size !== stamp.size) {
+            if (now.mtimeMs !== stamp?.mtimeMs || now.size !== stamp?.size) {
               stamp = now;
               if (mobileDesktop) {
                 mobile = readMobile();
@@ -3900,7 +3953,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         tail = liveTail(id);
         dedupeTail();
         if ((mobileDesktop ? messages.length !== after : messages.length > after) || !tailStale()) break;
-        if (!stamp && !tail) break;
+        if (!stamp && !tail && !liveTaskForSession(id)) break;
       }
     }
     if (mobileDesktop && !inRegisteredProject(cwd)) fail('SESSION_NOT_FOUND', 404);
@@ -4041,15 +4094,20 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       // The current task is a binding for files and input cards. A resume
       // points at an existing session and cannot change where it was created.
       const fromPhone = (task) => task.nativeSessionId && task.nativeSessionId !== task.adoption?.sessionId;
-      const phoneIds = new Set(Object.values(ledger.tasks).filter(fromPhone).map(t => t.nativeSessionId));
+      const phoneIds = new Set();
+      const desktopPhoneIds = new Set();
+      const rememberPhoneSession = t => {
+        if (!fromPhone(t)) return;
+        phoneIds.add(t.nativeSessionId);
+        if (t.engineId === 'claude-desktop') desktopPhoneIds.add(t.nativeSessionId);
+      };
+      Object.values(ledger.tasks).forEach(rememberPhoneSession);
       try {
         const parent = dirname(STATE_DIR);
         for (const worker of readdirSync(parent)) {
           try {
             const sibling = JSON.parse(readFileSync(join(parent, worker, 'ledger.json'), 'utf8'));
-            for (const t of Object.values(sibling.tasks ?? {})) {
-              if (fromPhone(t)) phoneIds.add(t.nativeSessionId);
-            }
+            Object.values(sibling.tasks ?? {}).forEach(rememberPhoneSession);
           } catch { /* Not a readable worker ledger. */ }
         }
       } catch { /* Workers parent unavailable. */ }
@@ -4076,6 +4134,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
           if (records.length > pageLimit) break;
         }
       } else {
+        const claimed = fileClaimsFor(engine);
         const liveOwners = liveCliProcesses().filter(p => p.engine === ENGINE);
         // Two-tier liveness: owners exposing a session id mark exactly that
         // session; id-less owners (fresh interactive runs) mark only the
@@ -4100,6 +4159,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         for (let i = 0; i < files.length && records.length <= pageLimit; i += HEAD_SLICE) {
           const eligible = files.slice(i, i + HEAD_SLICE).filter(({ id, at }) =>
             validSessionID(id) && !seen.has(id) && (shared || !phoneIds.has(id))
+            && (engine !== 'claude' || !desktopPhoneIds.has(id))
             && !(before && (at > before.at || (at === before.at && id <= before.id))));
           const heads = await Promise.all(eligible.map(f => sessionHead(f.file).catch(() => '')));
           for (let k = 0; k < eligible.length; k++) {
@@ -4111,16 +4171,12 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
               if (shared && !inRegisteredProject(cwd)) continue;
               // Claimed by another adapter sharing this store (e.g. a desktop
               // app session) — it lists on that engine's surface, not ours.
-              if (fileClaimedBy(engine, data)) continue;
+              if (claimed(id, data)) continue;
               const first = file.endsWith('.json')
                 ? transcriptMessages(file, data).find(m => m.role === 'user' && !m.text.startsWith('# AGENTS.md'))
                 : (() => { const t = firstUserText(data); return t === undefined ? undefined : { text: t }; })();
               if (first?.text.startsWith(SIDE_QUESTION_MARK)) continue;
-              let title = first ? stripPhoneTools(first.text).slice(0, 80) : '';
-              try {
-                const custom = JSON.parse(readFileSync(join(dirname(file), basename(file, '.jsonl'), 'custom-title.json'), 'utf8'));
-                if (typeof custom?.customTitle === 'string' && custom.customTitle) title = custom.customTitle.slice(0, 512);
-              } catch { /* No user title. */ }
+              const title = fileSessionTitle(file, first?.text);
               const desktop = /"entrypoint"\s*:\s*"claude-desktop/.test(data.slice(0, 262144));
               const source = phoneIds.has(id) ? 'phone' : desktop ? 'desktop' : 'cli';
               let owner = idOwners.get(id) ?? null;
@@ -4431,7 +4487,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
           status: m.role === 'user' ? 'CONSUMED' : 'COMPLETED',
           occurredAt: row.at, updatedAt: row.at,
         }));
-        adoption = { from: source, sessionId: adoptId, injected: false,
+        adoption = { from: source, sessionId: adoptId, injected: false, sessionTitle: row.title,
           messages: imported.slice(-40).map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.text}`) };
         if (row.cwd) adoption.cwd = row.cwd;
       } else if (STORES[source] && source === ENGINE) {
@@ -4450,7 +4506,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
           status: m.role === 'user' ? 'CONSUMED' : 'COMPLETED',
           occurredAt: row.at, updatedAt: row.at,
         }));
-        adoption = { from: source, sessionId: adoptId, injected: !forkHandoff,
+        adoption = { from: source, sessionId: adoptId, injected: !forkHandoff, sessionTitle: row.title,
           messages: imported.slice(-40).map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.text}`) };
         if (row.cwd) adoption.cwd = row.cwd;
       } else {
@@ -4470,6 +4526,9 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       }));
       adoption = { from: source, sessionId: adoptId,
         injected: source === ENGINE && !forkHandoff,
+        sessionTitle: fileSessionTitle(file, file.endsWith('.json')
+          ? (sharedSession ? transcriptMessages(file) : imported).find((m) => m.role === 'user')?.text
+          : firstUserText(await sessionHead(file))),
         messages: imported.slice(-40).map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.text}`),
       };
       const cwd = sessionCwd(file);
@@ -4503,6 +4562,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       }
       return receipt(prior);
     }
+    requireDesktopApp();
     // A managed TUI (Agent Link opened this session inside `tmux` as
     // `agentlink-<id>`) takes the message by typed injection — the running
     // CLI owns the turn itself, so its writer lock is not a conflict.
@@ -4879,6 +4939,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
           || (ENGINE === 'codex' && externalSessionOwner(t.nativeSessionId, t.cwd ?? PROJECT_DIR)))) {
         fail('TASK_BUSY', 409);
       }
+      requireDesktopApp();
       ledger.requests[body.requestKey] = {
         requestKey: body.requestKey, taskId: t.taskId, operation: body.kind,
         state: 'ACCEPTED', hash: digest({ c: body.content, k: body.kind, m: body.model ?? null, e: body.effort ?? null, a: (body.materials ?? []).map((x) => x?.materialRef ?? null) }),
@@ -4953,6 +5014,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         }
         return receipt(prior);
       }
+      requireDesktopApp(qengine);
       if (liveQuestions.size >= 4) fail('TASK_BUSY', 409);
       const rows = t.sideQuestions ?? [];
       const previous = questionThread(rows, body.parentQuestionId, qengine);
@@ -5007,6 +5069,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       // closed (out of `live`) before a follow-up round may dispatch, or its
       // late callbacks would land inside the new turn.
       if (intent === 'RESUME' && (t.state !== 'PAUSED' || live.has(t.taskId))) fail('NATIVE_ACTION_UNSUPPORTED', 409);
+      if (intent === 'RESUME') requireDesktopApp();
       if (intent === 'PAUSE') pauseTask(t); else if (intent === 'STOP') stopTask(t);
       else if (intent === 'ACCESS_MODE') {
         t.accessMode = body.accessMode;

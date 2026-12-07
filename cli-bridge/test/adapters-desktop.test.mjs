@@ -358,3 +358,25 @@ test('bridge history partitions shared codex/claude stores via claims', async ()
     codex.kill(); codexDesk.kill(); claude.kill(); claudeDesk.kill();
   }
 });
+
+test('Claude Desktop metadata claims a CLI-marked transcript even with the same title as a CLI session', async () => {
+  const home = fakeHome();
+  const id = 'eeeeeeee-0000-4000-8000-000000000005';
+  writeFileSync(join(home, '.claude', 'projects', '-w', id + '.jsonl'),
+    claudeTranscript(id, '/w/cli', 'sdk-cli', 'shell first'));
+  writeFileSync(join(home, 'Library', 'Application Support', 'Claude-3p', 'claude-code-sessions',
+    'env1', 'proj1', 'local_phone.json'), JSON.stringify({ cliSessionId: id, cwd: '/w/cli', lastActivityAt: Date.now() }));
+  const cli = await serve('claude', home);
+  const desktop = await serve('claude-desktop', home);
+  try {
+    const cliList = await cli.call('/local/v1/history?engine=claude&limit=20');
+    assert.deepEqual(cliList.body.items.map(row => row.id), ['dddddddd-0000-4000-8000-000000000004']);
+    const desktopList = await desktop.call('/local/v1/history?engine=claude-desktop&limit=20');
+    assert.equal(desktopList.body.items.filter(row => row.id === id).length, 1);
+    const path = '/local/v1/history/sessions/' + id + '?engine=';
+    assert.equal((await cli.call(path + 'claude')).status, 404);
+    const transcript = await desktop.call(path + 'claude-desktop');
+    assert.equal(transcript.status, 200);
+    assert.deepEqual(transcript.body.items.map(row => row.text), ['shell first', 'ack shell first']);
+  } finally { cli.kill(); desktop.kill(); }
+});
