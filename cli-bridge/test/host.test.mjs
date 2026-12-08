@@ -545,7 +545,8 @@ test('phone Codex Desktop timeline resumes by cursor and displays cross-workspac
     assert.deepEqual(parts.map(p => p.body.image.hasMore), [true, false]);
     assert.deepEqual(Buffer.concat(parts.map(p => Buffer.from(p.body.image.data,'base64'))), wide);
     assert.equal(parts[0].body.image.sha256, createHash('sha256').update(wide).digest('hex'));
-    assert.equal((await image(ref2,0)).status, 404);
+    assert.equal(ref2, undefined);
+    assert.equal((await image('f'.repeat(64),0)).status, 404);
     assert.equal((await h.call(url(inside)+'?engine=codex-desktop&display=control&imageRef='+ref1+'&imageIndex=0')).status, 400);
     assert.equal((await h.call(timeline(outside))).status, 404);
 
