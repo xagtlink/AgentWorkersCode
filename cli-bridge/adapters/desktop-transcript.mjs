@@ -109,7 +109,7 @@ function editPreview(changes, cwd, displayPath) {
   return { editPaths: [...paths], editPartial: partial || paths.size === 0 };
 }
 
-export function projectDesktopTranscript(raw, cwd) {
+export function projectDesktopTranscript(raw, cwd, requestedImage) {
   // The selected session's native events already contain the patches. The
   // recorded path is a label, including for files in another workspace.
   const displayPath = file => {
@@ -147,15 +147,26 @@ export function projectDesktopTranscript(raw, cwd) {
     } else if (row.type === 'response_item' && ['function_call_output','custom_tool_call_output'].includes(p.type)) {
       const pending = calls.get(p.call_id);
       calls.delete(p.call_id);
-      // ImageView alone has no bytes or call id. Only attach inline bytes
-      // when exactly one active call saw exactly one image. Never open a
-      // filename or fetch a URL supplied by an event.
-      if (pending?.length !== 1 || !Array.isArray(p.output)) continue;
-      const parts = p.output.filter(x => x?.type === 'input_image');
-      const data = parts.length === 1 ? imageBytes(parts[0]) : null;
-      if (!data || cachedBytes + data.bytes.length > maxCachedImages) continue;
-      images.set(pending[0].ref, data);
-      cachedBytes += data.bytes.length;
+      // ImageView events have neither pixels nor call IDs. Bind a single
+      // unambiguous call's batch in returned-image order. Paths are never read.
+      if (!pending?.length || !Array.isArray(p.output)) continue;
+      const parts = p.output.filter(part => part?.type === 'input_image');
+      if (parts.length !== pending.length) continue;
+      for (const [index, part] of parts.entries()) {
+        const data = imageBytes(part);
+        if (!data) continue;
+        const { ref, imageRow } = pending[index];
+        imageRow.imageRef = ref;
+        // Keep the availability index after reaching the cache budget. A
+        // request for a cold image reparses this rollout once for its chunks.
+        const budget = requestedImage && requestedImage !== ref ? maxCachedImages - maxImage : maxCachedImages;
+        if (cachedBytes + data.bytes.length <= budget) {
+          images.set(ref, data);
+          cachedBytes += data.bytes.length;
+        } else {
+          images.set(ref, null);
+        }
+      }
     } else if (row.type === 'event_msg') {
       const item = p.type === 'item_completed' ? p.item : null;
       const nativeID = typeof item?.id === 'string' && boundedID.test(item.id) ? item.id : null;
@@ -175,8 +186,9 @@ export function projectDesktopTranscript(raw, cwd) {
           ...commandPresentation(item.command) });
       } else if (item?.type === 'ImageView') {
         const ref = createHash('sha256').update(JSON.stringify([p.turn_id ?? turn, nativeID, rows.length])).digest('hex');
-        rows.push({ role: 'tool', kind: 'image_view', text: '', imageRef: ref });
-        if (calls.size === 1) calls.values().next().value.push({ ref });
+        const imageRow = { role: 'tool', kind: 'image_view', text: '', turnId: p.turn_id ?? turn };
+        rows.push(imageRow);
+        if (calls.size === 1) calls.values().next().value.push({ ref, imageRow });
       } else if (item?.type === 'FileChange' && ['completed','succeeded'].includes(item.status)
           || p.type === 'patch_apply_end' && p.success === true) {
         const id = p.turn_id ?? turn;
@@ -206,17 +218,17 @@ export function projectDesktopTranscript(raw, cwd) {
   return { rows, reviews, images };
 }
 
-export function readDesktopTranscript(file, cwd) {
+export function readDesktopTranscript(file, cwd, requestedImage) {
   const stamp = statSync(file, { bigint: true });
   if (stamp.size > BigInt(maxRollout)) throw new Error('DESKTOP_TIMELINE_TOO_LARGE');
   const key = JSON.stringify([file, cwd]);
   const fingerprint = [stamp.ino, stamp.size, stamp.mtimeNs, stamp.ctimeNs].join(':');
   const existing = cache.get(key);
-  if (existing?.fingerprint === fingerprint) return existing.value;
+  if (existing?.fingerprint === fingerprint && existing.value.images.get(requestedImage) !== null) return existing.value;
   const raw = readFileSync(file);
   if (raw.length > maxRollout) throw new Error('DESKTOP_TIMELINE_TOO_LARGE');
   const data = file.endsWith('.zst') ? zstdDecompressSync(raw, { maxOutputLength: maxRollout }) : raw;
-  const value = projectDesktopTranscript(data.toString('utf8'), cwd);
+  const value = projectDesktopTranscript(data.toString('utf8'), cwd, requestedImage);
   cache.delete(key);
   cache.set(key, { fingerprint, value });
   if (cache.size > 4) cache.delete(cache.keys().next().value);

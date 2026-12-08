@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { desktopImage, projectDesktopTranscript, readDesktopTranscript } from '../adapters/desktop-transcript.mjs';
+
+const call = id => ({ type: 'response_item', payload: { type: 'function_call', call_id: id } });
+const view = id => ({ type: 'event_msg', payload: { type: 'item_completed', turn_id: 'turn', item: { type: 'ImageView', id } } });
+const output = (id, urls) => ({ type: 'response_item', payload: { type: 'function_call_output', call_id: id,
+  output: urls.map(image_url => ({ type: 'input_image', image_url })) } });
+const encode = rows => rows.map(row => JSON.stringify(row)).join('\n');
+const uri = bytes => 'data:image/png;base64,' + bytes.toString('base64');
+const header = Buffer.from('89504e470d0a1a0a', 'hex');
+
+test('batch previews are bound to inline outputs, with unavailable slots left inert', () => {
+  const first = Buffer.concat([header, Buffer.from('first')]);
+  const last = Buffer.concat([header, Buffer.from('last')]);
+  const timeline = projectDesktopTranscript(encode([
+    call('a'), view('1'), view('2'), view('3'), output('a', [uri(first), 'file:///unavailable.png', uri(last)]),
+    call('b'), view('4'), view('5'), output('b', [uri(first)]),
+    call('c'), call('d'), view('6'), output('d', [uri(last)]), output('c', []),
+  ]), '/project');
+  const refs = timeline.rows.map(row => row.imageRef);
+  assert.equal(refs.length, 6);
+  assert.deepEqual(refs.map(Boolean), [true, false, true, false, false, false]);
+  assert.equal(desktopImage(timeline, refs[0], 0).data, first.toString('base64'));
+  assert.equal(desktopImage(timeline, refs[2], 0).data, last.toString('base64'));
+  assert.ok(timeline.rows.every(row => row.turnId === 'turn'));
+});
+
+test('a valid image past the session cache budget is still readable on demand', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-images-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'session.jsonl');
+  const images = [1, 2, 3].map(n => Buffer.concat([header, Buffer.alloc(3 * 1024 * 1024, n)]));
+  writeFileSync(file, encode([call('a'), view('1'), view('2'), view('3'), output('a', images.map(uri))]));
+  const timeline = readDesktopTranscript(file, dir);
+  const ref = timeline.rows[2].imageRef;
+  assert.match(ref, /^[0-9a-f]{64}$/);
+  const read = readDesktopTranscript(file, dir, ref);
+  const first = desktopImage(read, ref, 0);
+  assert.equal(first.sha256, createHash('sha256').update(images[2]).digest('hex'));
+  assert.equal(desktopImage(readDesktopTranscript(file, dir, ref), ref, 1).index, 1);
+});
