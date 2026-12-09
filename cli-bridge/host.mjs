@@ -18,6 +18,7 @@
 import http from 'node:http';
 import { opendir, lstat, realpath } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import { compactContext } from './adapters/codex/compact.mjs';
 import { randomUUID, createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, readdirSync, lstatSync, realpathSync, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync, statSync, createReadStream } from 'node:fs';
 import { join, resolve, relative, isAbsolute, sep, dirname, basename } from 'node:path';
@@ -1551,6 +1552,9 @@ const resolvePath = (p) => {
   return { cmd: abs, pre: [] };
 };
 const resolved = EXECUTABLE ? resolvePath(EXECUTABLE) : engine ? resolveBin(engine.bin) : null;
+const compactionBinary = ENGINE === 'codex' ? resolved
+  : ENGINE === 'codex-desktop' && engine?.nativeCli ? resolveBin(engine.nativeCli) : null;
+const activeCompactions = new Map();
 // Context adapters may consult (model default, dirs, skip posture) without
 // reaching into host internals — argv's optional 4th parameter. `files` hands
 // adapters the same files-MCP binding the host wires for codex/claude —
@@ -1608,6 +1612,7 @@ if (!ledger.requests) ledger.requests = {};
 // no accessMode of its own — the session's last pick rides here instead.
 if (!ledger.sessionModes) ledger.sessionModes = {};
 if (!ledger.sessionQuestions) ledger.sessionQuestions = {};
+if (!ledger.sessionCompactions) ledger.sessionCompactions = {};
 if (!ledger.workbenchHandoffs) ledger.workbenchHandoffs = {};
 if (!ledger.releasedWorkbenchHandoffs) ledger.releasedWorkbenchHandoffs = {};
 if (!ledger.materialUploads) ledger.materialUploads = {};
@@ -3501,7 +3506,7 @@ function reserveUpdate(path, body) {
     updateReservation = undefined;
     return { ...response, state: 'released' };
   }
-  const occupied = live.size > 0 || liveQuestions.size > 0 || terminals.busy() || Object.values(ledger.tasks).some(task =>
+  const occupied = live.size > 0 || liveQuestions.size > 0 || activeCompactions.size > 0 || terminals.busy() || Object.values(ledger.tasks).some(task =>
     task.quiescent !== true || (!TERMINAL.has(task.state) && task.state !== 'PAUSED'));
   if (occupied) {
     updateReservation = undefined;
@@ -3657,6 +3662,49 @@ async function workspaceFileSearch(project, query) {
     paths: await searchWorkspaceFiles(root, needle) };
 }
 
+async function sessionCompaction(sessionId, body) {
+  if (!compactionBinary) fail('COMPACTION_UNAVAILABLE', 409);
+  if (!validSessionID(sessionId) || !/^mobile-[a-f0-9]{64}$/.test(body.requestKey ?? '')
+      || body.engine !== ENGINE || body.projectId !== PROJECT_ID) fail('LOCAL_BINDING_MISMATCH', 409);
+  const stored = await STORES[ENGINE]?.row(sessionId);
+  if (currentUpdateReservation()) fail('UPDATE_RESERVED', 409);
+  const prior = ledger.sessionCompactions[body.requestKey];
+  if (prior) {
+    if (prior.sessionId !== sessionId) fail('IDEMPOTENCY_CONFLICT', 409);
+    return prior.state === 'RUNNING' && activeCompactions.get(sessionId) !== body.requestKey
+      ? { ...prior, state: 'UNKNOWN', reasonCode: 'COMPACTION_UNCONFIRMED' } : prior;
+  }
+
+  const file = stored?.transcriptPath ?? vendorFile(ENGINE, sessionId);
+  const cwd = stored?.cwd ?? (file && sessionCwd(file));
+  if (!file || !inRegisteredProject(cwd)) fail('SESSION_NOT_FOUND', 404);
+  if (ledger.workbenchHandoffs[sessionId]) fail('SESSION_HANDOFF_LOCKED', 409);
+  if (activeCompactions.has(sessionId) || managedTui(sessionId) || externalSessionOwner(sessionId, cwd)
+      || Object.values(ledger.tasks).some(t => t.nativeSessionId === sessionId
+        && (live.has(t.taskId) || t.quiescent !== true))) fail('SHARED_SESSION_BUSY', 409);
+  const row = { schemaVersion: 'codex-context-compaction/1', sessionId, engine: ENGINE,
+    projectId: PROJECT_ID, state: 'RUNNING', requestKey: body.requestKey };
+  ledger.sessionCompactions[body.requestKey] = row;
+  save();
+  activeCompactions.set(sessionId, body.requestKey);
+  const model = recordedSessionModel(file, ENGINE);
+  void compactContext(compactionBinary, { sessionId, cwd, model: model.actualModel,
+    effort: model.actualEffort }).then(turnId => {
+    Object.assign(row, { state: 'SUCCEEDED', turnId });
+  }, error => {
+    Object.assign(row, { state: error.message === 'COMPACTION_UNCONFIRMED' ? 'UNKNOWN' : 'FAILED',
+      reasonCode: error.message });
+  }).finally(() => {
+    activeCompactions.delete(sessionId);
+    try { save(); }
+    catch {
+      delete row.turnId;
+      Object.assign(row, { state: 'UNKNOWN', reasonCode: 'COMPACTION_UNCONFIRMED' });
+    }
+  });
+  return row;
+}
+
 // ---- HTTP ---------------------------------------------------------------------
 
 function currentWorkbenchTask(id) {
@@ -3744,7 +3792,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         if (![body.targetHost, body.targetStore, body.targetProject, body.targetEngine].every(v => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(v))) fail('INVALID_REQUEST', 400);
         if (old && (old.requestKey !== body.requestKey || ['targetHost','targetStore','targetProject','targetEngine'].some(k => old[k] !== body[k]))) fail('SESSION_HANDOFF_CONFLICT', 409);
         if (!old) {
-          if (liveTaskForSession(id) || externalSessionOwner(id, cwd)) fail('SHARED_SESSION_BUSY', 409);
+          if (activeCompactions.has(id) || liveTaskForSession(id) || externalSessionOwner(id, cwd)) fail('SHARED_SESSION_BUSY', 409);
           ledger.workbenchHandoffs[id] = { requestKey: body.requestKey, targetHost: body.targetHost, targetStore: body.targetStore,
             targetProject: body.targetProject, targetEngine: body.targetEngine, state: 'PENDING' };
         }
@@ -3884,7 +3932,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       rememberMentionRoot(id, cwd);
     }
     const envelope = { schemaVersion: 'worker-vendor-transcript/1', sessionId: id, engine,
-      ...(projectId !== null ? { projectId } : {}),
+      ...(projectId !== null ? { projectId, ...(compactionBinary ? { contextCompaction: true } : {}) } : {}),
       ...(mobileDesktop ? { projection: desktopProjection } : {}) };
     const readMobile = () => {
       if (!file) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
@@ -4036,6 +4084,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     const id = rest[2];
     const engine = body?.engine ?? query.get('engine') ?? ENGINE;
     const intent = body?.intent;
+    if (intent === 'COMPACT') return sessionCompaction(id, body);
     if (!validSessionID(id) || typeof body?.requestKey !== 'string'
         || !['PAUSE', 'RESUME', 'STOP'].includes(intent ?? '')) {
       fail(intent === undefined ? 'INVALID_REQUEST' : 'NATIVE_ACTION_UNSUPPORTED',
@@ -4578,7 +4627,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     // across that boundary when the caller keeps the same model.
     const chosenEffort = body.effort ?? (ENGINE === 'codex' && chosenModel === previousModel.actualModel
       ? previousModel.actualEffort : undefined);
-    if (adoptId && !forkHandoff && (Object.values(ledger.tasks).some(t => t.nativeSessionId === adoptId
+    if (adoptId && !forkHandoff && (activeCompactions.has(adoptId) || Object.values(ledger.tasks).some(t => t.nativeSessionId === adoptId
         && (live.has(t.taskId) || t.quiescent !== true))
         // Codex CLI resume needs its own writer lock. The Desktop adapter
         // queues to the running desktop writer, so it can adopt an open thread.
@@ -4932,6 +4981,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         if (bv !== tv) fail('NATIVE_TARGET_CHANGED', 409);
       }
       if (live.has(t.taskId)) fail('TASK_BUSY', 409);
+      if (t.nativeSessionId && activeCompactions.has(t.nativeSessionId)) fail('SHARED_SESSION_BUSY', 409);
       if (t.nativeSessionId && ledger.workbenchHandoffs[t.nativeSessionId]) fail('SESSION_HANDOFF_LOCKED', 409);
       const msgTui = t.nativeSessionId ? managedTui(t.nativeSessionId) : null;
       if (msgTui && t.workbenchPolicy) fail('ACCESS_POLICY_REQUIRES_IDLE', 409);
