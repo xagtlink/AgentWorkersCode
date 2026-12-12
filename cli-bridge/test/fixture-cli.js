@@ -28,6 +28,12 @@ const argv = process.argv.slice(2);
 // real turn invocations so tests can count dispatches.
 if (conf.argvLog && !argv.includes('--version')) appendFileSync(conf.argvLog, JSON.stringify(argv) + '\n');
 if (argv.includes('--version')) { console.log('fixture-cli 0.0.0'); process.exit(0); }
+if (conf.ccLog) {
+  // Only record which synthetic test credential matched. Never log actual env.
+  const fixture = ['A','B'].find(k => (conf.codex ? process.env.XAGT_CC_API_KEY : process.env.ANTHROPIC_AUTH_TOKEN) === 'fixture-' + k);
+  appendFileSync(conf.ccLog, JSON.stringify({ fixture, managed: process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST === '1',
+    unsafe: process.env.CC_TEST_UNTRUSTED === '1' }) + '\n');
+}
 if (conf.approvalEnvLog) appendFileSync(conf.approvalEnvLog, JSON.stringify({
   requestKey: process.env.AGENT_LINK_APPROVAL_REQUEST_KEY,
   backendStoreId: process.env.AGENT_LINK_APPROVAL_STORE_ID,
@@ -48,10 +54,13 @@ if (argv.includes('app-server') && conf.codex) {
     if (conf.botRpcLog && ['thread/start', 'thread/resume', 'turn/start'].includes(m.method)) {
       appendFileSync(conf.botRpcLog, JSON.stringify(m) + '\n');
     }
+    if (conf.ccLog && m.method === 'initialize' && m.params.clientInfo.name !== 'agent-link-workbench') {
+      return emit({ id:m.id, error:{message:'Session would be claimed by Codex Desktop'} });
+    }
     if (m.method === 'initialize') return emit({ id: m.id, result: {} });
     if (['thread/start','thread/resume'].includes(m.method)) {
       return emit({ id: m.id, result: { thread: { id: m.params.threadId ?? sid },
-        cwd: m.params.cwd, approvalPolicy: m.params.approvalPolicy, approvalsReviewer: m.params.approvalsReviewer,
+        modelProvider: m.params.modelProvider, cwd: m.params.cwd, approvalPolicy: m.params.approvalPolicy, approvalsReviewer: m.params.approvalsReviewer,
         sandbox: { type: m.params.sandbox === 'workspace-write' ? 'workspaceWrite' : 'unexpected' } } });
     }
     if (m.method === 'turn/start') {

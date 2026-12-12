@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 
 let input = '';
 for await (const data of process.stdin) input += data;
-const { command, argv, prompt, images = [], sessionId, model, cwd, hookStates, executionCard } = JSON.parse(input);
+const { command, argv, prompt, images = [], sessionId, model, modelProvider, workbenchCLI, cwd, hookStates, executionCard } = JSON.parse(input);
 const server = spawn(command, argv, { cwd, stdio: ['pipe', 'pipe', 'inherit'] });
 // The execution gets its own ordinary phone input card. Its CLI receives
 // neither a coordinator credential nor the worker's approval transport.
@@ -115,12 +115,13 @@ lines.on('line', line => {
   if (msg.method === 'turn/completed') finish(p.turn?.status === 'completed' ? undefined : p.turn?.error?.message || 'Turn interrupted');
 });
 try {
-  await call('initialize', { clientInfo: { name: 'agent-link', version: '1' }, capabilities: { experimentalApi: true } });
+  await call('initialize', { clientInfo: { name: workbenchCLI ? 'agent-link-workbench' : 'agent-link', version: '1' }, capabilities: { experimentalApi: true } });
   send({ method: 'initialized' });
-  const options = { cwd, model, approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: 'workspace-write',
+  const options = { cwd, model, ...(modelProvider ? {modelProvider} : {}), approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: 'workspace-write',
     config: { bypass_hook_trust: true, 'hooks.state': hookStates } };
   const thread = sessionId ? await call('thread/resume', { ...options, threadId: sessionId })
     : await call('thread/start', options);
+  if (modelProvider && thread.modelProvider !== modelProvider) throw new Error('Codex provider changed');
   threadId = thread.thread.id;
   if (realpathSync(thread.cwd) !== realpathSync(cwd)) throw new Error('Codex workspace changed');
   if (sessionId && threadId !== sessionId) throw new Error('Codex resumed a different thread');

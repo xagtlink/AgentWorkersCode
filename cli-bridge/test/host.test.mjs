@@ -1835,3 +1835,85 @@ test('Codex reports an inaccessible model once and can retry in the same convers
     assert.equal(argv[argv.indexOf('--model') + 1], 'fixture-supported-model');
   } finally { h.close(); }
 });
+
+function ccFixture(h,engine) {
+  const dir = join(h.home,'.cc-switch');
+  mkdirSync(dir,{recursive:true});
+  const db = new DatabaseSync(join(dir,'cc-switch.db'));
+  db.exec('CREATE TABLE providers(id TEXT,app_type TEXT,name TEXT,is_current INTEGER,settings_config TEXT)');
+  function config(label) {
+    const host = 'https://' + label.toLowerCase() + '.invalid';
+    return engine === 'claude'
+      ? {env:{ANTHROPIC_BASE_URL:host,ANTHROPIC_AUTH_TOKEN:'fixture-'+label,
+          ANTHROPIC_DEFAULT_SONNET_MODEL:'model-'+label,CC_TEST_UNTRUSTED:'1'}}
+      : {auth:{OPENAI_API_KEY:'fixture-'+label},config:'model="test-model"\nmodel_provider="service"\n[model_providers.service]\nbase_url="'+host+'/v1"\nwire_api="responses"\n'};
+  }
+  const add = db.prepare('INSERT INTO providers VALUES(?,?,?,?,?)');
+  for (const name of ['A','B','login']) add.run(name,engine,name,Number(name==='A'),JSON.stringify(name==='login'?{}:config(name)));
+  const caps = async()=> (await h.call('/local/v1/workbench/capabilities?engine='+engine+'&projectId=workspace')).body;
+  const launch = (pin,model,requestKey=randomUUID())=>h.call('/local/v1/provider-tasks',{
+    engineId:engine,projectId:'workspace',sharedSession:true,accessMode:'workspace',workbenchPolicy:true,
+    instruction:'Independent session',workbenchProvider:pin,model,requestKey});
+  return {db,caps,launch,config};
+}
+
+for (const engine of ['claude','codex']) {
+  test('CC Switch '+engine+' pins routes independently without exporting credentials',async()=>{
+    const h=await serve({},null,engine);
+    const {db,caps,launch}=ccFixture(h,engine);
+    try {
+      const ccLog=join(h.state,'cc-log'),botRpcLog=join(h.state,'cc-rpc');
+      h.setConf({ccLog,botRpcLog,codex:engine==='codex'});
+      const capabilities=await caps();
+      assert.doesNotMatch(JSON.stringify(capabilities.ccSwitch),/fixture-|invalid|API_KEY|AUTH_TOKEN/);
+      const {current,providers}=capabilities.ccSwitch;
+      assert.equal(current,'A');
+      const [a,b,login]=providers;
+      const pin=({ref,revision})=>({ref,revision});
+      assert.equal(login.models.length,0);
+      assert.equal((await launch(pin(login),'any')).body.code,'CC_PROVIDER_CHANGED');
+      assert.equal((await launch(pin(a),'unlisted')).body.code,'MODEL_REF_UNKNOWN');
+      const start=(p,k)=>launch(pin(p),p.models[0].modelRef,k);
+      const operations=await Promise.all([start(a,'use-a'),start(b,'use-b')]);
+      for(const r of operations) {
+        assert.equal(r.status,200);
+        await h.quiescent(r.body.taskId);
+        assert.equal((await h.facts(r.body.taskId)).state,'SUCCEEDED');
+      }
+      const sent=readFileSync(ccLog,'utf8').trim().split('\n').map(JSON.parse);
+      assert.deepEqual(sent.map(x=>x.fixture).sort(),['A','B']);
+      assert.ok(sent.every(x=>!x.unsafe && (engine!=='claude'||x.managed)));
+      assert.doesNotMatch(readFileSync(join(h.state,'ledger.json'),'utf8')+readFileSync(h.argvLog,'utf8'),/fixture-[AB]/);
+      if(engine==='codex'){
+        const req=readFileSync(botRpcLog,'utf8').trim().split('\n').map(JSON.parse).filter(x=>x.method==='thread/start');
+        assert.equal(new Set(req.map(x=>x.params.modelProvider)).size,2);
+        assert.ok(req.every(x=>x.params.modelProvider.startsWith('xagt_cc_')));
+      }
+      db.exec("DELETE FROM providers WHERE id='A'");
+      assert.equal((await start(a,'use-a')).body.taskId,operations[0].body.taskId);
+      assert.equal((await start(a,'another-a')).body.code,'CC_PROVIDER_CHANGED');
+      assert.equal((await start(b,'use-a')).body.code,'IDEMPOTENCY_PAYLOAD_MISMATCH');
+      assert.equal((await caps()).ccSwitch.current,undefined);
+    } finally { db.close();h.close(); }
+  });
+}
+
+test('CC Switch follow invalidates live models and refuses the previous alias snapshot',async()=>{
+  const h=await serve();
+  const {db,caps,config,launch}=ccFixture(h,'claude');
+  try {
+    mkdirSync(join(h.home,'.claude'),{recursive:true});
+    const file=join(h.home,'.claude','settings.json');
+    writeFileSync(file,JSON.stringify(config('A')));
+    const before=await caps();
+    db.exec("UPDATE providers SET is_current=(id='B')");
+    writeFileSync(file,JSON.stringify(config('B'))+'\n');
+    const after=await caps();
+    assert.equal(after.ccSwitch.current,'B');
+    assert.match(after.models.find(m=>m.modelRef==='sonnet').displayName,/model-B/);
+    assert.notEqual(before.ccSwitch.revision,after.ccSwitch.revision);
+    assert.equal((await launch({ref:'follow',revision:before.ccSwitch.revision},'sonnet')).body.code,'CC_PROVIDER_CHANGED');
+    assert.equal((await launch({ref:'follow',revision:after.ccSwitch.revision},'sonnet')).status,200);
+    assert.equal(readFileSync(file,'utf8'),JSON.stringify(config('B'))+'\n');
+  } finally {db.close();h.close();}
+});

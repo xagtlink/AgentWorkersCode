@@ -23,6 +23,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, readdirSync, lstatSync, realpathSync, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync, statSync, createReadStream } from 'node:fs';
 import { join, resolve, relative, isAbsolute, sep, dirname, basename } from 'node:path';
 import { hookPath, hookCommand, sessionHookCommand, quoteHookArg } from './adapters/hook-command.mjs';
+import { ccCatalog, ccSelection, cliSettingsPath, modelSourceVersion } from './adapters/cc-switch.mjs';
 import { nativeImages } from './adapters/workbench-images.mjs';
 import { workbenchExtensions } from './adapters/workbench-extensions.mjs';
 import { readTurnReview } from './adapters/turn-review.mjs';
@@ -67,9 +68,9 @@ const isClaudeEngine = ENGINE === "claude" || ENGINE === "claude-desktop";
 const cliConfiguredModel = () => {
   try {
     if (isClaudeEngine)
-      return JSON.parse(readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8'))?.model || null;
+      return JSON.parse(readFileSync(cliSettingsPath('claude'), 'utf8'))?.model || null;
     if (ENGINE === 'codex')
-      return readFileSync(join(homedir(), '.codex', 'config.toml'), 'utf8')
+      return readFileSync(cliSettingsPath('codex'), 'utf8')
         .match(/^model\s*=\s*"([^"]+)"/m)?.[1] ?? null;
   } catch { /* unreadable config — caller falls back */ }
   return null;
@@ -80,7 +81,8 @@ const cliConfiguredModel = () => {
 // /v1/models — for a cc-managed proxy route that IS its selectable list.
 let liveModelCache = { at: 0, rows: null };
 const liveModels = () => {
-  if (Date.now() - liveModelCache.at < 60_000) return liveModelCache.rows;
+  const source = modelSourceVersion(ENGINE);
+  if (source === liveModelCache.source && Date.now() - liveModelCache.at < 60_000) return liveModelCache.rows;
   let rows = null;
   try {
     if (ENGINE === 'codex' || ENGINE === 'codex-desktop') {
@@ -103,7 +105,7 @@ const liveModels = () => {
       // Mirror the CLI's own /model menu: a fixed alias list where each row
       // resolves through ANTHROPIC_DEFAULT_<ALIAS>_MODEL (or settings.model
       // for 'default'). Whatever alias the CLI offers, the phone offers.
-      const s = JSON.parse(readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8')) ?? {};
+      const s = JSON.parse(readFileSync(cliSettingsPath('claude'), 'utf8')) ?? {};
       const env = s.env ?? {};
       rows = [
         ['default', 'Default', s.model],
@@ -116,7 +118,7 @@ const liveModels = () => {
         efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }));
     }
   } catch { rows = null; }
-  liveModelCache = { at: Date.now(), rows };
+  liveModelCache = { at: Date.now(), rows, source };
   return rows;
 };
 // Model menu this bridge advertises: the engine's live catalog when one can
@@ -415,7 +417,7 @@ const ENGINES = {
       // prompt tool is unreachable and we keep the bypass posture.
       const mcp = filesMcpArgv(task);
       const protocol = !executionPolicy(task) && approvalChannel('claude') === 'protocol' && mcp.length > 0;
-      const model = task?.model ?? (task?.sharedSession && sessionId ? undefined : MODEL);
+      const model = task?.model ?? (task?.workbenchProvider || (task?.sharedSession && sessionId) ? undefined : MODEL);
       return [
         '-p', instruction, '--output-format', 'stream-json', '--verbose',
         // Token-level deltas: stream_event rows grow one live assistant row
@@ -1969,7 +1971,19 @@ const adoptContext = (t, content) => {
     + `The user's next instruction: ${content}`;
 };
 
-const dispatch = (t, instruction, requestKey, displayText, materials = []) => {
+// Resolve before accepting a new operation. Credentials stay off the task ledger.
+function turnEnv(task, route) {
+  const env = { ...childEnv(task) };
+  if (route) {
+    for (const key of Object.keys(env)) {
+      if (/^(ANTHROPIC_|OPENAI_|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST|XAGT_CC_API_KEY)/i.test(key)) delete env[key];
+    }
+    Object.assign(env,route.env);
+  }
+  return env;
+}
+const routeFor = t => t.workbenchProvider ? ccSelection(ENGINE, t.workbenchProvider, fail) : null;
+const dispatch = (t, instruction, requestKey, displayText, materials = [], route = null) => {
   // Capture changes during this execution. Keep the prior sealed files
   // readable while a follow-up is running.
   if (!t.cwd || t.cwd === PROJECT_DIR) {
@@ -1984,6 +1998,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = []) => {
   const claudeInput = ENGINE === 'claude' && images.length > 0;
   const argv = phoneBot ? [join(dirname(fileURLToPath(import.meta.url)), 'adapters', 'codex', 'bot-turn.mjs')]
     : [...resolved.pre, ...engine.argv(prompt, t.nativeSessionId, t, SPAWN_CTX)];
+  if (!phoneBot && route) argv.push(...route.args);
   if (claudeInput) {
     const print = argv.indexOf('-p', resolved.pre.length);
     argv.splice(print + 1, 1, '--input-format', 'stream-json');
@@ -1996,7 +2011,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = []) => {
   const child = spawn(phoneBot ? process.execPath : resolved.cmd, argv, {
     cwd, detached: process.platform !== 'win32',
     env: {
-      ...childEnv(t),
+      ...turnEnv(t, route),
       ...(requestKey.startsWith('mobile-') ? {
         AGENT_LINK_APPROVAL_REQUEST_KEY: requestKey,
         AGENT_LINK_APPROVAL_STORE_ID: ledger.storeId,
@@ -2017,7 +2032,11 @@ const dispatch = (t, instruction, requestKey, displayText, materials = []) => {
       ...(ENGINE === 'codex-desktop' ? [] : ['--stdio']),
       ...(t.botMcp || t.accessMode === 'phone' ? ['-c', 'features.hooks=true', '-c',
         codexHooksToml(t.botMcp ? botWorkspaceHook(t.botMcp) : executionToolHook())] : []),
-      ...filesMcpArgv(t), ...botMcpArgv(t), ...(t.effort ? ['-c', 'model_reasoning_effort=' + JSON.stringify(t.effort)] : [])],
+      ...(route?.args ?? []), ...filesMcpArgv(t), ...botMcpArgv(t), ...(t.effort ? ['-c', 'model_reasoning_effort=' + JSON.stringify(t.effort)] : [])],
+      // Codex Desktop claims the 'agent-link' originator. Keep CLI sessions
+      // created from Mac Agent discoverable in their originating workspace.
+      ...(t.workbenchProvider ? { workbenchCLI:true } : {}),
+      ...(route?.modelProvider ? { modelProvider:route.modelProvider } : {}),
       ...(executionApproval ? { executionCard: { module: mcpFilesEntry(), env: SPAWN_CTX.files.env(t.taskId) } } : {}),
       cwd, prompt, images, hookStates: botGlobalHookStates(), sessionId: t.nativeSessionId, model: t.model ?? (MODEL || cliConfiguredModel() || CODEX_DEFAULT_MODEL) }));
   }
@@ -2245,7 +2264,7 @@ function publicQuestion(q) {
  * own argv builder and bin resolution; `model:''` on the stub task defeats
  * `?? MODEL` so cross-engine questions never inherit this bridge's model pin
  * (a claude bridge asking codex must not pass -m sonnet). */
-const runSideQuestion = (t, q, previous) => {
+const runSideQuestion = (t, q, previous, route = null) => {
   const eng = ENGINES[q.engine];
   let bin;
   // Same-engine questions spawn this bridge's own resolved executable —
@@ -2276,8 +2295,8 @@ const runSideQuestion = (t, q, previous) => {
   // Stream-capable engines call growLive/sealLive on the probe — give it a
   // throwaway message list so delta handling works without a real task row.
   const probe = { publicMessages: [] };
-  const child = spawn(bin.cmd, [...bin.pre, ...argv], {
-    cwd: spawnCwd(t), env: childEnv(t), stdio: ['ignore', 'pipe', 'pipe'],
+  const child = spawn(bin.cmd, [...bin.pre, ...argv, ...(route?.args ?? [])], {
+    cwd: spawnCwd(t), env: turnEnv(t, route), stdio: ['ignore', 'pipe', 'pipe'],
   });
   liveQuestions.set(q.questionId, child);
   const chunks = [];
@@ -3364,16 +3383,16 @@ const sealArtifacts = (t, closedTurn = false) => {
 // Display name of the provider behind the wrapped CLI — read-only for the
 // phone footnote. cc-switch (or the user's own config files) stays the owner;
 // this only reports which provider the next spawn would inherit.
-const currentProvider = () => {
+const currentProvider = cc => {
   const hostHint = () => {
     try {
       if (ENGINE === 'claude') {
-        const url = JSON.parse(readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8'))?.env?.ANTHROPIC_BASE_URL;
+        const url = JSON.parse(readFileSync(cliSettingsPath('claude'), 'utf8'))?.env?.ANTHROPIC_BASE_URL;
         if (url) return new URL(url).host;
         return 'Anthropic 官方';
       }
       if (ENGINE === 'codex') {
-        const toml = readFileSync(join(homedir(), '.codex', 'config.toml'), 'utf8');
+        const toml = readFileSync(cliSettingsPath('codex'), 'utf8');
         const active = toml.match(/model_provider\s*=\s*"([^"]+)"/)?.[1];
         const section = active && toml.match(new RegExp(`\\[model_providers\\.${active.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\][^\\[]*`))?.[0];
         const url = (section ?? toml).match(/base_url\s*=\s*"([^"]+)"/)?.[1];
@@ -3385,29 +3404,9 @@ const currentProvider = () => {
     } catch { /* no readable config — provider stays unknown */ }
     return '';
   };
-  const host = hostHint();
-  const app = ENGINE === 'claude' || ENGINE === 'codex' ? ENGINE : '';
-  if (app) {
-    try {
-      const db = join(homedir(), '.cc-switch', 'cc-switch.db');
-      if (existsSync(db)) {
-        const rows = JSON.parse(execFileSync('sqlite3', ['-json', db,
-          `SELECT name, settings_config FROM providers WHERE app_type='${app}' AND is_current=1 LIMIT 1`],
-          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }));
-        const name = rows[0]?.name ?? '';
-        const cfg = JSON.parse(rows[0]?.settings_config || '{}');
-        // A cc-managed route only earns the "cc·" badge when it PROXIES
-        // traffic (endpoint/api-key override); a plain account profile —
-        // e.g. codex chatgpt auth — is the user's own vendor account.
-        const proxied = ENGINE === 'claude' ? !!cfg?.env?.ANTHROPIC_BASE_URL
-          : ENGINE === 'codex' ? !!(cfg?.auth?.OPENAI_API_KEY || /base_url/i.test(cfg?.config ?? ''))
-          : false;
-        if (proxied) return `cc·${name || 'default'}`;
-        if (name && name !== 'default') return name;
-      }
-    } catch { /* cc-switch absent or schema changed — fall through */ }
-  }
-  return host;
+  if (cc?.proxied) return 'cc·' + cc.current;
+  if (cc?.current && cc.current !== 'default') return cc.current;
+  return hostHint();
 };
 
 const botMcpArgv = (task) => {
@@ -3428,13 +3427,14 @@ const botMcpArgv = (task) => {
 };
 
 const preflight = () => {
-  const provider = currentProvider();
+  const cc = ccCatalog(ENGINE);
+  const provider = currentProvider(cc);
   return {
     schemaVersion: 'worker-local-preflight/1',
     projectId: PROJECT_ID, engineId: ENGINE, engineVersion,
     // Owner scope validation also calls preflight for readable workspaces.
     ...(desktopAppNotRunning(ENGINE) ? { available: false, reasonCode: 'DESKTOP_APP_NOT_RUNNING' } : {}),
-    optionsRevision: digest([PROJECT_ID, ENGINE, engineVersion]),
+    optionsRevision: digest([PROJECT_ID, ENGINE, engineVersion, ...(cc?.current ? [cc.revision] : [])]),
     profileId: 'MANAGED', executionProfile: 'vendor-cli-v1',
     loadsUserExtensions: false, headRevision: null, hasUncommittedChanges: false,
     workingCopyPolicy: 'COMMITTED_BASE_ONLY',
@@ -3753,7 +3753,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
   if (rest[0] === 'workbench') {
     if (query.get('engine') !== ENGINE || query.get('projectId') !== PROJECT_ID) fail('LOCAL_BINDING_MISMATCH', 409);
     if (method === 'GET' && path === 'workbench/capabilities') {
-      return { sharedSessions: sharedSessionsSupported, models: engine && sharedSessionsSupported ? modelCatalog() : [],
+      return { ccSwitch: ccCatalog(ENGINE), sharedSessions: sharedSessionsSupported, models: engine && sharedSessionsSupported ? modelCatalog() : [],
         policyModes: ['codex','claude'].includes(ENGINE) ? ['workspace','phone','open'] : [],
         materials: !!engine && sharedSessionsSupported, extensions: ['codex','claude'].includes(ENGINE),
         collaboration: sharedSessionsSupported, controls: !!engine && sharedSessionsSupported, review: ['codex','claude'].includes(ENGINE), attention: true };
@@ -4467,7 +4467,12 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     if (scoped && (query.get('projectId') !== PROJECT_ID || query.get('engineId') !== ENGINE)) fail('INVALID_SCOPE', 400);
     return terminals.handle(method, rest.slice(1), body, query);
   }
-  if (method === 'POST' && rest[0] === 'tasks' && rest.length === 1) {
+  // A new route makes older bridges reject an unknown pin instead of silently ignoring it.
+  if (method === 'POST' && (path === 'tasks' || path === 'provider-tasks')) {
+    if (path === 'provider-tasks') {
+      if (!body?.workbenchProvider || !body.workbenchPolicy || !body.sharedSession || !body.instruction?.trim?.()
+          || body.botExecution || body.botMcp || !['claude','codex'].includes(ENGINE)) fail('INVALID_PROVIDER',400);
+    } else if (body?.workbenchProvider !== undefined) fail('INVALID_PROVIDER',400);
     // Empty instruction creates a draft task: PREPARING + quiescent, no
     // engine spawn. The first NATIVE_FOLLOW_UP message is what dispatches —
     // until then the backend/scope pick stays cheap to discard and recreate.
@@ -4482,8 +4487,6 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     if (body.optionsRevision !== undefined && body.optionsRevision !== preflight().optionsRevision) {
       fail('PREFLIGHT_CHANGED', 409);
     }
-    if (body.model !== undefined && !modelCatalog().some(m => m.modelRef === body.model)) fail('MODEL_REF_UNKNOWN', 400);
-    if (body.effort !== undefined && !modelCatalog().some(m => m.modelRef === (body.model ?? MODEL) && (m.efforts ?? []).includes(body.effort))) fail('MODEL_EFFORT_UNSUPPORTED', 400);
     if (body.accessMode !== undefined && body.accessMode !== 'workspace'
         && body.accessMode !== 'phone' && body.accessMode !== 'open') fail('INVALID_REQUEST', 400);
     // Opt-out only: default (absent) attaches the files MCP where the
@@ -4596,7 +4599,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       fail('BOT_APPROVAL_RUNTIME_UNAVAILABLE', 409);
     }
     if (botMcp && body.cwd !== undefined && (!inRegisteredProject(body.cwd) || !projects().includes(body.cwd))) fail('BOT_TARGET_OUT_OF_SCOPE', 403);
-    const launchSelection = { ...(botMcp ? { bot: hashBytes(botMcp.token) } : {}),
+    const launchSelection = { ...(body.workbenchProvider ? {provider:body.workbenchProvider} : {}),
+      ...(botMcp ? { bot: hashBytes(botMcp.token) } : {}),
       ...(body.botExecution === true ? { botExecution: true } : {}), ...(body.workbenchPolicy === true ? { workbenchPolicy:true } : {}), i: body.instruction, p: body.projectId, e: body.engineId, m: body.model, f: body.effort,
       ...(body.accessMode !== undefined ? { am: body.accessMode } : {}),
       ...(body.phoneTools === false ? { pt: false } : {}),
@@ -4611,6 +4615,11 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       }
       return receipt(prior);
     }
+    const route = routeFor(body);
+    const catalog = route?.models ?? ((body.model !== undefined || body.effort !== undefined) ? modelCatalog() : []);
+    if (route && !body.model) fail('MODEL_REF_REQUIRED',400);
+    if (body.model !== undefined && !catalog.some(m => m.modelRef === body.model)) fail('MODEL_REF_UNKNOWN', 400);
+    if (body.effort !== undefined && !catalog.some(m => m.modelRef === (body.model ?? MODEL) && (m.efforts ?? []).includes(body.effort))) fail('MODEL_EFFORT_UNSUPPORTED', 400);
     requireDesktopApp();
     // A managed TUI (Agent Link opened this session inside `tmux` as
     // `agentlink-<id>`) takes the message by typed injection — the running
@@ -4622,10 +4631,11 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       fail('MODEL_OVERRIDE_REQUIRES_IDLE', 409);
     }
     const previousModel = sharedSession && resumeId && !tuiTarget ? recordedSessionModel(originalFile, ENGINE) : {};
-    const chosenModel = sharedSession && resumeId && ENGINE === 'codex-desktop' ? undefined : body.model ?? previousModel.actualModel;
+    const chosenModel = sharedSession && resumeId && ENGINE === 'codex-desktop' ? undefined
+      : body.model ?? (body.workbenchProvider ? (ENGINE === 'codex' ? cliConfiguredModel() : undefined) : previousModel.actualModel);
     // An idle Codex resume launches another process. Carry the recorded effort
     // across that boundary when the caller keeps the same model.
-    const chosenEffort = body.effort ?? (ENGINE === 'codex' && chosenModel === previousModel.actualModel
+    const chosenEffort = body.effort ?? (!body.workbenchProvider && ENGINE === 'codex' && chosenModel === previousModel.actualModel
       ? previousModel.actualEffort : undefined);
     if (adoptId && !forkHandoff && (activeCompactions.has(adoptId) || Object.values(ledger.tasks).some(t => t.nativeSessionId === adoptId
         && (live.has(t.taskId) || t.quiescent !== true))
@@ -4683,6 +4693,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       // transcript under the project it was born in.
       ...(body.cwd ? { cwd: resolve(body.cwd) } : {}),
       ...(adoption ? { adoption, ...(adoption.cwd ? { cwd: adoption.cwd } : {}) } : {}),
+      ...(body.workbenchProvider ? {workbenchProvider:body.workbenchProvider} : {}),
       ...(chosenModel !== undefined ? { model: chosenModel } : {}),
       ...(chosenEffort !== undefined ? { effort: chosenEffort } : {}),
       // Posture is a session-level pick: an explicit launch choice wins and is
@@ -4738,7 +4749,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         ? `The user attached ${mats.length} file(s) to this message, staged locally — `
           + `open them with your file tools:\n${mats.map((u) => `- ${u.name} (${u.mediaType}, ${u.sizeBytes} bytes): ${u.path}`).join('\n')}\n\n${launched}`
         : launched);
-      dispatch(t, spawned, body.requestKey, spawned !== body.instruction ? body.instruction : undefined, mats);
+      dispatch(t, spawned, body.requestKey, spawned !== body.instruction ? body.instruction : undefined, mats, route);
     }
     return { ...receipt(ledger.requests[body.requestKey]), taskId: t.taskId, engineId: ENGINE, engineVersion, state: 'ACCEPTED' };
   }
@@ -4940,12 +4951,14 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       // round, which is what accepting-then-dispatching did.
       if (body.kind === 'NATIVE_STEER') fail('NATIVE_ACTION_UNSUPPORTED', 409);
       if (typeof body.content !== 'string' || !body.content.trim()) fail('INVALID_REQUEST', 400);
+      const route = routeFor(t);
+      const catalog = route?.models ?? ((body.model !== undefined || body.effort !== undefined) ? modelCatalog() : []);
       // A message may carry a per-turn model switch — the next spawned CLI
       // invocation simply launches with the new --model/--effort argv.
-      if (body.model !== undefined && !modelCatalog().some(m => m.modelRef === body.model)) fail('MODEL_REF_UNKNOWN', 400);
+      if (body.model !== undefined && !catalog.some(m => m.modelRef === body.model)) fail('MODEL_REF_UNKNOWN', 400);
       if (body.effort !== undefined) {
         const name = body.model ?? t.model ?? MODEL;
-        if (!modelCatalog().find(m => m.modelRef === name)?.efforts?.includes(body.effort)) fail('MODEL_EFFORT_UNSUPPORTED', 400);
+        if (!catalog.find(m => m.modelRef === name)?.efforts?.includes(body.effort)) fail('MODEL_EFFORT_UNSUPPORTED', 400);
       }
       // Task-bound materials: each ref must point at a SEALED upload whose
       // declared digest still matches; a task-pinned upload may only be
@@ -5032,7 +5045,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       }
       spawned = withToolNote(t, spawned);
       save();
-      dispatch(t, spawned, body.requestKey, spawned !== body.content ? body.content : undefined, mats);
+      dispatch(t, spawned, body.requestKey, spawned !== body.content ? body.content : undefined, mats, route);
       return receipt(ledger.requests[body.requestKey]);
     }
     // Side Q&A: ask about this task WITHOUT touching its session. A fresh
@@ -5047,11 +5060,12 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       // questions asked on (or routed to) a sage-pi task dispatch the pi CLI.
       const qengine = (body.engine ?? ENGINE) === 'sage-pi' ? 'pi' : (body.engine ?? ENGINE);
       if (!Object.keys(ENGINES).includes(qengine)) fail('INVALID_REQUEST', 400);
+      const route = qengine === ENGINE ? routeFor(t) : null;
       // Optional model/effort pin — validated against this bridge's catalog
       // only for the home engine; foreign engines' names pass through verbatim
       // (their own CLI reports an unknown model as the answer's failure).
       if (body.model !== undefined && (typeof body.model !== 'string' || !body.model.trim()
-          || (qengine === ENGINE && !modelCatalog().some(m => m.modelRef === body.model)))) {
+          || (qengine === ENGINE && !(route?.models ?? modelCatalog()).some(m => m.modelRef === body.model)))) {
         fail('MODEL_REF_UNKNOWN', 400);
       }
       if (body.effort !== undefined && typeof body.effort !== 'string') fail('INVALID_REQUEST', 400);
@@ -5086,7 +5100,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         hash,
       };
       save();
-      runSideQuestion(t, q, attempt.previous);
+      runSideQuestion(t, q, attempt.previous, route);
       return receipt(ledger.requests[body.requestKey]);
     }
     if (method === 'POST' && rest.length === 3 && sub === 'commands') {
@@ -5119,6 +5133,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       // closed (out of `live`) before a follow-up round may dispatch, or its
       // late callbacks would land inside the new turn.
       if (intent === 'RESUME' && (t.state !== 'PAUSED' || live.has(t.taskId))) fail('NATIVE_ACTION_UNSUPPORTED', 409);
+      const route = intent === 'RESUME' ? routeFor(t) : null;
       if (intent === 'RESUME') requireDesktopApp();
       if (intent === 'PAUSE') pauseTask(t); else if (intent === 'STOP') stopTask(t);
       else if (intent === 'ACCESS_MODE') {
@@ -5142,7 +5157,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       if (intent === 'RESUME') {
         const nudge = 'Continue from where you were interrupted.';
         const resumed = adoptContext(t, nudge);
-        dispatch(t, resumed, body.requestKey, resumed !== nudge ? nudge : undefined);
+        dispatch(t, resumed, body.requestKey, resumed !== nudge ? nudge : undefined, [], route);
       }
       return receipt(ledger.requests[body.requestKey]);
     }

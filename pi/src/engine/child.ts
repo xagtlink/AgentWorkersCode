@@ -18,7 +18,7 @@ const modelIndex = new Map<string, any>();
 async function applyModel(binding: any) {
   if (!binding || typeof binding.name !== 'string' || !session) return;
   const target = modelIndex.get(binding.name); if (!target) throw new Error('MODEL_NOT_FOUND');
-  if (session.model?.id !== binding.name) await session.setModel(target);
+  if (session.model?.id !== target.id || session.model?.provider !== target.provider) await session.setModel(target);
   if (typeof binding.effort === 'string') session.setThinkingLevel(binding.effort);
 }
 let manager: SessionManager | undefined;
@@ -192,10 +192,10 @@ async function init(config: any) {
     modelRuntime.registerProvider('worker-model-' + i, {
       baseUrl: binding.baseUrl, api: binding.api ?? 'openai-completions', apiKey: process.env[binding.apiKeyEnv ?? 'MODEL_API_KEY'],
       headers: Object.fromEntries((binding.headerEnvKeys ?? []).filter((key: string) => process.env[key]).map((key: string) => [key.slice('LLM_HEADER_'.length).replaceAll('_', '-'), process.env[key]!])),
-      models: [{ id: binding.name, name: binding.name, reasoning: true, input: ['text'], contextWindow: binding.contextWindow ?? 131072, maxTokens: binding.maxTokens ?? 8192,
+      models: [{ id: binding.upstreamId ?? binding.name, name: binding.name, reasoning: true, input: ['text'], contextWindow: binding.contextWindow ?? 131072, maxTokens: binding.maxTokens ?? 8192,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, compat: { supportsDeveloperRole: false, supportsStore: false, supportsUsageInStreaming: true, supportsReasoningEffort: binding.effort !== undefined || Array.isArray(binding.efforts), maxTokensField: 'max_tokens' } }],
     });
-    const registered = modelRuntime.getModel('worker-model-' + i, binding.name);
+    const registered = modelRuntime.getModel('worker-model-' + i, binding.upstreamId ?? binding.name);
     if (registered) modelIndex.set(binding.name, registered);
   });
   // Model credentials stay in runtime memory and never enter shell tool child environments.

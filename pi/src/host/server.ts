@@ -11,6 +11,7 @@ import { git, gitBytes, inspectProject, artifacts, artifact } from './artifacts.
 import { workspaceReview, redact } from './workspace-review.js';
 import { reviewComment } from './review-comment.js';
 import { selectToolchains } from './toolchains.js';
+import { ccSwitchModels } from './cc-switch.js';
 import { taskLlmHeaderValue } from './llm-headers.js';
 import { recordCommand } from './command-review.js';
 import { readReview, reviewSummaries, startReview, sealReview } from './turn-review.js';
@@ -72,6 +73,7 @@ export class PiHost {
   // A slot belongs to a turn admitted by this host, including preparation and
   // the interval between dispatch and acknowledgement. Idle sessions and
   // persisted process-ownership evidence have separate lifetimes.
+  private readonly ccSwitch: ReturnType<typeof ccSwitchModels>;
   private readonly activeTasks = new Set<string>();
   private readonly transitionsInFlight = new Set<string>();
   private updateReservation?: { operationId: string; expiresAt: number };
@@ -101,6 +103,7 @@ export class PiHost {
     // otherwise be discovered only at the first task create.
     if (config.taskDeadlineMs !== undefined && (!Number.isSafeInteger(config.taskDeadlineMs) || config.taskDeadlineMs < TASK_DEADLINE_MIN_MS || config.taskDeadlineMs > TASK_DEADLINE_MAX_MS)) throw new Error('INVALID_TASK_DEADLINE_MS');
     this.executionProfile = executionProfile(config.executionProfile);
+    this.ccSwitch = ccSwitchModels(this.executionProfile);
     this.engineBinding = engineBinding(this.executionProfile);
     const existingStore = existsSync(join(resolve(config.state), 'ledger.sqlite'));
     this.store = new Store(resolve(config.state));
@@ -197,9 +200,13 @@ export class PiHost {
     if (base.hostname === 'opencode.ai' && !process.env.LLM_HEADER_x_opencode_session) return { available: false, availability: 'UNCONFIGURED', reasonCode: 'MODEL_HEADER_UNCONFIGURED' };
     return { available: true, availability: 'AVAILABLE', reasonCode: null };
   }
+  private modelSecret(binding: Row) {
+    const key = binding.apiKeyEnv ?? 'MODEL_API_KEY';
+    return binding.upstreamId ? this.ccSwitch.keys.get(key) : process.env[key];
+  }
   private assertModelReferences(task: Row) {
     if (this.config.childModule) return;
-    if (!process.env[task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY']) throw new Error('MODEL_AUTH_UNAVAILABLE');
+    if (!this.modelSecret(task.modelBinding)) throw new Error('MODEL_AUTH_UNAVAILABLE');
     if (task.modelBinding.headerEnvKeys.some((key: string) => !process.env[key])) throw new Error('MODEL_HEADER_UNCONFIGURED');
   }
   /** Model catalog: PI_MODELS (JSON array) adds alternates to the env default.
@@ -218,7 +225,7 @@ export class PiHost {
     let extra: Row[] = [];
     try { const parsed = JSON.parse(process.env.PI_MODELS ?? '[]'); if (Array.isArray(parsed)) extra = parsed; } catch { /* malformed catalog ignored */ }
     const catalog = [fallback, ...extra.filter(e => e && typeof e.name === 'string' && e.name !== fallback.name)];
-    return catalog.map((e): Row => ({
+    const configured = catalog.map((e): Row => ({
       name: e.name, displayName: e.displayName ?? e.name,
       baseUrl: e.baseUrl ?? fallback.baseUrl, apiKeyEnv: e.apiKeyEnv ?? fallback.apiKeyEnv,
       headerEnvKeys: e.headerEnvKeys ?? fallback.headerEnvKeys,
@@ -227,6 +234,7 @@ export class PiHost {
       ...(Array.isArray(e.efforts) ? { efforts: e.efforts } : {}),
       ...(Array.isArray(e.contexts) ? { contexts: e.contexts.filter((c: unknown) => typeof c === 'number' && Number.isInteger(c) && c > 0) } : {}),
     }));
+    return [...configured,...this.ccSwitch.entries.filter(c => !configured.some(e => e.name === c.name))];
   }
   /** Catalog entry → task modelBinding. `name` is the only caller-supplied
    *  fact; endpoints and credentials stay operator configuration. */
@@ -234,7 +242,7 @@ export class PiHost {
     const entry = name === undefined ? this.models()[0] : this.models().find(e => e.name === name);
     if (!entry) throw new Error('MODEL_REF_UNKNOWN');
     const funding = process.env.SAGE_PI_MODEL_SOURCE;
-    return { ...(funding === 'member' || funding === 'custom' ? { funding } : {}), name: entry.name, baseUrl: entry.baseUrl, apiKeyEnv: entry.apiKeyEnv, headerEnvKeys: entry.headerEnvKeys,
+    return { ...(funding === 'member' || funding === 'custom' ? { funding } : {}), name: entry.name, ...(entry.upstreamId ? {upstreamId:entry.upstreamId} : {}), baseUrl: entry.baseUrl, apiKeyEnv: entry.apiKeyEnv, headerEnvKeys: entry.headerEnvKeys,
       api: entry.api, contextWindow: entry.contextWindow, maxTokens: entry.maxTokens,
       parameterQualification: 'OPERATOR_CONFIGURED_COMPATIBILITY_ASSUMPTIONS' };
   }
@@ -253,6 +261,9 @@ export class PiHost {
   private messageModel(task: Row, body: Row): Row | undefined {
     if (body.model === undefined && body.effort === undefined && body.context === undefined) return undefined;
     const model = body.model !== undefined ? this.modelBinding(body.model) : { ...task.modelBinding };
+    // Only the chosen provider key is made available to a child.
+    if ((model.upstreamId || task.modelBinding.upstreamId) && model.name !== task.modelBinding.name)
+      throw new Error('MODEL_BINDING_CHANGED');
     if (body.effort !== undefined) {
       const entry = this.models().find(e => e.name === model.name);
       if (!entry?.efforts?.includes(body.effort)) throw new Error('MODEL_EFFORT_UNSUPPORTED');
@@ -667,7 +678,9 @@ export class PiHost {
       this.assertModelReferences(task);
       this.prepareResources(taskId);
       const environment: NodeJS.ProcessEnv = {};
-      for (const key of ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', 'PI_DEBUG_HTTP', task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY']) if (process.env[key]) environment[key] = process.env[key];
+      for (const key of ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', 'PI_DEBUG_HTTP']) if (process.env[key]) environment[key] = process.env[key];
+      const credential = this.modelSecret(task.modelBinding);
+      if (credential) environment[task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY'] = credential;
       for (const key of task.modelBinding.headerEnvKeys ?? []) { const raw = process.env[key]; if (raw !== undefined) environment[key] = taskLlmHeaderValue(key, raw, taskId); }
       const envCopied: string[] = [];
       for (const key of task.environment?.envAllowlist ?? []) if (process.env[key]) { environment[key] = process.env[key]; envCopied.push(key); }
@@ -721,7 +734,7 @@ export class PiHost {
       }
       const macCapabilities = task.macToolBinding ? await this.config.macTools!.capabilities(task.macToolBinding) : [];
       if (this.closed || live.stopping || this.store.task(taskId).intakeClosed) return;
-      child.send({ type: 'init', workspaceCommands, toolchains, executionMode: task.executionMode ?? 'WORKSPACE_TASK', cloudDevOperation: task.cloudDevOperation, surfaceTools:this.supportsSurfaces(task), macCapabilities, executionProfile: this.executionProfile, workspace: task.workspace, sessionDir: task.sessionDir, model: task.modelBinding, catalog: this.models().map(e => ({ name: e.name, baseUrl: e.baseUrl, apiKeyEnv: e.apiKeyEnv, headerEnvKeys: e.headerEnvKeys, api: e.api, contextWindow: e.contextWindow, maxTokens: e.maxTokens, ...(Array.isArray(e.efforts) ? { efforts: e.efforts } : {}), ...(e.contexts?.length ? { contexts: e.contexts } : {}) })), sessionFile: task.launchState === 'RESTORING' ? task.nativeSessionFile : undefined, probeEnv: task.environment?.envAllowlist ?? [], toolAllowlist: task.toolAllowlist,
+      child.send({ type: 'init', workspaceCommands, toolchains, executionMode: task.executionMode ?? 'WORKSPACE_TASK', cloudDevOperation: task.cloudDevOperation, surfaceTools:this.supportsSurfaces(task), macCapabilities, executionProfile: this.executionProfile, workspace: task.workspace, sessionDir: task.sessionDir, model: task.modelBinding, catalog: this.models().filter(e => task.modelBinding.upstreamId ? e.name === task.modelBinding.name : !e.upstreamId).map(e => ({ name: e.name, upstreamId:e.upstreamId, baseUrl: e.baseUrl, apiKeyEnv: e.apiKeyEnv, headerEnvKeys: e.headerEnvKeys, api: e.api, contextWindow: e.contextWindow, maxTokens: e.maxTokens, ...(Array.isArray(e.efforts) ? { efforts: e.efforts } : {}), ...(e.contexts?.length ? { contexts: e.contexts } : {}) })), sessionFile: task.launchState === 'RESTORING' ? task.nativeSessionFile : undefined, probeEnv: task.environment?.envAllowlist ?? [], toolAllowlist: task.toolAllowlist,
         checkBudget: !!task.budget, checkWriteScope: !!task.writeScope,
         mcpServers: (task.mcpServers ?? []).map((s: Row) => ({ id: s.id, config: { command: s.command, args: s.args, env: s.env, exposure: 'direct', timeout: 30 } })),
         extensions: (task.declaredExtensions ?? []).map((e: Row) => ({ name: e.name })) });
@@ -944,7 +957,7 @@ export class PiHost {
         if (live.ready || task.intakeClosed) return;
         live.ready = true;
         if (task.reopenFrom && task.reopenFrom.nativeSessionId !== event.nativeSessionId) { this.failLaunch(taskId, 'NATIVE_SESSION_IDENTITY_CHANGED'); return; }
-        if (event.model && event.model !== task.modelBinding.name) { this.failLaunch(taskId, 'MODEL_BINDING_MISMATCH'); return; }
+        if (event.model && event.model !== (task.modelBinding.upstreamId ?? task.modelBinding.name)) { this.failLaunch(taskId, 'MODEL_BINDING_MISMATCH'); return; }
         task.nativeSessionId = event.nativeSessionId; task.nativeSessionFile = event.sessionFile; task.activeTools = event.tools; if (event.envProbe) task.envProbe = event.envProbe; if (event.model) task.actualModel = event.model; task.modelBindingDigest = digest(task.modelBinding);
         this.store.save(task);
         if (task.executionMode === 'CONTEXT_ONLY' && (!Array.isArray(event.tools) || event.tools.length !== 0)) {
@@ -1812,7 +1825,9 @@ export class PiHost {
       });
       mkdirSync(aux.sessionDir, { recursive: true });
       const environment: NodeJS.ProcessEnv = {};
-      for (const key of ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY']) if (process.env[key]) environment[key] = process.env[key];
+      for (const key of ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'TEMP', 'TMP', 'HOME', 'USERPROFILE']) if (process.env[key]) environment[key] = process.env[key];
+      const credential = this.modelSecret(task.modelBinding);
+      if (credential) environment[task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY'] = credential;
       for (const key of task.modelBinding.headerEnvKeys ?? []) { const raw = process.env[key]; if (raw !== undefined) environment[key] = taskLlmHeaderValue(key, raw, 'aux-' + auxSessionId); }
       for (const key of task.environment?.envAllowlist ?? []) if (process.env[key]) environment[key] = process.env[key];
       environment.PI_CODING_AGENT_DIR = join(aux.sessionDir, 'profile'); environment.PI_TELEMETRY = 'off';
@@ -2266,7 +2281,9 @@ export class PiHost {
       }));
       mkdirSync(child.sessionDir, { recursive: true });
       const environment: NodeJS.ProcessEnv = {};
-      for (const key of ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY']) if (process.env[key]) environment[key] = process.env[key];
+      for (const key of ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'TEMP', 'TMP', 'HOME', 'USERPROFILE']) if (process.env[key]) environment[key] = process.env[key];
+      const credential = this.modelSecret(task.modelBinding);
+      if (credential) environment[task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY'] = credential;
       for (const key of task.modelBinding.headerEnvKeys ?? []) { const raw = process.env[key]; if (raw !== undefined) environment[key] = taskLlmHeaderValue(key, raw, 'collab-' + collabId + '-' + childId); }
       for (const key of task.environment?.envAllowlist ?? []) if (process.env[key]) environment[key] = process.env[key];
       environment.PI_CODING_AGENT_DIR = join(child.sessionDir, 'profile'); environment.PI_TELEMETRY = 'off';

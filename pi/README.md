@@ -10,6 +10,12 @@ The host binds only `127.0.0.1`, requires a 24+ character owner bearer token, re
 
 ## Build and launch
 
+### Mac Agent and CC Switch
+
+When xagt link starts a local native host, it sets `SAGE_PI_CC_SWITCH=1`. At startup the host reads explicit custom models from `$PI_CODING_AGENT_DIR/models.json` or `~/.pi/agent/models.json`. Restart the host to refresh that list. The central model remains required and stays first. Member and cloud development modes ignore this catalog.
+
+Each eligible provider specifies a base URL, credential and model IDs. Supported APIs are `openai-completions`, `openai-responses` and `anthropic-messages`. The adapter skips command-based credentials, custom headers and per-model compatibility overrides. It accepts dedicated `CC_SWITCH_*_API_KEY` environment references and existing inline provider credentials. Keep secrets outside the repository. Each selected model is bound to its provider for the life of the task, even when another provider uses the same upstream ID.
+
 ### Shared browser and native window
 
 For a local workspace task, install the matching browser once with `npx playwright install chromium` from the Worker package after `npm ci`. In Sage Code open **浏览器**, enter the loopback URL of your development server including its port, and select **交给 Pi**. Sage Pi owns the Chromium page and streams it into the review pane. The `sage_browser` tool can observe, click and fill that same page. Closing the panel releases its frame subscription. End sharing to close the task browser.
