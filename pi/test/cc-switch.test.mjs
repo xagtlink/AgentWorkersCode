@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ccSwitchModels } from '../dist/host/cc-switch.js';
@@ -74,7 +74,20 @@ test('native Pi uses only the selected CC provider for equal model IDs, never ov
     await assert.rejects(call('/tasks',{...old,effort:'unsupported'}),/MODEL_EFFORT_UNSUPPORTED/);
     for (const item of pre.models.slice(1)) {
       const requestKey=randomUUID();
-      const {taskId}=await call('/tasks',{...scope,requestKey,optionsRevision:pre.optionsRevision,model:item.modelRef,instruction:'Say hello'});
+      // Drop the HTTP reply after admission, before decoding the task ID.
+      // Recovery may only use the original key, never a second submission.
+      await new Promise((resolve,reject)=>{
+        const req=request(origin+'/tasks',{method:'POST',headers:{authorization:'Bearer '+token,
+          'content-type':'application/json','idempotency-key':requestKey}},res=>{
+          res.destroy();
+          if(res.statusCode>=200 && res.statusCode<300)resolve();
+          else reject(new Error('unexpected admission status '+res.statusCode));
+        });
+        req.on('error',reject);
+        req.end(JSON.stringify({...old,requestKey,model:item.modelRef}));
+      });
+      const {taskId}=await call('/task-requests/'+requestKey);
+      assert.ok(taskId);
       const start=Date.now();
       while(true){
         const state=await call('/tasks/'+taskId);
@@ -89,10 +102,20 @@ test('native Pi uses only the selected CC provider for equal model IDs, never ov
       providers[item.providerName].apiKey='fixture-changed';change();
       assert.equal((await call('/tasks/'+taskId+'/workbench-view')).binding.state,'unavailable');
       assert.equal((await call('/tasks',{...old,requestKey,model:item.modelRef})).taskId,taskId);
-      await assert.rejects(call('/tasks',{...old,requestKey,model:'other'}),/IDEMPOTENCY_CONFLICT/);
+      const other=pre.models.slice(1).find(m=>m.providerRef!==item.providerRef);
+      await assert.rejects(call('/tasks',{...old,requestKey,model:other.modelRef}),/IDEMPOTENCY_CONFLICT/);
       providers[item.providerName].apiKey='fixture-'+item.providerName;change();
     }
-    assert.deepEqual(received,[['first','shared-model',true],['second','shared-model',true],['anthropic','shared-model',true],['responses','shared-model',true]]);
+    // A task with no CC selection keeps the original environment model.
+    const ordinary=await call('/tasks',{...scope,optionsRevision:pre.optionsRevision,requestKey:randomUUID(),instruction:'Say hello'});
+    const deadline=Date.now()+30000;
+    while(true){
+      const state=await call('/tasks/'+ordinary.taskId);
+      if(state.state==='SUCCEEDED')break;
+      assert.ok(state.state!=='FAILED'&&Date.now()<deadline,state.reasonCode||state.state);
+      await new Promise(r=>setTimeout(r,80));
+    }
+    assert.deepEqual(received,[['first','shared-model',true],['second','shared-model',true],['anthropic','shared-model',true],['responses','shared-model',true],['central','central',true]]);
   }finally{
     await host?.close();site.closeAllConnections();site.close();
     for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
