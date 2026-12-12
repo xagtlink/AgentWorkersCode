@@ -5,11 +5,20 @@ import { createInterface } from 'node:readline';
 import { realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { ccSelection, chatgptConfig } from '../cc-switch.mjs';
+import { readAccount } from './account-info.mjs';
 
 let input = '';
 for await (const data of process.stdin) input += data;
-const { command, argv, prompt, images = [], sessionId, model, modelProvider, workbenchCLI, cwd, hookStates, executionCard } = JSON.parse(input);
-const server = spawn(command, argv, { cwd, stdio: ['pipe', 'pipe', 'ignore'] });
+const { command, argv, prompt, images = [], sessionId, model, modelProvider, workbenchCLI,
+  chatgptPin, inspect, fullAccess, sideQuestion, cwd, hookStates, executionCard } = JSON.parse(input);
+const cliEnv = { ...process.env };
+if (inspect) {
+  cliEnv.CODEX_HOME = cwd;
+  cliEnv.HOME = cwd;
+  cliEnv.USERPROFILE = cwd;
+}
+let server, stopping = false;
 // The execution gets its own ordinary phone input card. Its CLI receives
 // neither a coordinator credential nor the worker's approval transport.
 let requestExecutionApproval;
@@ -23,26 +32,88 @@ let threadId = sessionId;
 let finished = false;
 const emit = row => process.stdout.write(JSON.stringify(row) + '\n');
 const send = row => server.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...row }) + '\n');
-function finish(error) {
+function finish(error, code) {
   if (finished) return;
   finished = true;
-  emit(error ? { type: 'turn.failed', error: { message: String(error) } } : { type: 'turn.completed' });
-  // Windows MCP children can retain inherited pipe handles after the server
-  // exits. Close our readers explicitly and give the server time to drain.
-  server.stdin.end();
-  server.stdout.destroy();
-  setTimeout(()=>server.kill(),1500).unref();
+  if (error && chatgptPin) process.exitCode = 1;
+  emit(error ? { type: 'turn.failed', error: { code, message: String(error) } } : { type: 'turn.completed' });
+  const child=server;
+  if(child){
+    // Windows descendants may retain the pipes after app-server exits.
+    child.stdin.end();
+    child.stdout.destroy();
+    child.stderr?.destroy();
+    setTimeout(()=>child.kill(),1500).unref();
+  }
 }
-for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, () => server.kill(signal));
-server.on('error', error => finish(error.message));
-server.stdin.on('error', error => finish(error.message));
-server.on('exit', () => { if (!finished) finish('Codex app-server exited before turn completion'); });
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, () => {
+  stopping = true;
+  server?.kill(signal);
+});
+async function initialize() {
+  for (let attempt = 0; ; attempt++) {
+    if (stopping) throw new Error('Codex stopped');
+    // Snapshot the environment before installing the approval card. The
+    // native CLI must not acquire its control credentials even on retry.
+    const child = server = spawn(command, argv, { cwd, env:cliEnv,
+      stdio:['pipe','pipe',chatgptPin ? 'pipe' : 'ignore'] });
+    let ready = false, diagnostic = '';
+    child.stderr?.on('data', chunk => {
+      if (!ready) diagnostic = (diagnostic + chunk).slice(-4096);
+    });
+    child.on('error', error => finish(error.message));
+    child.stdin.on('error', error => { if (ready || error.code !== 'EPIPE') finish(error.message); });
+    child.on('close', () => {
+      const error = new Error('Codex app-server exited before turn completion');
+      if (ready && !finished) finish(error.message);
+      for (const {reject} of pending.values()) reject(error);
+      pending.clear();
+    });
+    createInterface({input:child.stdout}).on('line', handleLine);
+    try {
+      await call('initialize', { clientInfo: { name: workbenchCLI ? 'agent-link-workbench' : 'agent-link', version: '1' }, capabilities: { experimentalApi: true } });
+      ready = true;
+      return;
+    } catch (error) {
+      // Fresh Codex homes can race during schema creation. Retry once,
+      // exclusively before any account, thread or turn RPC has been sent.
+      if (attempt || !chatgptPin || finished || stopping || child.exitCode === null ||
+          !diagnostic.includes('failed to initialize sqlite state runtime')) throw error;
+      await new Promise(resolve => setTimeout(resolve, 350));
+    }
+  }
+}
 function call(method, params) {
   const id = ++nextId;
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject });
     send({ id, method, params });
   });
+}
+
+// Resolve only after validating the app-server configuration. Neither the
+// launcher command line nor the task journal ever contains account tokens.
+const signInError = 'Codex 无法在独立会话中使用该账号，请检查 CLI 版本和 CC Switch 登录状态。';
+let activeLogin;
+function resolveLogin() {
+  const route = ccSelection('codex', chatgptPin, () => { throw new Error(signInError); });
+  // The parent validates the selected model against its in-memory catalog.
+  // This process independently verifies the login binding, including refresh.
+  if (!route?.chatgpt) throw new Error(signInError);
+  const {accessToken,chatgptAccountId} = route.chatgpt;
+  return {accessToken,chatgptAccountId,chatgptPlanType:null};
+}
+async function signIn() {
+  const {config} = await call('config/read', {cwd,includeLayers:false});
+  if (Object.entries(chatgptConfig).some(([key,value])=>config?.[key] !== value) ||
+      modelProvider !== 'openai' || (await call('account/read',{refreshToken:false})).account) throw new Error(signInError);
+  const login = resolveLogin();
+  const response = await call('account/login/start', {type:'chatgptAuthTokens',...login});
+  if (response.type !== 'chatgptAuthTokens') throw new Error(signInError);
+  const {account} = await call('account/read',{refreshToken:false});
+  if (account?.type !== 'chatgpt') throw new Error(signInError);
+  activeLogin = login;
+  return account.planType;
 }
 
 async function decide(method, params) {
@@ -85,8 +156,7 @@ async function decide(method, params) {
 }
 
 const messages = new Map();
-const lines = createInterface({ input: server.stdout });
-lines.on('line', line => {
+function handleLine(line) {
   let msg;
   try { msg = JSON.parse(line); } catch { return; }
   if (msg.id != null && !msg.method) {
@@ -96,6 +166,24 @@ lines.on('line', line => {
     return;
   }
   const p = msg.params ?? {};
+  if (chatgptPin && msg.method === 'account/chatgptAuthTokens/refresh' && msg.id != null) {
+    // CC Switch or the CLI owns refresh. Only reuse a newer snapshot of
+    // the pinned user and workspace. Never redeem their refresh token.
+    try {
+      const next = resolveLogin();
+      if (!activeLogin || (p.previousAccountId && p.previousAccountId !== activeLogin.chatgptAccountId) ||
+          next.chatgptAccountId !== activeLogin.chatgptAccountId || next.accessToken === activeLogin.accessToken) {
+        throw new Error(signInError);
+      }
+      activeLogin = next;
+      send({id:msg.id,result:next});
+    } catch { finish(signInError, 'CC_LOGIN_EXPIRED'); }
+    return;
+  }
+  if (activeLogin && msg.method === 'account/updated' && p.authMode !== 'chatgptAuthTokens') {
+    finish(signInError, 'CC_LOGIN_UNAVAILABLE');
+    return;
+  }
   if (msg.id != null) {
     decide(msg.method, p).then(result => {
       if (!finished) send({ id: msg.id, result });
@@ -117,19 +205,39 @@ lines.on('line', line => {
     emit({ type: msg.method.replace('/', '.'), item: { ...item, type, aggregated_output: item.aggregatedOutput, exit_code: item.exitCode } });
   }
   if (msg.method === 'turn/completed') finish(p.turn?.status === 'completed' ? undefined : p.turn?.error?.message || 'Turn interrupted');
-});
-try {
-  await call('initialize', { clientInfo: { name: workbenchCLI ? 'agent-link-workbench' : 'agent-link', version: '1' }, capabilities: { experimentalApi: true } });
-  send({ method: 'initialized' });
-  const options = { cwd, model, ...(modelProvider ? {modelProvider} : {}), approvalPolicy: 'on-request', approvalsReviewer: 'user', sandbox: 'workspace-write',
+}
+async function runTurn() {
+  const sandbox = sideQuestion ? 'read-only' : fullAccess ? 'danger-full-access' : 'workspace-write';
+  const expected = sideQuestion ? 'readOnly' : fullAccess ? 'dangerFullAccess' : 'workspaceWrite';
+  const approvalPolicy = sideQuestion || fullAccess ? 'never' : 'on-request';
+  const options = { cwd, model, ...(modelProvider ? {modelProvider} : {}), approvalPolicy, approvalsReviewer: 'user', sandbox,
     config: { bypass_hook_trust: true, 'hooks.state': hookStates } };
   const thread = sessionId ? await call('thread/resume', { ...options, threadId: sessionId })
     : await call('thread/start', options);
   if (modelProvider && thread.modelProvider !== modelProvider) throw new Error('Codex provider changed');
+  if (chatgptPin && thread.model && thread.model !== model) throw new Error('Codex model changed');
   threadId = thread.thread.id;
   if (realpathSync(thread.cwd) !== realpathSync(cwd)) throw new Error('Codex workspace changed');
   if (sessionId && threadId !== sessionId) throw new Error('Codex resumed a different thread');
-  if (thread.approvalPolicy !== 'on-request' || thread.approvalsReviewer !== 'user' || thread.sandbox?.type !== 'workspaceWrite') throw new Error('Codex workspace approval policy unavailable');
+  if (thread.approvalPolicy !== approvalPolicy || thread.approvalsReviewer !== 'user' || thread.sandbox?.type !== expected) throw new Error('Codex workspace approval policy unavailable');
+  if (finished) throw new Error(signInError);
   emit({ type: 'thread.started', thread_id: threadId });
   await call('turn/start', { threadId, input: [{ type: 'text', text: prompt }, ...images.map(path => ({type:'localImage', path}))] });
-} catch (error) { finish(error.message); }
+}
+try {
+  await initialize();
+  send({ method: 'initialized' });
+  const plan = chatgptPin ? await signIn() : undefined;
+  if (inspect) {
+    if (!activeLogin) throw new Error(signInError);
+    const info = await readAccount(call,plan);
+    if (!finished) {
+      finished = true;
+      emit({type:'account.info',info});
+      server.kill();
+    }
+  } else await runTurn();
+} catch (error) {
+  if (chatgptPin && !activeLogin) finish(signInError, 'CC_LOGIN_UNAVAILABLE');
+  else finish(error.message);
+}

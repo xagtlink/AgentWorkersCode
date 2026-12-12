@@ -23,7 +23,8 @@ import { randomUUID, createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, readdirSync, lstatSync, realpathSync, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync, statSync, createReadStream } from 'node:fs';
 import { join, resolve, relative, isAbsolute, sep, dirname, basename } from 'node:path';
 import { hookPath, hookCommand, sessionHookCommand, quoteHookArg } from './adapters/hook-command.mjs';
-import { scopeCatalog, ccCatalog, ccSelection, cliSettingsPath, modelSourceVersion } from './adapters/cc-switch.mjs';
+import { scopeCatalog, ccAccount, ccCatalog, ccSelection, cliSettingsPath, modelSourceVersion } from './adapters/cc-switch.mjs';
+import { inspectAccount } from './adapters/codex/account-info.mjs';
 import { nativeImages } from './adapters/workbench-images.mjs';
 import { workbenchExtensions } from './adapters/workbench-extensions.mjs';
 import { readTurnReview } from './adapters/turn-review.mjs';
@@ -631,6 +632,12 @@ const ENGINES = {
       }
       if (row.type === 'turn.completed') return 'SUCCEEDED';
       if (row.type === 'turn.failed' || row.type === 'error') {
+        if (row.error?.code === 'CC_LOGIN_UNAVAILABLE' || row.error?.code === 'CC_LOGIN_EXPIRED') {
+          addMessage('assistant', row.error.code === 'CC_LOGIN_EXPIRED'
+            ? 'Codex 账号登录已失效，请在 CC Switch 中重新登录后重试。'
+            : '无法独立使用此 Codex 账号，请检查 CLI 版本和 CC Switch 登录状态。', 'FAILED');
+          return 'FAILED';
+        }
         const raw = row.error?.message ?? row.message ?? task.output ?? '';
         const modelUnavailable = [row.error?.code, row.error?.subreason, raw].some(value =>
           typeof value === 'string' && /\b(?:model_not_found|model_not_in_accessible_catalog|model is not supported when using Codex)\b/i.test(value));
@@ -1979,13 +1986,21 @@ function turnEnv(task, route) {
   const env = { ...childEnv(task) };
   if (route) {
     for (const key of Object.keys(env)) {
-      if (/^(ANTHROPIC_|OPENAI_|CLAUDE_CODE_(?:OAUTH|USE_|PROVIDER_|EFFORT)|AWS_BEARER_TOKEN_BEDROCK|XAGT_CC_API_KEY)/i.test(key)) delete env[key];
+      if (/^(ANTHROPIC_|OPENAI_|CLAUDE_CODE_(?:OAUTH|USE_|PROVIDER_|EFFORT)|AWS_BEARER_TOKEN_BEDROCK|XAGT_CC_API_KEY|CODEX_API_KEY|CODEX_ACCESS_TOKEN|CHATGPT_BASE_URL)/i.test(key)) delete env[key];
     }
     Object.assign(env,route.env);
   }
   return env;
 }
-const routeFor = t => t.workbenchProvider ? ccSelection(ENGINE, t.workbenchProvider, fail) : null;
+const routeFor = t => {
+  const route = t.workbenchProvider ? ccSelection(ENGINE, t.workbenchProvider, fail) : null;
+  if (route?.chatgpt && t.model) {
+    const selected = route.models.find(m=>m.modelRef===t.model);
+    if (!selected) fail('MODEL_REF_UNKNOWN',400);
+    if (t.effort && !selected.efforts.includes(t.effort)) fail('MODEL_EFFORT_UNSUPPORTED',400);
+  }
+  return route;
+};
 const dispatch = (t, instruction, requestKey, displayText, materials = [], route = null) => {
   // Capture changes during this execution. Keep the prior sealed files
   // readable while a follow-up is running.
@@ -1995,7 +2010,8 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
   t.imageHarvestAfterMs = Date.now();
   const prompt = t.botMcp && !t.nativeSessionId ? t.botMcp.instructions + '\n\n' + instruction : instruction;
   const executionApproval = executionPolicy(t) && ['codex', 'codex-desktop'].includes(ENGINE) && t.accessMode !== 'open';
-  const phoneBot = (t.botMcp && t.accessMode !== 'open') || executionApproval;
+  // External ChatGPT login exists only on app-server, including full-access turns.
+  const phoneBot = (t.botMcp && t.accessMode !== 'open') || executionApproval || !!route?.chatgpt;
   const cwd = t.botMcp ? t.cwd ?? PROJECT_DIR : spawnCwd(t);
   const images = t.workbenchPolicy && materials.length ? nativeImages(ENGINE, materials) : [];
   const claudeInput = ENGINE === 'claude' && images.length > 0;
@@ -2040,6 +2056,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
       // created from Mac Agent discoverable in their originating workspace.
       ...(t.workbenchProvider ? { workbenchCLI:true } : {}),
       ...(route?.modelProvider ? { modelProvider:route.modelProvider } : {}),
+      ...(route?.chatgpt ? { chatgptPin:t.workbenchProvider, fullAccess:t.accessMode === 'open' } : {}),
       ...(executionApproval ? { executionCard: { module: mcpFilesEntry(), env: SPAWN_CTX.files.env(t.taskId) } } : {}),
       cwd, prompt, images, hookStates: botGlobalHookStates(), sessionId: t.nativeSessionId, model: t.model ?? (MODEL || cliConfiguredModel() || CODEX_DEFAULT_MODEL) }));
   }
@@ -2298,9 +2315,18 @@ const runSideQuestion = (t, q, previous, route = null) => {
   // Stream-capable engines call growLive/sealLive on the probe — give it a
   // throwaway message list so delta handling works without a real task row.
   const probe = { publicMessages: [] };
-  const child = spawn(bin.cmd, [...bin.pre, ...argv, ...(route?.args ?? [])], {
-    cwd: spawnCwd(t), env: turnEnv(t, route), stdio: ['ignore', 'pipe', 'pipe'],
+  const account = !!route?.chatgpt;
+  const child = spawn(account ? process.execPath : bin.cmd,
+    account ? [join(dirname(fileURLToPath(import.meta.url)), 'adapters', 'codex', 'bot-turn.mjs')] : [...bin.pre, ...argv, ...(route?.args ?? [])], {
+    cwd: spawnCwd(t), env: turnEnv(t, route), stdio: [account ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
+  if (account) {
+    child.stdin.on('error', () => {});
+    child.stdin.end(JSON.stringify({command:bin.cmd, argv:[...bin.pre,'app-server','--stdio', ...route.args,
+      ...(stub.effort ? ['-c','model_reasoning_effort='+JSON.stringify(stub.effort)] : [])],
+      workbenchCLI:true, chatgptPin:t.workbenchProvider, modelProvider:route.modelProvider,
+      sideQuestion:true, cwd:spawnCwd(t), prompt:instruction, model:stub.model}));
+  }
   liveQuestions.set(q.questionId, child);
   const chunks = [];
   let lastProgressFlush = 0;
@@ -3755,6 +3781,10 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
   if (method === 'GET' && rest[0] === 'identity') return identity();
   if (rest[0] === 'workbench') {
     if (query.get('engine') !== ENGINE || query.get('projectId') !== PROJECT_ID) fail('LOCAL_BINDING_MISMATCH', 409);
+    if (method === 'POST' && path === 'workbench/cc-account' && ENGINE === 'codex' && engine && sharedSessionsSupported) {
+      return ccAccount(body?.pin,body?.refresh === true,
+        route=>inspectAccount(resolved,turnEnv(null,route),route,body.pin),fail);
+    }
     if (method === 'GET' && path === 'workbench/capabilities') {
       return { providerTasksVersion:['claude','codex'].includes(ENGINE)?1:undefined,ccSwitch: ccCatalog(ENGINE), sharedSessions: sharedSessionsSupported, models: engine && sharedSessionsSupported ? modelCatalog() : [],
         policyModes: ['codex','claude'].includes(ENGINE) ? ['workspace','phone','open'] : [],

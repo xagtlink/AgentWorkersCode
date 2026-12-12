@@ -83,12 +83,10 @@ function claudeProfile(config) {
 
 // Read only the top-level scalars and selected provider table emitted by CC
 // Switch. Never pass arbitrary imported TOML (including MCP or hooks) to Codex.
-function codexProfile(config) {
-  const key = safeKey(config.auth?.OPENAI_API_KEY);
-  if (!key || key === 'PROXY_MANAGED' || typeof config.config !== 'string') return null;
+function codexSettings(toml) {
   const root = Object.create(null), sections = new Map();
   let section = root;
-  for (const raw of config.config.split(/\r?\n/)) {
+  for (const raw of toml.split(/\r?\n/)) {
     const line = raw.trim();
     if (line.startsWith('[')) {
       section = Object.create(null);
@@ -102,6 +100,58 @@ function codexProfile(config) {
       if (/^(?:auth|http_headers|env_http_headers|query_params|command|experimental_bearer_token)\s*=/.test(line))return null;
     }
   }
+  return {root,sections};
+}
+
+// Compare both the user and the workspace. Two people can share the same
+// ChatGPT workspace ID. Only the service authenticates the bearer token.
+function accountSnapshot(auth) {
+  if (!auth?.tokens || (auth.auth_mode && auth.auth_mode !== 'chatgpt')) return;
+  const {access_token:accessToken, account_id:chatgptAccountId} = auth.tokens;
+  if (!text(chatgptAccountId) || !text(accessToken) || accessToken.length > 65536) return;
+  try {
+    const parts = accessToken.split('.');
+    if (parts.length !== 3 || !parts[2]) return;
+    const claims = JSON.parse(Buffer.from(parts[1], 'base64url'));
+    const account = claims['https://api.openai.com/auth'];
+    if (claims.iss !== 'https://auth.openai.com' || !Number.isSafeInteger(claims.exp) ||
+        account?.chatgpt_account_id !== chatgptAccountId || !text(claims.sub)) return;
+    return {identity:hash([chatgptAccountId,claims.sub,account.chatgpt_user_id]),
+      expires:claims.exp, accessToken, chatgptAccountId};
+  } catch { return; }
+}
+
+function localAccount() {
+  try {
+    const file = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'auth.json');
+    return accountSnapshot(JSON.parse(readFileSync(file, 'utf8')));
+  } catch { return; }
+}
+
+// External login is scoped to one app-server process. Do not import a saved
+// endpoint, run login helpers, write auth.json or consume a refresh token.
+export const chatgptConfig = Object.freeze({
+  model_provider:'openai', cli_auth_credentials_store:'ephemeral',
+  openai_base_url:'https://chatgpt.com/backend-api/codex', chatgpt_base_url:'https://chatgpt.com/backend-api'
+});
+function codexAccount(config, root) {
+  const saved = accountSnapshot(config.auth);
+  if (!saved) return {reason:config.auth?.tokens ? 'invalidLogin' : 'loginRequired'};
+  const current = localAccount();
+  const selected = current?.identity === saved.identity && current.expires >= saved.expires ? current : saved;
+  const identity = saved.identity;
+  if (selected.expires <= Date.now()/1000 + 30) return {identity,reason:'loginExpired'};
+  const hasModel = validModel(root.model);
+  return {identity,reason:hasModel ? undefined : 'modelRequired',route:{
+    env:{}, modelProvider:'openai', chatgpt:selected,
+    args:Object.entries(chatgptConfig).flatMap(([key,value])=>['-c',key+'='+JSON.stringify(value)]),
+    models:hasModel ? [{modelRef:root.model, displayName:root.model, efforts:['low','medium','high','xhigh']}] : []
+  }};
+}
+
+function codexProfile(config, root, sections) {
+  const key = safeKey(config.auth?.OPENAI_API_KEY);
+  if (!key || key === 'PROXY_MANAGED') return null;
   const provider = sections.get(root.model_provider);
   if (!provider || provider.wire_api !== 'responses' || !validModel(root.model)) return null;
   const url = endpoint(provider.base_url);
@@ -117,6 +167,9 @@ function codexRoute(url,key,model) {
       efforts:['minimal','low','medium','high','xhigh']}] : undefined };
 }
 
+// Never store login material or write discovery results into the task ledger.
+// The catalog is scoped to this bridge and a single credential generation.
+const accounts = new Map(), inspecting = new Map();
 function providers(engine) {
   let db;
   try {
@@ -134,21 +187,72 @@ function providers(engine) {
     } catch { /* Older versions use is_current only. */ }
     let size=0;
     const result=rows.map(row => {
-      let route, proxied = false;
+      let route, login, proxied = false;
       try {
         const config = JSON.parse(row.settings_config);
         proxied = engine === 'claude' ? !!config.env?.ANTHROPIC_BASE_URL
           : !!(config.auth?.OPENAI_API_KEY || /base_url/i.test(config.config ?? ''));
-        route = engine === 'claude' ? claudeProfile(config) : codexProfile(config);
+        if (engine === 'claude') route = claudeProfile(config);
+        else {
+          const {root,sections} = codexSettings(typeof config.config === 'string' ? config.config : '');
+          if (!config.auth?.OPENAI_API_KEY && (!root.model_provider || root.model_provider === 'openai')
+              && !root.openai_base_url && !root.chatgpt_base_url && !sections.has('openai') && !proxied) {
+            login = codexAccount(config,root);
+            route = login.route;
+          } else route = codexProfile(config,root,sections);
+        }
       } catch { /* An invalid preset cannot become a runnable choice. */ }
-      if(route)size+=Buffer.byteLength(JSON.stringify(route.models));
       const ref = hash([engine,row.id]);
-      return { route, proxied, current: selected ? selected === row.id : !!row.is_current,
+      let models = route?.models ?? [];
+      // Credential rotation must not detach the same person from their sessions.
+      const generation = login ? hash([ref,'chatgpt',login.identity,models]) : revision([ref,row.settings_config]);
+      const snapshot = route?.chatgpt && revision([generation,route.chatgpt.accessToken]);
+      const details = snapshot && accounts.get(snapshot);
+      let unavailableReason = login?.reason;
+      let account;
+      if (details) {
+        const {models:available,...summary} = details;
+        account = {...summary, modelList:available !== undefined};
+        if (details.status === 'expired') {
+          models = [];
+          unavailableReason = 'loginExpired';
+        } else if (available !== undefined) {
+          models = available;
+          unavailableReason = models.length ? undefined : 'noModels';
+        }
+        route.models = models;
+      }
+      size+=Buffer.byteLength(JSON.stringify(models));
+      return { route, snapshot, proxied, current: selected ? selected === row.id : !!row.is_current,
         item:{ ref, name: /^[\p{L}\p{N} ._()（）·@+/-]{1,100}$/u.test(text(row.name)) ? text(row.name) : '未命名供应商',
-          revision:revision([ref,row.settings_config]), models:route?.models ?? [] } };
+          ...(login ? {kind:'chatgpt',canInspect:!!snapshot,account,unavailableReason} : {}),revision:generation,models } };
     });
     return size>96000 ? Object.assign([],{error:'CC_CATALOG_TOO_LARGE'}) : result;
   } catch { return Object.assign([],{error:'CC_CATALOG_UNAVAILABLE'}); } finally { db?.close(); }
+}
+
+export async function ccAccount(pin, force, inspect, fail) {
+  if (typeof pin?.ref !== 'string' || typeof pin?.revision !== 'string' ||
+      Object.keys(pin).some(k=>!['ref','revision'].includes(k))) fail('INVALID_PROVIDER',400);
+  const resolve = () => {
+    const entry = providers('codex').find(p=>p.item.ref===pin.ref);
+    if (!entry?.snapshot || entry.item.revision !== pin.revision) fail('CC_PROVIDER_CHANGED',409);
+    return entry;
+  };
+  const {snapshot,route,item} = resolve();
+  const age = Date.now() - (item.account?.checkedAt ?? 0);
+  if (!force && age >= 0 && age < (item.account?.status === 'available' ? 120000 : 20000)) return item;
+  if (!inspecting.has(snapshot)) {
+    if (inspecting.size >= 3) fail('CC_ACCOUNT_BUSY',429);
+    const work = inspect(route).then(info=>{
+      if (resolve().snapshot !== snapshot) fail('CC_PROVIDER_CHANGED',409);
+      if (accounts.size >= 64) accounts.delete(accounts.keys().next().value);
+      accounts.set(snapshot,{...info,checkedAt:Date.now()});
+      return resolve().item;
+    }).finally(()=>inspecting.delete(snapshot));
+    inspecting.set(snapshot,work);
+  }
+  return inspecting.get(snapshot);
 }
 
 function snapshot(engine) {
@@ -162,10 +266,22 @@ function snapshot(engine) {
   if(process.env.XAGT_CC_MODE==='direct' && selected?.route) {
     try{
       const file=cliSettingsPath(engine);
-      const live=engine==='claude' ? claudeProfile(JSON.parse(readConfig(file))) :
-        codexProfile({config:readConfig(file),auth:JSON.parse(readConfig(join(process.env.CODEX_HOME || join(homedir(),'.codex'),'auth.json')))});
-      if(!live || revision(live)!==revision(selected.route))error='CC_PROVIDER_CHANGED';
-      else verified=live;
+      if(selected.route.chatgpt){
+        const identity=localAccount()?.identity;
+        const {root,sections}=codexSettings(readConfig(file));
+        if(!identity || identity!==selected.route.chatgpt.identity || (root.model_provider && root.model_provider!=='openai') ||
+          root.openai_base_url || root.chatgpt_base_url || sections.has('openai'))error='CC_PROVIDER_CHANGED';
+      }else{
+        let live;
+        if(engine==='claude')live=claudeProfile(JSON.parse(readConfig(file)));
+        else{
+          const {root,sections}=codexSettings(readConfig(file));
+          const auth=JSON.parse(readConfig(join(process.env.CODEX_HOME || join(homedir(),'.codex'),'auth.json')));
+          live=codexProfile({auth},root,sections);
+        }
+        if(!live || revision(live)!==revision(selected.route))error='CC_PROVIDER_CHANGED';
+        else verified=live;
+      }
     }catch{error='CC_PROVIDER_CHANGED';}
   }
   return {verified, catalog:{ error, current:error?undefined:active?.name, proxied:selected?.proxied, revision:hash([active?.revision,modelSourceVersion(engine)]),
@@ -197,6 +313,7 @@ export function ccSelection(engine, pin, fail) {
   }
   if(process.env.XAGT_CC_MODE==='official'||process.env.XAGT_CC_FORCED==='1')fail('CC_POLICY_CONFLICT',409);
   const entry = providers(engine).find(e=>e.item.ref === pin.ref);
-  if (!entry?.route || entry.item.revision !== pin.revision) fail('CC_PROVIDER_CHANGED',409);
+  if (!entry?.route || entry.item.revision !== pin.revision || entry.item.account?.status === 'expired')
+    fail('CC_PROVIDER_CHANGED',409);
   return entry.route;
 }

@@ -1918,3 +1918,181 @@ test('CC Switch follow invalidates live models and refuses the previous alias sn
     assert.equal(readFileSync(file,'utf8'),JSON.stringify(config('B'))+'\n');
   } finally {db.close();h.close();}
 });
+
+function chatgptFixture(user, seconds = 3600) {
+  const claims = { iss:'https://auth.openai.com', sub:'fixture-user-'+user, exp:Math.floor(Date.now()/1000)+seconds,
+    'https://api.openai.com/auth':{chatgpt_account_id:'fixture-workspace',chatgpt_user_id:'user-'+user} };
+  const access_token = ['fixture',Buffer.from(JSON.stringify(claims)).toString('base64url'),'test-signature'].join('.');
+  return {config:'model="test-model"',auth:{auth_mode:'chatgpt',tokens:{
+    account_id:'fixture-workspace',access_token,refresh_token:'fixture-do-not-consume'}}};
+}
+
+test('CC Switch ChatGPT pins two users in one workspace and keeps credentials out of tasks',async()=>{
+  const h = await serve({CODEX_HOME:'',CODEX_API_KEY:'global',OPENAI_API_KEY:'global',OPENAI_BASE_URL:'https://other.invalid'},null,'codex');
+  const {db,caps,launch} = ccFixture(h,'codex');
+  const replace = (id,p)=>db.prepare('UPDATE providers SET settings_config=? WHERE id=?').run(JSON.stringify(p),id);
+  const pin = ({ref,revision})=>({ref,revision});
+  try {
+    const accountLog = join(h.state,'account-log'),botRpcLog = join(h.state,'account-rpc');
+    h.setConf({accountLog,botRpcLog,codex:true});
+    const file = join(h.home,'.codex','auth.json');
+    mkdirSync(dirname(file),{recursive:true});
+    const original = JSON.stringify(chatgptFixture('A').auth);
+    writeFileSync(file,original);
+    replace('A',chatgptFixture('A',-3600));
+    replace('B',chatgptFixture('B'));
+    const catalog = await caps();
+    const [a,b,blank] = catalog.ccSwitch.providers;
+    assert.equal(a.kind,'chatgpt');
+    assert.equal(a.models[0].modelRef,'test-model');
+    assert.equal(blank.unavailableReason,'loginRequired');
+    const launches = await Promise.all([launch(pin(a),'test-model'),launch(pin(b),'test-model')]);
+    for(const r of launches) {
+      assert.equal(r.status,200);
+      await h.quiescent(r.body.taskId);
+      assert.equal((await h.facts(r.body.taskId)).state,'SUCCEEDED');
+    }
+    const attempts = readFileSync(accountLog,'utf8').trim().split('\n').map(JSON.parse);
+    assert.deepEqual(attempts.map(a=>a.fixture).sort(),['A','B']);
+    assert.ok(attempts.every(a=>a.login && a.isolated));
+    // A cold-start retry is allowed before initialize, never after login.
+    const coldStartLog = join(h.state,'cold-start');
+    const first = await h.facts(launches[0].body.taskId);
+    h.setConf({accountLog,botRpcLog,codex:true,coldStartLog,sessionId:first.nativeSessionId});
+    const follow = await h.call('/local/v1/tasks/'+first.taskId+'/messages',{
+      ...pins(first),kind:'NATIVE_FOLLOW_UP',content:'again',requestKey:randomUUID()});
+    assert.equal(follow.status,200);
+    await h.quiescent(first.taskId);
+    assert.equal((await h.facts(first.taskId)).state,'SUCCEEDED');
+    assert.ok(existsSync(coldStartLog));
+    assert.equal(readFileSync(accountLog,'utf8').trim().split('\n').length,3);
+    const methods=readFileSync(botRpcLog,'utf8').trim().split('\n').map(line=>JSON.parse(line).method);
+    assert.equal(methods.filter(m=>m==='thread/resume').length,1);
+    assert.equal(methods.filter(m=>m==='turn/start').length,3);
+    assert.equal(readFileSync(file,'utf8'),original);
+    const report = JSON.stringify(catalog)+[botRpcLog,h.argvLog,join(h.state,'ledger.json')].map(f=>readFileSync(f,'utf8')).join('')+h.stderr();
+    assert.doesNotMatch(report,/fixture-workspace|fixture-user-|test-signature|fixture-do-not-consume|access_token|refresh_token/);
+    // Same workspace alone never authorizes a different user.
+    replace('B',chatgptFixture('B',-10));
+    assert.equal((await caps()).ccSwitch.providers[1].unavailableReason,'loginExpired');
+    assert.equal((await launch(pin(b),'test-model')).body.code,'CC_PROVIDER_CHANGED');
+    replace('B',chatgptFixture('B',7200));
+    assert.deepEqual(pin((await caps()).ccSwitch.providers[1]),pin(b));
+    replace('B',chatgptFixture('A'));
+    assert.equal((await launch(pin(b),'test-model')).body.code,'CC_PROVIDER_CHANGED');
+    const invalid = chatgptFixture('A');
+    invalid.auth.tokens.account_id = 'other';
+    replace('B',invalid);
+    assert.equal((await caps()).ccSwitch.providers[1].unavailableReason,'invalidLogin');
+    replace('B',{...chatgptFixture('B'),config:'openai_base_url="https://other.invalid"\nmodel="test-model"'});
+    assert.equal((await caps()).ccSwitch.providers[1].models.length,0);
+  } finally { db.close();h.close(); }
+});
+
+test('CC Switch refuses a global login, an endpoint override, wrong login mode or a failed refresh',async()=>{
+  const h = await serve({CODEX_HOME:''},null,'codex');
+  const {db,caps,launch} = ccFixture(h,'codex');
+  try {
+    db.prepare("UPDATE providers SET settings_config=? WHERE id='A'").run(JSON.stringify(chatgptFixture('A')));
+    const {ref,revision} = (await caps()).ccSwitch.providers[0];
+    for (const fault of ['globalLogin','wrongEndpoint','wrongMode','requestRefresh']) {
+      const botRpcLog=join(h.state,'rpc-'+fault),accountLog=join(h.state,'login-'+fault);
+      h.setConf({codex:true,botRpcLog,accountLog,[fault]:true});
+      const r=await launch({ref,revision},'test-model');
+      assert.equal(r.status,200);
+      await h.quiescent(r.body.taskId);
+      const facts=await h.facts(r.body.taskId);
+      assert.equal(facts.state,'FAILED',fault);
+      const messages = await h.call('/local/v1/tasks/'+r.body.taskId+'/messages');
+      assert.match(messages.body.items.find(m=>m.role==='assistant')?.text,/CC Switch/);
+      if (fault!=='requestRefresh') assert.equal(existsSync(botRpcLog),false);
+      if (fault==='globalLogin'||fault==='wrongEndpoint') assert.equal(existsSync(accountLog),false);
+    }
+  } finally { db.close();h.close(); }
+});
+
+test('Codex account picker reads per-user windows and paginated models, then enforces model and effort',async()=>{
+  const h=await serve({CODEX_HOME:''},null,'codex');
+  const {db,caps,launch}=ccFixture(h,'codex');
+  const accountLog=join(h.state,'accounts'),botRpcLog=join(h.state,'turns');
+  const request=(pin,refresh=false)=>h.call('/local/v1/workbench/cc-account?engine=codex&projectId=workspace',{pin,refresh});
+  try {
+    h.setConf({accountLog,botRpcLog,codex:true,quotaDelay:75});
+    for (const id of ['A','B']) db.prepare('UPDATE providers SET settings_config=? WHERE id=?').run(JSON.stringify(chatgptFixture(id)),id);
+    const [a,b,blank]=(await caps()).ccSwitch.providers.map(({ref,revision})=>({ref,revision}));
+    assert.equal((await request(blank)).body.code,'CC_PROVIDER_CHANGED');
+    assert.equal((await request({...a,revision:'stale'})).body.code,'CC_PROVIDER_CHANGED');
+    const [one,duplicate,two]=await Promise.all([request(a),request(a),request(b)]);
+    assert.equal(one.status,200);
+    assert.equal(one.body.account.plan,'plus');
+    assert.equal(duplicate.body.account.checkedAt,one.body.account.checkedAt);
+    assert.deepEqual(one.body.account.windows,[{remainingPct:78,minutes:300,resetsAt:1900000000},{remainingPct:39,minutes:10080}]);
+    assert.equal(two.body.account.windows[0].remainingPct,0);
+    assert.deepEqual(one.body.models.map(m=>m.modelRef),['only-A','second']);
+    assert.deepEqual(two.body.models[0].efforts,['medium','high']);
+    assert.equal(two.body.models[0].modelRef,'only-B');
+    assert.equal((await request(a)).body.account.checkedAt,one.body.account.checkedAt);
+    assert.equal(readFileSync(accountLog,'utf8').trim().split('\n').length,2);
+    assert.equal(existsSync(botRpcLog),false);
+    const after=await caps();
+    assert.equal(after.ccSwitch.providers[0].revision,a.revision);
+    assert.equal(after.ccSwitch.providers[0].models[0].imageInput,true);
+    assert.doesNotMatch(JSON.stringify(after)+one.text+two.text,/test-signature|private@|fixture-workspace|fixture-user|private-model|refresh_token/);
+    assert.equal((await launch(a,'only-B')).body.code,'MODEL_REF_UNKNOWN');
+    const bad=await h.call('/local/v1/provider-tasks',{projectId:'workspace',engineId:'codex',instruction:'try',requestKey:randomUUID(),
+      workbenchProvider:a,sharedSession:true,workbenchPolicy:true,accessMode:'workspace',model:'only-A',effort:'xhigh'});
+    assert.equal(bad.body.code,'MODEL_EFFORT_UNSUPPORTED');
+    const sent=await launch(a,'only-A');
+    assert.equal(sent.status,200);
+    await h.quiescent(sent.body.taskId);
+    assert.equal((await h.facts(sent.body.taskId)).state,'SUCCEEDED');
+    const start=readFileSync(botRpcLog,'utf8').trim().split('\n').map(JSON.parse).find(m=>m.method==='thread/start');
+    assert.equal(start.params.model,'only-A');
+    h.setConf({codex:true,noQuota:true});
+    const offline=(await request(a,true)).body;
+    assert.equal(offline.account.status,'unavailable');
+    assert.equal(offline.account.windows.length,0);
+    assert.equal(offline.models[0].modelRef,'only-A');
+    h.setConf({codex:true,noCatalog:true});
+    const fallback=(await request(a,true)).body;
+    assert.equal(fallback.account.modelList,false);
+    assert.equal(fallback.models[0].modelRef,'test-model');
+    h.setConf({codex:true,denied:true});
+    const denied=(await request(a,true)).body;
+    assert.equal(denied.account.status,'expired');
+    assert.equal(denied.models.length,0);
+    assert.equal((await launch(a,'test-model')).body.code,'CC_PROVIDER_CHANGED');
+    assert.equal((await caps()).ccSwitch.providers[1].account.windows[0].remainingPct,0);
+  } finally {db.close();h.close();}
+});
+
+test('an account switch during discovery rejects the late response and leaves the new account untouched',async()=>{
+  const h=await serve({CODEX_HOME:''},null,'codex');
+  const {db,caps}=ccFixture(h,'codex');
+  try {
+    const replace = value=>db.prepare("UPDATE providers SET settings_config=? WHERE id='A'").run(JSON.stringify(value));
+    const log=join(h.state,'discovery-log');
+    h.setConf({codex:true,quotaDelay:400,accountLog:log});
+    const first=chatgptFixture('A');
+    delete first.config;
+    replace(first);
+    const p=(await caps()).ccSwitch.providers[0];
+    assert.equal(p.canInspect,true);
+    assert.equal(p.models.length,0);
+    const request=entry=>h.call('/local/v1/workbench/cc-account?engine=codex&projectId=workspace',
+      {pin:{ref:entry.ref,revision:entry.revision}});
+    const racing=request(p);
+    await wait(()=>existsSync(log));
+    replace(chatgptFixture('B'));
+    assert.equal((await racing).body.code,'CC_PROVIDER_CHANGED');
+    const next=(await caps()).ccSwitch.providers[0];
+    assert.equal(next.account,undefined);
+    assert.notEqual(next.revision,p.revision);
+    assert.equal((await request(next)).body.models[0].modelRef,'only-B');
+    replace(first);
+    const updated=await request(p);
+    assert.equal(updated.body.models[0].modelRef,'only-A');
+    assert.equal(updated.body.unavailableReason,undefined);
+    assert.equal(updated.body.revision,p.revision);
+  }finally {db.close();h.close();}
+});

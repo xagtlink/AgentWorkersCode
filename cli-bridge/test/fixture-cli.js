@@ -49,6 +49,12 @@ const session = conf.sessionId || randomUUID();
 const sid = conf.noSession ? undefined : session;
 const emit = (row) => process.stdout.write(JSON.stringify(row) + '\n');
 if (argv.includes('app-server') && conf.codex) {
+  if (conf.coldStartLog && !existsSync(conf.coldStartLog)) {
+    writeFileSync(conf.coldStartLog, 'initialized');
+    console.error('failed to initialize sqlite state runtime');
+    process.exit(1);
+  }
+  let loggedIn = false, user;
   require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
     const m = JSON.parse(line);
     if (conf.botRpcLog && ['thread/start', 'thread/resume', 'turn/start'].includes(m.method)) {
@@ -58,13 +64,53 @@ if (argv.includes('app-server') && conf.codex) {
       return emit({ id:m.id, error:{message:'Session would be claimed by Codex Desktop'} });
     }
     if (m.method === 'initialize') return emit({ id: m.id, result: {} });
+    if (m.method === 'config/read') {
+      const config = {};
+      for (const arg of argv) {
+        const pair = arg.match(/^(model_provider|cli_auth_credentials_store|openai_base_url|chatgpt_base_url)="([^"]+)"$/);
+        if (pair) config[pair[1]] = pair[2];
+      }
+      if (conf.wrongEndpoint) config.openai_base_url = 'https://other.invalid';
+      return emit({id:m.id,result:{config}});
+    }
+    if (m.method === 'account/read') return emit({id:m.id,result:{account:
+      loggedIn || conf.globalLogin ? {type:'chatgpt',planType:'plus',email:'private@example.invalid'} : null}});
+    if (m.method === 'account/login/start') {
+      const {accessToken,chatgptAccountId,type} = m.params;
+      const claims = JSON.parse(Buffer.from(accessToken.split('.')[1],'base64url'));
+      const fixture = ['A','B'].find(label=>claims.sub==='fixture-user-'+label);
+      user = fixture;
+      const isolated = !Object.values(process.env).includes(accessToken) && !process.env.CODEX_API_KEY &&
+        !process.env.OPENAI_API_KEY && !process.env.OPENAI_BASE_URL && !process.env.XAGT_CC_API_KEY;
+      loggedIn = fixture && isolated && chatgptAccountId === 'fixture-workspace' && type === 'chatgptAuthTokens';
+      if (conf.accountLog) appendFileSync(conf.accountLog,JSON.stringify({fixture,isolated,login:!!loggedIn})+'\n');
+      return emit({id:m.id,result:{type:loggedIn && !conf.wrongMode ? type : 'apiKey'}});
+    }
+    if (m.method === 'account/rateLimits/read') {
+      if (conf.denied) return emit({id:m.id,error:{message:'HTTP 401'}});
+      if (conf.noQuota) return emit({id:m.id,error:{message:'offline'}});
+      const answer = {rateLimits:{limitId:'code-review',primary:{usedPercent:99}},
+        rateLimitsByLimitId:{codex:{primary:{usedPercent:user==='A'?22:100,windowDurationMins:300,resetsAt:1900000000},
+          secondary:{usedPercent:61,windowDurationMins:10080}}}};
+      return setTimeout(()=>emit({id:m.id,result:answer}),conf.quotaDelay ?? 0);
+    }
+    if (m.method === 'model/list') {
+      if (conf.noCatalog) return emit({id:m.id,error:{message:'unavailable'}});
+      const model = m.params.cursor ? 'second' : 'only-'+user;
+      const data = [{model,displayName:'Model '+model,inputModalities:['image'],
+        supportedReasoningEfforts:[{reasoningEffort:'medium'},{reasoningEffort:'high'}]},
+        {model:'private-model',hidden:true},{model:'invalid model'}];
+      return emit({id:m.id,result:{data,nextCursor:m.params.cursor ? null : 'next'}});
+    }
     if (['thread/start','thread/resume'].includes(m.method)) {
       return emit({ id: m.id, result: { thread: { id: m.params.threadId ?? sid },
         modelProvider: m.params.modelProvider, cwd: m.params.cwd, approvalPolicy: m.params.approvalPolicy, approvalsReviewer: m.params.approvalsReviewer,
-        sandbox: { type: m.params.sandbox === 'workspace-write' ? 'workspaceWrite' : 'unexpected' } } });
+        sandbox: { type: ({'workspace-write':'workspaceWrite','danger-full-access':'dangerFullAccess','read-only':'readOnly'})[m.params.sandbox] } } });
     }
     if (m.method === 'turn/start') {
       emit({ id: m.id, result: {} });
+      if (conf.requestRefresh) return emit({id:77,method:'account/chatgptAuthTokens/refresh',
+        params:{previousAccountId:'fixture-workspace',reason:'unauthorized'}});
       if (conf.botRpcLog) {
         const text = process.env.XAGT_BOT_TOKEN?.startsWith('xbot-') ? 'Bot tool available' : 'No Bot tool';
         emit({ method: 'item/completed', params: { threadId: sid, item: { id: 'answer', type: 'agentMessage', text } } });
