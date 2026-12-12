@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 let input = '';
 for await (const data of process.stdin) input += data;
 const { command, argv, prompt, images = [], sessionId, model, modelProvider, workbenchCLI, cwd, hookStates, executionCard } = JSON.parse(input);
-const server = spawn(command, argv, { cwd, stdio: ['pipe', 'pipe', 'inherit'] });
+const server = spawn(command, argv, { cwd, stdio: ['pipe', 'pipe', 'ignore'] });
 // The execution gets its own ordinary phone input card. Its CLI receives
 // neither a coordinator credential nor the worker's approval transport.
 let requestExecutionApproval;
@@ -27,7 +27,11 @@ function finish(error) {
   if (finished) return;
   finished = true;
   emit(error ? { type: 'turn.failed', error: { message: String(error) } } : { type: 'turn.completed' });
-  server.kill();
+  // Windows MCP children can retain inherited pipe handles after the server
+  // exits. Close our readers explicitly and give the server time to drain.
+  server.stdin.end();
+  server.stdout.destroy();
+  setTimeout(()=>server.kill(),1500).unref();
 }
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, () => server.kill(signal));
 server.on('error', error => finish(error.message));

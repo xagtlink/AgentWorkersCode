@@ -23,7 +23,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, readdirSync, lstatSync, realpathSync, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync, statSync, createReadStream } from 'node:fs';
 import { join, resolve, relative, isAbsolute, sep, dirname, basename } from 'node:path';
 import { hookPath, hookCommand, sessionHookCommand, quoteHookArg } from './adapters/hook-command.mjs';
-import { ccCatalog, ccSelection, cliSettingsPath, modelSourceVersion } from './adapters/cc-switch.mjs';
+import { scopeCatalog, ccCatalog, ccSelection, cliSettingsPath, modelSourceVersion } from './adapters/cc-switch.mjs';
 import { nativeImages } from './adapters/workbench-images.mjs';
 import { workbenchExtensions } from './adapters/workbench-extensions.mjs';
 import { readTurnReview } from './adapters/turn-review.mjs';
@@ -141,6 +141,8 @@ const modelCatalog = () => {
   try { const parsed = JSON.parse(process.env.CLI_BRIDGE_MODELS ?? '[]'); if (Array.isArray(parsed)) extra = parsed; } catch { /* malformed catalog ignored */ }
   for (const n of extra.filter(n => typeof n === 'string' && !entries.some(e => e.modelRef === n)))
     entries.push({ modelRef: n, displayName: n, imageInput: false });
+  if(ENGINE==='codex' && configured && !entries.some(m=>m.modelRef===configured))
+    entries.unshift({modelRef:configured,displayName:configured,efforts:['minimal','low','medium','high','xhigh']});
   if (MODEL && !entries.some(e => e.modelRef === MODEL))
     entries.unshift({ modelRef: MODEL, displayName: MODEL, imageInput: false });
   // The configured model leads when present; a configured model absent from
@@ -1625,6 +1627,7 @@ if (typeof ledger.filesKey !== 'string' || ledger.filesKey.length < 24) {
   ledger.filesKey = randomUUID() + randomUUID();
 }
 if (!ledger.files) ledger.files = {};
+scopeCatalog(ledger.filesKey);
 const FILES_KEY_FILE = join(STATE_DIR, 'files.key');
 try { writeFileSync(FILES_KEY_FILE, ledger.filesKey); } catch {}
 
@@ -1897,7 +1900,7 @@ const addMessage = (t, role, text, requestKey, status) => {
 // The bridge's own bearer must never reach the spawned CLI — children get the
 // user's normal environment minus worker credentials.
 const CHILD_ENV = { ...process.env };
-delete CHILD_ENV.WORKER_LOCAL_TOKEN;
+for(const k of Object.keys(CHILD_ENV))if(/^(?:WORKER_LOCAL_TOKEN|XAGT_CC_.*|CC_SWITCH_.*)$/i.test(k))delete CHILD_ENV[k];
 delete CHILD_ENV.AGENT_LINK_APPROVAL_REQUEST_KEY;
 delete CHILD_ENV.AGENT_LINK_APPROVAL_STORE_ID;
 delete CHILD_ENV.AGENT_LINK_APPROVAL_SESSION_TITLE;
@@ -1976,7 +1979,7 @@ function turnEnv(task, route) {
   const env = { ...childEnv(task) };
   if (route) {
     for (const key of Object.keys(env)) {
-      if (/^(ANTHROPIC_|OPENAI_|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST|XAGT_CC_API_KEY)/i.test(key)) delete env[key];
+      if (/^(ANTHROPIC_|OPENAI_|CLAUDE_CODE_(?:OAUTH|USE_|PROVIDER_|EFFORT)|AWS_BEARER_TOKEN_BEDROCK|XAGT_CC_API_KEY)/i.test(key)) delete env[key];
     }
     Object.assign(env,route.env);
   }
@@ -3753,7 +3756,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
   if (rest[0] === 'workbench') {
     if (query.get('engine') !== ENGINE || query.get('projectId') !== PROJECT_ID) fail('LOCAL_BINDING_MISMATCH', 409);
     if (method === 'GET' && path === 'workbench/capabilities') {
-      return { ccSwitch: ccCatalog(ENGINE), sharedSessions: sharedSessionsSupported, models: engine && sharedSessionsSupported ? modelCatalog() : [],
+      return { providerTasksVersion:['claude','codex'].includes(ENGINE)?1:undefined,ccSwitch: ccCatalog(ENGINE), sharedSessions: sharedSessionsSupported, models: engine && sharedSessionsSupported ? modelCatalog() : [],
         policyModes: ['codex','claude'].includes(ENGINE) ? ['workspace','phone','open'] : [],
         materials: !!engine && sharedSessionsSupported, extensions: ['codex','claude'].includes(ENGINE),
         collaboration: sharedSessionsSupported, controls: !!engine && sharedSessionsSupported, review: ['codex','claude'].includes(ENGINE), attention: true };
@@ -4246,7 +4249,9 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       const last = visible.at(-1);
       items.push(...visible.map(({ item, file }) => {
         const managed = item.taskId && ledger.tasks[item.taskId];
+        const pin = query.get('providerBindings')==='1' && shared && managed?.workbenchProvider;
         return { ...item, ...historyModelFacts(engine, item.id, file),
+          ...(pin ? {providerBinding:{ref:pin.ref,revision:pin.revision,model:managed.model,effort:managed.effort}} : {}),
           ...(managed ? { runState: workbenchRequests(managed, true).length ? 'WAITING_INPUT' : managed.state } : {}) };
       }));
       pages.push({ engine, ...(records.length > pageLimit && last ? {
@@ -4615,9 +4620,9 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       }
       return receipt(prior);
     }
-    const route = routeFor(body);
+    let route = routeFor(body);
     const catalog = route?.models ?? ((body.model !== undefined || body.effort !== undefined) ? modelCatalog() : []);
-    if (route && !body.model) fail('MODEL_REF_REQUIRED',400);
+    if (route?.models && !body.model) fail('MODEL_REF_REQUIRED',400);
     if (body.model !== undefined && !catalog.some(m => m.modelRef === body.model)) fail('MODEL_REF_UNKNOWN', 400);
     if (body.effort !== undefined && !catalog.some(m => m.modelRef === (body.model ?? MODEL) && (m.efforts ?? []).includes(body.effort))) fail('MODEL_EFFORT_UNSUPPORTED', 400);
     requireDesktopApp();
@@ -4625,6 +4630,10 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     // `agentlink-<id>`) takes the message by typed injection — the running
     // CLI owns the turn itself, so its writer lock is not a conflict.
     const resumeId = adoption?.from === ENGINE && !forkHandoff ? adoptId : null;
+    if(resumeId && !body.workbenchProvider){
+      const last=Object.values(ledger.tasks).reverse().find(t=>t.nativeSessionId===resumeId && t.workbenchProvider);
+      if(last && last.workbenchProvider.ref!=='follow')fail('CC_UNSUPPORTED',409);
+    }
     const tuiTarget = resumeId ? managedTui(resumeId) : null;
     if (tuiTarget && body.workbenchPolicy) fail('ACCESS_POLICY_REQUIRES_IDLE', 409);
     if (sharedSession && tuiTarget && (body.model !== undefined || body.effort !== undefined)) {
@@ -4708,6 +4717,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       baseline: [...inventory()].map(([p, v]) => ({ p, s: v.s, m: v.m })),
     };
     if (adoptId && !forkHandoff && ledger.workbenchHandoffs[adoptId]) fail('SESSION_HANDOFF_LOCKED', 409);
+    if(body.workbenchProvider)route=routeFor(body);
     ledger.tasks[t.taskId] = t;
     if (adoptId && body.accessMode) ledger.sessionModes[adoptId] = body.accessMode;
     ledger.requests[body.requestKey] = {

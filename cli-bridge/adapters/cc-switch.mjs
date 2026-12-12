@@ -1,9 +1,9 @@
 // CC Switch owns the global selection. Only the local CLI bridge may resolve a
 // provider reference. Never serialize a resolved profile into a task or response.
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, isAbsolute } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -13,14 +13,37 @@ const aliases = ['OPUS','SONNET','HAIKU','FABLE'];
 export const cliSettingsPath = engine => engine === 'claude'
   ? join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'settings.json')
   : join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'config.toml');
-const cc = name => join(homedir(), '.cc-switch', name);
+const cc = name => join(isAbsolute(process.env.CC_SWITCH_DIR || '') ? process.env.CC_SWITCH_DIR : join(homedir(), '.cc-switch'), name);
+let revisionKey=randomBytes(32);
+export function scopeCatalog(key) {
+  revisionKey=createHmac('sha256',key).update('cc-switch/catalog/1').digest();
+}
+const revision = data => createHmac('sha256',revisionKey).update(JSON.stringify(data)).digest('hex');
+function readConfig(file) {
+  if(statSync(file).size>1024*1024)throw Error('CC_CATALOG_UNAVAILABLE');
+  return readFileSync(file,'utf8').replace(/^\uFEFF/,'');
+}
+function safeKey(value) {
+  const v=text(value);
+  return v.length<=8192 && !/^(?:!|\$|PROXY_MANAGED)|[\r\n]/i.test(v) ? v : '';
+}
 function stamp(path) {
   try { const s = statSync(path); return [s.ino, s.size, s.mtimeMs, s.ctimeMs]; } catch { return null; }
 }
 export function modelSourceVersion(engine) {
   if (!['claude','codex'].includes(engine)) return '';
-  return hash([stamp(cliSettingsPath(engine)), stamp(cc('settings.json')),
-    engine === 'codex' && stamp(join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'auth.json'))]);
+  const fingerprint = (file, toml=false) => {
+    if (!stamp(file)) return null;
+    try {
+      const raw=readConfig(file);
+      // Codex records the workspace's trust level when starting a thread.
+      // That side effect is independent of the model and must not rotate it.
+      return revision(toml ? raw.split(/(?=^\[)/m).filter(section=>!/^\[projects\./.test(section)).join('').trim() : raw);
+    } catch {return 'unavailable';}
+  };
+  return hash([fingerprint(cliSettingsPath(engine),engine==='codex'),fingerprint(cc('settings.json')),
+    fingerprint(cc('live-state.json')),stamp(cc('cc-switch.db')),stamp(cc('cc-switch.db-wal')),
+    engine === 'codex' && fingerprint(join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'auth.json'))]);
 }
 
 function endpoint(raw) {
@@ -34,11 +57,12 @@ function endpoint(raw) {
 function claudeProfile(config) {
   const e = config.env ?? {};
   const url = endpoint(e.ANTHROPIC_BASE_URL);
-  const key = text(e.ANTHROPIC_API_KEY), token = text(e.ANTHROPIC_AUTH_TOKEN);
+  const key = safeKey(e.ANTHROPIC_API_KEY), token = safeKey(e.ANTHROPIC_AUTH_TOKEN);
+  if(config.apiKeyHelper || e.ANTHROPIC_CUSTOM_HEADERS || (key && token && key!==token))return null;
   if (!url || (!key && !token) || [key,token].includes('PROXY_MANAGED')) return null;
   // Ignore hooks, commands, executable paths and arbitrary env from imported presets.
   const env = { CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '1', ANTHROPIC_BASE_URL: url,
-    ANTHROPIC_API_KEY: key, ANTHROPIC_AUTH_TOKEN: token, ANTHROPIC_CUSTOM_HEADERS: text(e.ANTHROPIC_CUSTOM_HEADERS),
+    ANTHROPIC_API_KEY: key, ANTHROPIC_AUTH_TOKEN: token, ANTHROPIC_CUSTOM_HEADERS: '',
     CLAUDE_CODE_OAUTH_TOKEN: '', CLAUDE_CODE_EFFORT_LEVEL: '', ANTHROPIC_MODEL: '',
     CLAUDE_CODE_USE_BEDROCK: '', CLAUDE_CODE_USE_VERTEX: '', CLAUDE_CODE_USE_FOUNDRY: '' };
   const models = [];
@@ -60,7 +84,7 @@ function claudeProfile(config) {
 // Read only the top-level scalars and selected provider table emitted by CC
 // Switch. Never pass arbitrary imported TOML (including MCP or hooks) to Codex.
 function codexProfile(config) {
-  const key = text(config.auth?.OPENAI_API_KEY);
+  const key = safeKey(config.auth?.OPENAI_API_KEY);
   if (!key || key === 'PROXY_MANAGED' || typeof config.config !== 'string') return null;
   const root = Object.create(null), sections = new Map();
   let section = root;
@@ -69,35 +93,47 @@ function codexProfile(config) {
     if (line.startsWith('[')) {
       section = Object.create(null);
       const name = line.match(/^\[model_providers\.["']?([\w-]+)["']?\]\s*(?:#.*)?$/)?.[1];
+      if(name && sections.has(name))return null;
       if (name) sections.set(name, section);
     } else {
       const pair = line.match(/^([\w_]+)\s*=\s*(["'])([^"'\\]*)\2\s*(?:#.*)?$/);
+      if(pair && Object.hasOwn(section,pair[1]))return null;
       if (pair) section[pair[1]] = pair[3];
+      if (/^(?:auth|http_headers|env_http_headers|query_params|command|experimental_bearer_token)\s*=/.test(line))return null;
     }
   }
   const provider = sections.get(root.model_provider);
-  if (!provider || (provider.wire_api && provider.wire_api !== 'responses') || !validModel(root.model)) return null;
+  if (!provider || provider.wire_api !== 'responses' || !validModel(root.model)) return null;
   const url = endpoint(provider.base_url);
   if (!url) return null;
+  return codexRoute(url,key,root.model);
+}
+function codexRoute(url,key,model) {
   const name = 'xagt_cc_' + hash(url).slice(0,16);
   const entry = '{name="CC Switch",base_url=' + JSON.stringify(url) + ',wire_api="responses",env_key="XAGT_CC_API_KEY"}';
   return { env: { XAGT_CC_API_KEY: key }, modelProvider:name,
     args: ['-c','model_provider=' + JSON.stringify(name), '-c','model_providers.' + name + '=' + entry],
-    models: [{modelRef:root.model, displayName:root.model,
-      efforts:['minimal','low','medium','high','xhigh']}] };
+    models: model ? [{modelRef:model, displayName:model,
+      efforts:['minimal','low','medium','high','xhigh']}] : undefined };
 }
 
 function providers(engine) {
   let db;
   try {
+    if(!stamp(cc('cc-switch.db')))return [];
     db = new DatabaseSync(cc('cc-switch.db'), {readOnly:true});
-    const rows = db.prepare('SELECT id,name,is_current,settings_config FROM providers WHERE app_type=? ORDER BY name,id').all(engine);
+    db.exec('PRAGMA busy_timeout=150; PRAGMA query_only=ON');
+    const columns=db.prepare('PRAGMA table_info(providers)').all().map(c=>c.name);
+    if(!['id','name','is_current','settings_config','app_type'].every(k=>columns.includes(k)))throw Error();
+    const rows = db.prepare('SELECT id,substr(name,1,101) name,is_current,CASE WHEN length(CAST(settings_config AS blob))<=262144 THEN settings_config END settings_config FROM providers WHERE app_type=? ORDER BY name,id LIMIT 257').all(engine);
+    if(rows.length>256)return Object.assign([],{error:'CC_CATALOG_TOO_LARGE'});
     let selected;
     try {
-      const settings = JSON.parse(readFileSync(cc('settings.json'), 'utf8'));
+      const settings = JSON.parse(readConfig(cc('settings.json')));
       selected = settings[engine === 'claude' ? 'currentProviderClaude' : 'currentProviderCodex'];
     } catch { /* Older versions use is_current only. */ }
-    return rows.map(row => {
+    let size=0;
+    const result=rows.map(row => {
       let route, proxied = false;
       try {
         const config = JSON.parse(row.settings_config);
@@ -105,21 +141,39 @@ function providers(engine) {
           : !!(config.auth?.OPENAI_API_KEY || /base_url/i.test(config.config ?? ''));
         route = engine === 'claude' ? claudeProfile(config) : codexProfile(config);
       } catch { /* An invalid preset cannot become a runnable choice. */ }
+      if(route)size+=Buffer.byteLength(JSON.stringify(route.models));
       const ref = hash([engine,row.id]);
       return { route, proxied, current: selected ? selected === row.id : !!row.is_current,
-        item:{ ref, name: text(row.name).slice(0,100) || '未命名供应商',
-          revision:hash([ref,row.settings_config]), models:route?.models ?? [] } };
+        item:{ ref, name: /^[\p{L}\p{N} ._()（）·@+/-]{1,100}$/u.test(text(row.name)) ? text(row.name) : '未命名供应商',
+          revision:revision([ref,row.settings_config]), models:route?.models ?? [] } };
     });
-  } catch { return []; } finally { db?.close(); }
+    return size>96000 ? Object.assign([],{error:'CC_CATALOG_TOO_LARGE'}) : result;
+  } catch { return Object.assign([],{error:'CC_CATALOG_UNAVAILABLE'}); } finally { db?.close(); }
 }
 
-export function ccCatalog(engine) {
+function snapshot(engine) {
   if (!['claude','codex'].includes(engine)) return undefined;
   const entries = providers(engine);
   const selected = entries.find(e=>e.current);
   const active = selected?.item;
-  return { current:active?.name, proxied:selected?.proxied, revision:hash([active?.revision,modelSourceVersion(engine)]),
-    providers:entries.map(e=>e.item) };
+  // On Windows confirm that the device pointer and the effective CLI file agree
+  // before displaying a provider name or accepting a follow request.
+  let error=entries.error, verified;
+  if(process.env.XAGT_CC_MODE==='direct' && selected?.route) {
+    try{
+      const file=cliSettingsPath(engine);
+      const live=engine==='claude' ? claudeProfile(JSON.parse(readConfig(file))) :
+        codexProfile({config:readConfig(file),auth:JSON.parse(readConfig(join(process.env.CODEX_HOME || join(homedir(),'.codex'),'auth.json')))});
+      if(!live || revision(live)!==revision(selected.route))error='CC_PROVIDER_CHANGED';
+      else verified=live;
+    }catch{error='CC_PROVIDER_CHANGED';}
+  }
+  return {verified, catalog:{ error, current:error?undefined:active?.name, proxied:selected?.proxied, revision:hash([active?.revision,modelSourceVersion(engine)]),
+    providers:entries.map(e=>e.item) }};
+}
+
+export function ccCatalog(engine) {
+  return snapshot(engine)?.catalog;
 }
 
 export function ccSelection(engine, pin, fail) {
@@ -128,9 +182,20 @@ export function ccSelection(engine, pin, fail) {
     fail('INVALID_PROVIDER',400);
   }
   if (pin.ref === 'follow') {
-    if (pin.revision !== ccCatalog(engine).revision) fail('CC_PROVIDER_CHANGED',409);
+    const {catalog,verified}=snapshot(engine);
+    if (pin.revision !== catalog.revision) fail('CC_PROVIDER_CHANGED',409);
+    if (catalog.error && process.env.XAGT_CC_MODE!=='official') fail(catalog.error,409);
+    // Codex custom providers do not necessarily use the key in auth.json.
+    // Supply a per-turn provider only after verifying the active file and CC entry.
+    if(verified && engine==='codex')return {...verified,models:undefined};
+    if(process.env.XAGT_CC_MODE==='proxy'){
+      if(engine==='codex')return codexRoute(process.env.OPENAI_BASE_URL,process.env.OPENAI_API_KEY);
+      return {env:{CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST:'1',ANTHROPIC_BASE_URL:process.env.ANTHROPIC_BASE_URL,
+        ANTHROPIC_AUTH_TOKEN:process.env.ANTHROPIC_AUTH_TOKEN},args:[]};
+    }
     return null;
   }
+  if(process.env.XAGT_CC_MODE==='official'||process.env.XAGT_CC_FORCED==='1')fail('CC_POLICY_CONFLICT',409);
   const entry = providers(engine).find(e=>e.item.ref === pin.ref);
   if (!entry?.route || entry.item.revision !== pin.revision) fail('CC_PROVIDER_CHANGED',409);
   return entry.route;

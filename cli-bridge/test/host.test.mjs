@@ -1507,7 +1507,8 @@ test('claude-desktop registers a session meta the app can list', async () => {
 // A 'both' engine whose CLI is absent must not take the worker down: the
 // store side still serves (sessions/history), spawn attempts fail per-turn.
 test('opencode store-only degrade: dead bin keeps serve up, task fails honestly', async () => {
-  const h = await serve({ PATH: '' }, 'none', 'opencode');
+  // Windows also discovers the desktop binary outside PATH.
+  const h = await serve({ PATH: '', APPDATA:'', LOCALAPPDATA:'' }, 'none', 'opencode');
   try {
     const id = await h.call('/local/v1/identity');
     assert.equal(id.status, 200);
