@@ -162,7 +162,10 @@ function codexRoute(url,key,model) {
   const name = 'xagt_cc_' + hash(url).slice(0,16);
   const entry = '{name="CC Switch",base_url=' + JSON.stringify(url) + ',wire_api="responses",env_key="XAGT_CC_API_KEY"}';
   return { env: { XAGT_CC_API_KEY: key }, modelProvider:name,
-    args: ['-c','model_provider=' + JSON.stringify(name), '-c','model_providers.' + name + '=' + entry],
+    // The provider needs this variable in Codex itself, never in a tool.
+    // Override only our own key, preserving user shell exclusions and settings.
+    args: ['-c','model_provider=' + JSON.stringify(name), '-c','model_providers.' + name + '=' + entry,
+      '-c','shell_environment_policy.set.XAGT_CC_API_KEY=""'],
     models: model ? [{modelRef:model, displayName:model,
       efforts:['minimal','low','medium','high','xhigh']}] : undefined };
 }

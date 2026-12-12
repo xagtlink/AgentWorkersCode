@@ -1886,6 +1886,9 @@ for (const engine of ['claude','codex']) {
       assert.ok(sent.every(x=>!x.unsafe && (engine!=='claude'||x.managed)));
       assert.doesNotMatch(readFileSync(join(h.state,'ledger.json'),'utf8')+readFileSync(h.argvLog,'utf8'),/fixture-[AB]/);
       if(engine==='codex'){
+        const routed=h.argvLines().filter(args=>args.some(arg=>arg.includes('XAGT_CC_API_KEY')));
+        assert.equal(routed.length,2);
+        assert.ok(routed.every(args=>args.includes('shell_environment_policy.set.XAGT_CC_API_KEY=""')));
         const req=readFileSync(botRpcLog,'utf8').trim().split('\n').map(JSON.parse).filter(x=>x.method==='thread/start');
         assert.equal(new Set(req.map(x=>x.params.modelProvider)).size,2);
         assert.ok(req.every(x=>x.params.modelProvider.startsWith('xagt_cc_')));
