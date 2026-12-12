@@ -1268,25 +1268,29 @@ function inRegisteredProject(cwd) {
 /** CLI processes the USER started (desktop app or terminal) — these own live
  * sessions worth offering for adoption. Our own spawned headless turns are
  * filtered out: they carry -p / exec argv markers.
- * Windows: Win32_Process gives pid+argv but not the process cwd, so the live
- * badge only attaches when a dir flag (`-C`/`--cd`/`--cwd`/`--directory`)
- * appears in argv. Sessions whose CLIs omit dir flags still list, unbadged. */
-const winLiveCliProcesses = () => {
+ * Windows: match an explicit resume id first. The working directory is
+ * available only if the CLI received a directory argument. */
+const winLiveCliProcesses = (checkWriter = false) => {
   let rows;
   try {
     rows = JSON.parse(execFileSync('powershell', ['-NoProfile', '-NonInteractive',
-      '-Command', 'Get-CimInstance Win32_Process |'
+      '-Command', '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process -ErrorAction Stop |'
         + ' Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress'],
       { encoding: 'utf8', timeout: 8000 }));
-  } catch { return []; }
+  } catch {
+    if (checkWriter) fail('MODEL_OVERRIDE_REQUIRES_IDLE',409);
+    return [];
+  }
   const out = [];
   for (const p of Array.isArray(rows) ? rows : [rows]) {
     const name = String(p?.Name ?? ''), args = String(p?.CommandLine ?? '');
     const proc = LIVE_PROCS.find(e => e.exe.test(name));
     if (!proc) continue;
-    if (proc.exclude?.test(args)) continue;
-    const m = /(?:^|\s)(?:-C|--cd|--cwd|--directory)[=\s]+"?([^"\s]+)"?/.exec(args);
-    out.push({ pid: Number(p.ProcessId), engine: proc.engine, cwd: m?.[1] ?? '' });
+    const sessionId = /(?:^|\s)"?(?:--resume|--session-id|resume)"?[=\s]+"?([0-9a-f-]{16,64})"?(?=\s|$)/i.exec(args)?.[1];
+    if (proc.exclude?.test(args) && !(checkWriter && sessionId)) continue;
+    const m = /(?:^|\s)(?:-C|--cd|--cwd|--directory)[=\s]+(?:"([^"]+)"|(\S+))/.exec(args);
+    // Neither keep nor expose the command line. It can contain private prompts.
+    out.push({ pid: Number(p.ProcessId), engine: proc.engine, sessionId, cwd: m?.[1] ?? m?.[2] ?? '' });
   }
   return out;
 };
@@ -4664,6 +4668,12 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       const last=Object.values(ledger.tasks).reverse().find(t=>t.nativeSessionId===resumeId && t.workbenchProvider);
       if(last && last.workbenchProvider.ref!=='follow')fail('CC_UNSUPPORTED',409);
     }
+    // Badge scans are cached for eight seconds. A provider-bearing send
+    // must not rely on that snapshot when a terminal has just resumed.
+    if (resumeId && body.workbenchProvider && process.platform === 'win32' &&
+        claimFor(resumeId, adoption?.cwd, winLiveCliProcesses(true).filter(p=>p.engine===ENGINE))) {
+      fail('MODEL_OVERRIDE_REQUIRES_IDLE',409);
+    }
     const tuiTarget = resumeId ? managedTui(resumeId) : null;
     if (tuiTarget && body.workbenchPolicy) fail('ACCESS_POLICY_REQUIRES_IDLE', 409);
     if (sharedSession && tuiTarget && (body.model !== undefined || body.effort !== undefined)) {
@@ -4680,7 +4690,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         && (live.has(t.taskId) || t.quiescent !== true))
         // Codex CLI resume needs its own writer lock. The Desktop adapter
         // queues to the running desktop writer, so it can adopt an open thread.
-        || (!tuiTarget && ENGINE === 'codex'
+        || (!tuiTarget && ENGINE === 'codex' && !(body.workbenchProvider && process.platform === 'win32')
             && externalSessionOwner(adoptId, adoption?.cwd ?? null) !== null))) {
       fail('SHARED_SESSION_BUSY', 409);
     }
