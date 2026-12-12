@@ -456,7 +456,7 @@ async function init(config: any) {
     });
   }
   resourceFacts.macNative = { transport: 'HOST_IPC', tools: session.getActiveToolNames().filter((name: string) => name.startsWith('mac__')) };
-  send({ type: 'ready', nativeSessionId: session.sessionId, sessionFile: manager.getSessionFile(), model: session.model?.id, tools: session.getActiveToolNames(), envProbe: Object.fromEntries((config.probeEnv ?? []).map((k: string) => [k, process.env[k] !== undefined])), resources: resourceFacts });
+  send({ type: 'ready', nativeSessionId: session.sessionId, sessionFile: manager.getSessionFile(), model: session.model?.id, effort:session.thinkingLevel, tools: session.getActiveToolNames(), envProbe: Object.fromEntries((config.probeEnv ?? []).map((k: string) => [k, process.env[k] !== undefined])), resources: resourceFacts });
 }
 process.on('message', (command: any) => {
   void (async () => {

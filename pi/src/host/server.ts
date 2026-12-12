@@ -73,7 +73,7 @@ export class PiHost {
   // A slot belongs to a turn admitted by this host, including preparation and
   // the interval between dispatch and acknowledgement. Idle sessions and
   // persisted process-ownership evidence have separate lifetimes.
-  private readonly ccSwitch: ReturnType<typeof ccSwitchModels>;
+  private ccSwitch: ReturnType<typeof ccSwitchModels>;
   private readonly activeTasks = new Set<string>();
   private readonly transitionsInFlight = new Set<string>();
   private updateReservation?: { operationId: string; expiresAt: number };
@@ -103,7 +103,7 @@ export class PiHost {
     // otherwise be discovered only at the first task create.
     if (config.taskDeadlineMs !== undefined && (!Number.isSafeInteger(config.taskDeadlineMs) || config.taskDeadlineMs < TASK_DEADLINE_MIN_MS || config.taskDeadlineMs > TASK_DEADLINE_MAX_MS)) throw new Error('INVALID_TASK_DEADLINE_MS');
     this.executionProfile = executionProfile(config.executionProfile);
-    this.ccSwitch = ccSwitchModels(this.executionProfile);
+    this.ccSwitch = this.readCC();
     this.engineBinding = engineBinding(this.executionProfile);
     const existingStore = existsSync(join(resolve(config.state), 'ledger.sqlite'));
     this.store = new Store(resolve(config.state));
@@ -190,7 +190,23 @@ export class PiHost {
     // A QUEUED intent was never dispatched; re-evaluate admission so it dispatches exactly once.
     setImmediate(() => { if (!this.closed) this.admitQueue(); });
   }
-  identity() { return { schemaVersion: 'worker-local/1', storeId: this.store.identity.storeId, bootId: this.bootId, storeGuard: 'HEADER_V1' }; }
+  private readCC() {
+    return ccSwitchModels(this.executionProfile, process.env.WORKER_LOCAL_TOKEN || this.config.token);
+  }
+  private resolvedModel(task: Row) {
+    const binding=task.modelBinding;
+    if(!binding.upstreamId) return binding;
+    const entry=this.ccSwitch.entries.find(e=>e.name===binding.name && e.revision===binding.revision);
+    if(!entry) throw Error('MODEL_BINDING_CHANGED');
+    return {...binding, baseUrl:entry.baseUrl};
+  }
+  private publicBinding(task: Row) {
+    const b=task.modelBinding;
+    return {source:b.upstreamId?'cc-switch':b.funding ?? 'environment',providerName:b.providerName,
+      modelRef:b.name,configuredModel:b.upstreamId ?? b.name,effort:b.effort,actualModel:task.actualModel,actualEffort:task.actualEffort,
+      state:b.upstreamId && !this.modelBindingCurrent(task)?'unavailable':'bound'};
+  }
+  identity() { return { ...(this.config.desktopBuildTools ? {desktopVersion:1,source:process.env.SAGE_PI_MODEL_SOURCE} : {}),schemaVersion: 'worker-local/1', storeId: this.store.identity.storeId, bootId: this.bootId, storeGuard: 'HEADER_V1' }; }
   private executionAvailability() {
     if (this.config.childModule) return { available: true, availability: 'AVAILABLE', reasonCode: null };
     const entry = this.models()[0];
@@ -206,6 +222,7 @@ export class PiHost {
   }
   private assertModelReferences(task: Row) {
     if (this.config.childModule) return;
+    if (task.modelBinding.upstreamId && !this.modelBindingCurrent(task)) throw Error('MODEL_BINDING_CHANGED');
     if (!this.modelSecret(task.modelBinding)) throw new Error('MODEL_AUTH_UNAVAILABLE');
     if (task.modelBinding.headerEnvKeys.some((key: string) => !process.env[key])) throw new Error('MODEL_HEADER_UNCONFIGURED');
   }
@@ -242,13 +259,19 @@ export class PiHost {
     const entry = name === undefined ? this.models()[0] : this.models().find(e => e.name === name);
     if (!entry) throw new Error('MODEL_REF_UNKNOWN');
     const funding = process.env.SAGE_PI_MODEL_SOURCE;
-    return { ...(funding === 'member' || funding === 'custom' ? { funding } : {}), name: entry.name, ...(entry.upstreamId ? {upstreamId:entry.upstreamId} : {}), baseUrl: entry.baseUrl, apiKeyEnv: entry.apiKeyEnv, headerEnvKeys: entry.headerEnvKeys,
+    return { name: entry.name, ...(entry.upstreamId ?
+        {upstreamId:entry.upstreamId,providerName:entry.providerName,revision:entry.revision} :
+        {baseUrl: entry.baseUrl,...(funding ? {funding} : {})}), apiKeyEnv: entry.apiKeyEnv, headerEnvKeys: entry.headerEnvKeys,
       api: entry.api, contextWindow: entry.contextWindow, maxTokens: entry.maxTokens,
       parameterQualification: 'OPERATOR_CONFIGURED_COMPATIBILITY_ASSUMPTIONS' };
   }
   /** The task binding still resolves against the current catalog — a renamed
    *  or re-pointed catalog entry invalidates resume/reopen paths. */
   private modelBindingCurrent(task: Row): boolean {
+    if (task.modelBinding.upstreamId) {
+      this.ccSwitch=this.readCC();
+      return this.ccSwitch.entries.some(e=>e.name===task.modelBinding.name && e.revision===task.modelBinding.revision);
+    }
     const entry = this.models().find(e => e.name === task.modelBinding.name);
     return entry !== undefined && (!task.modelBinding.funding || task.modelBinding.funding === process.env.SAGE_PI_MODEL_SOURCE)
       && entry.baseUrl === task.modelBinding.baseUrl
@@ -330,11 +353,14 @@ export class PiHost {
     return preset;
   }
   preflight(body: Row) {
+    this.ccSwitch=this.readCC();
     exact(body, ['projectId', 'engineId', 'policyPresetId']); if (body.engineId !== ENGINE_ID) throw new Error('ENGINE_NOT_REGISTERED'); const p = this.project(body.projectId);
     const policyPreset = this.policyPreset(body.policyPresetId);
     const result = { projectId: p.projectId, engineId: ENGINE_ID, engineVersion: PI_VERSION, executableDigest: this.engineBinding.digest, engineBindingDigest: this.engineBinding.digest, engineProvenanceKind: this.engineBinding.provenance.kind, profileId: this.profileId, executionProfile: this.executionProfile, profileHome: null, loadsUserExtensions: false, headRevision: p.headRevision, hasUncommittedChanges: p.hasUncommittedChanges, workingCopyPolicy: 'COMMITTED_BASE_ONLY', executionModes: ['WORKSPACE_TASK', 'CONTEXT_ONLY'], policyPreset,
-      models: this.models().map(m => ({ modelRef: m.name, displayName: m.displayName, imageInput: false, ...(m.efforts ? { efforts: m.efforts } : {}), ...(m.contexts?.length ? { contexts: m.contexts } : {}) })) };
-    return { ...result, optionsRevision: digest(result) };
+      ccSwitch:this.ccSwitch.status,
+      models: this.models().map(m => ({ ...(m.upstreamId ? {source:'cc-switch',providerName:m.providerName,providerRef:m.providerRef,upstreamId:m.upstreamId}
+        : {source:process.env.SAGE_PI_MODEL_SOURCE ?? 'environment'}), modelRef: m.name, displayName: m.displayName, imageInput: false, ...(m.efforts ? { efforts: m.efforts } : {}), ...(m.contexts?.length ? { contexts: m.contexts } : {}) })) };
+    return { ...result, optionsRevision: digest([result,this.ccSwitch.entries.map(e=>e.revision)]) };
   }
   detail(task: Row) {
     const live = this.live.get(task.taskId); const connected = !!live && !task.intakeClosed && !live.stopping && live.child.connected;
@@ -421,7 +447,14 @@ export class PiHost {
     if (this.closed) throw new Error('LOCAL_HOST_CLOSED');
     if (typeof body.instruction !== 'string' || !body.instruction.trim() || Buffer.byteLength(body.instruction) > 16384) throw new Error('INVALID_INSTRUCTION');
     const checked = this.preflight({ projectId: body.projectId, engineId: body.engineId, policyPresetId: body.policyPresetId }); if (checked.optionsRevision !== body.optionsRevision) throw new Error('PREFLIGHT_CHANGED');
-    const availability = this.executionAvailability(); if (!availability.available) throw new Error(availability.reasonCode!);
+    if (body.model !== undefined && typeof body.model !== 'string') throw Error('MODEL_REF_UNKNOWN');
+    const model = this.modelBinding(body.model);
+    if(model.upstreamId) {
+      if(!this.modelSecret(model)) throw Error('MODEL_AUTH_UNAVAILABLE');
+    } else {
+      const availability=this.executionAvailability();
+      if(!availability.available) throw Error(availability.reasonCode!);
+    }
     const budget = this.validateBudget(body.budget);
     const deadlineMs = this.validateDeadlineMs(body.deadlineMs);
     const writeScope = this.validateWriteScope(body.writeScope);
@@ -429,7 +462,6 @@ export class PiHost {
     const mcpServers = this.validateMcpServers(body.mcpServers);
     const skills = this.validateDeclaredDirs(body.skills, 'skill');
     const extensions = this.validateDeclaredDirs(body.extensions, 'extension');
-    const model = this.modelBinding(typeof body.model === 'string' ? body.model : undefined);
     if (body.effort !== undefined) {
       const entry = this.models().find(e => e.name === model.name);
       if (!entry?.efforts?.includes(body.effort)) throw new Error('MODEL_EFFORT_UNSUPPORTED');
@@ -440,7 +472,7 @@ export class PiHost {
       if (!entry?.contexts?.includes(body.context)) throw new Error('MODEL_CONTEXT_UNSUPPORTED');
       model.contextWindow = body.context;
     }
-    if (!/^https?:\/\//.test(model.baseUrl)) throw new Error('MODEL_BASE_URL_REQUIRED');
+    if (!/^https?:\/\//.test(this.resolvedModel({modelBinding:model}).baseUrl)) throw new Error('MODEL_BASE_URL_REQUIRED');
     this.admitQueue();
     const taskId = 'native-' + randomUUID(); const queued = this.activeTasks.size >= this.maxActive();
     const effectiveDeadlineMs = deadlineMs ?? this.taskDeadlineMs();
@@ -675,10 +707,11 @@ export class PiHost {
         await this.prepareGit(taskId, task.workspace, ['checkout', '--detach', task.baseCommit]);
       }
       task = this.store.task(taskId); if (task.intakeClosed) return;
-      this.assertModelReferences(task);
       this.prepareResources(taskId);
       const environment: NodeJS.ProcessEnv = {};
       for (const key of ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', 'PI_DEBUG_HTTP']) if (process.env[key]) environment[key] = process.env[key];
+      this.assertModelReferences(task);
+      const launchBinding=this.resolvedModel(task);
       const credential = this.modelSecret(task.modelBinding);
       if (credential) environment[task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY'] = credential;
       for (const key of task.modelBinding.headerEnvKeys ?? []) { const raw = process.env[key]; if (raw !== undefined) environment[key] = taskLlmHeaderValue(key, raw, taskId); }
@@ -734,7 +767,7 @@ export class PiHost {
       }
       const macCapabilities = task.macToolBinding ? await this.config.macTools!.capabilities(task.macToolBinding) : [];
       if (this.closed || live.stopping || this.store.task(taskId).intakeClosed) return;
-      child.send({ type: 'init', workspaceCommands, toolchains, executionMode: task.executionMode ?? 'WORKSPACE_TASK', cloudDevOperation: task.cloudDevOperation, surfaceTools:this.supportsSurfaces(task), macCapabilities, executionProfile: this.executionProfile, workspace: task.workspace, sessionDir: task.sessionDir, model: task.modelBinding, catalog: this.models().filter(e => task.modelBinding.upstreamId ? e.name === task.modelBinding.name : !e.upstreamId).map(e => ({ name: e.name, upstreamId:e.upstreamId, baseUrl: e.baseUrl, apiKeyEnv: e.apiKeyEnv, headerEnvKeys: e.headerEnvKeys, api: e.api, contextWindow: e.contextWindow, maxTokens: e.maxTokens, ...(Array.isArray(e.efforts) ? { efforts: e.efforts } : {}), ...(e.contexts?.length ? { contexts: e.contexts } : {}) })), sessionFile: task.launchState === 'RESTORING' ? task.nativeSessionFile : undefined, probeEnv: task.environment?.envAllowlist ?? [], toolAllowlist: task.toolAllowlist,
+      child.send({ type: 'init', workspaceCommands, toolchains, executionMode: task.executionMode ?? 'WORKSPACE_TASK', cloudDevOperation: task.cloudDevOperation, surfaceTools:this.supportsSurfaces(task), macCapabilities, executionProfile: this.executionProfile, workspace: task.workspace, sessionDir: task.sessionDir, model: launchBinding, catalog: (launchBinding.upstreamId ? [launchBinding] : this.models().filter(e=>!e.upstreamId)).map(e => ({ name: e.name, upstreamId:e.upstreamId, baseUrl: e.baseUrl, apiKeyEnv: e.apiKeyEnv, headerEnvKeys: e.headerEnvKeys, api: e.api, contextWindow: e.contextWindow, maxTokens: e.maxTokens, ...(Array.isArray(e.efforts) ? { efforts: e.efforts } : {}), ...(e.contexts?.length ? { contexts: e.contexts } : {}) })), sessionFile: task.launchState === 'RESTORING' ? task.nativeSessionFile : undefined, probeEnv: task.environment?.envAllowlist ?? [], toolAllowlist: task.toolAllowlist,
         checkBudget: !!task.budget, checkWriteScope: !!task.writeScope,
         mcpServers: (task.mcpServers ?? []).map((s: Row) => ({ id: s.id, config: { command: s.command, args: s.args, env: s.env, exposure: 'direct', timeout: 30 } })),
         extensions: (task.declaredExtensions ?? []).map((e: Row) => ({ name: e.name })) });
@@ -916,9 +949,10 @@ export class PiHost {
     this.guard(task,body);this.assertUnsealed(task);
     if(task.state!=='RUNNING'||task.intakeClosed||!this.live.get(task.taskId)?.child.connected||this.transitionsInFlight.has(task.taskId))throw Error('NATIVE_NOT_RUNNING');
     if(typeof body.content!=='string'||!body.content.trim()||Buffer.byteLength(body.content)>16384)throw Error('INVALID_NATIVE_CONTENT');
+    if(task.modelBinding.upstreamId) this.assertModelReferences(task);
     if(this.queuedTurns(task.taskId).length>=16)throw Error('TURN_QUEUE_FULL');
     return this.store.transaction(()=>{
-      const op=this.store.accept(body.requestKey,task.taskId,body,{kind:'QUEUED_FOLLOW_UP',state:'QUEUED',ownerEpoch:task.ownerEpoch});
+      const op=this.store.accept(body.requestKey,task.taskId,body,{kind:'QUEUED_FOLLOW_UP',binding:task.modelBinding.revision,state:'QUEUED',ownerEpoch:task.ownerEpoch});
       this.store.event(task,'TURN_QUEUED',{requestKey:op.requestKey});
       return op;
     });
@@ -943,7 +977,13 @@ export class PiHost {
           if(next.request.generation!==task.generation||next.request.nativeSessionId!==task.nativeSessionId||next.ownerEpoch!==task.ownerEpoch)throw Error('QUEUE_TARGET_CHANGED');
           this.interact(taskId,{...next.request,kind:'NATIVE_FOLLOW_UP',targetCommandId:command,nativeTurnId:task.nativeTurnId},'',next);
           return;
-        }catch{this.cancelQueuedTurns(task,'QUEUE_DISPATCH_REJECTED');}
+        }catch(error){
+          if(error instanceof Error && error.message==='MODEL_BINDING_CHANGED'){
+            task.heldTurns=this.queuedTurns(taskId).map(op=>({requestKey:op.requestKey,text:publicText(op.request.content)}));
+            this.store.save(task);
+          }
+          this.cancelQueuedTurns(task,'QUEUE_DISPATCH_REJECTED');
+        }
       }
     }else this.cancelQueuedTurns(task,'TURN_INTERRUPTED');
     if (!this.transitionsInFlight.has(taskId)) this.releaseSlot(taskId);
@@ -958,7 +998,7 @@ export class PiHost {
         live.ready = true;
         if (task.reopenFrom && task.reopenFrom.nativeSessionId !== event.nativeSessionId) { this.failLaunch(taskId, 'NATIVE_SESSION_IDENTITY_CHANGED'); return; }
         if (event.model && event.model !== (task.modelBinding.upstreamId ?? task.modelBinding.name)) { this.failLaunch(taskId, 'MODEL_BINDING_MISMATCH'); return; }
-        task.nativeSessionId = event.nativeSessionId; task.nativeSessionFile = event.sessionFile; task.activeTools = event.tools; if (event.envProbe) task.envProbe = event.envProbe; if (event.model) task.actualModel = event.model; task.modelBindingDigest = digest(task.modelBinding);
+        task.nativeSessionId = event.nativeSessionId; task.nativeSessionFile = event.sessionFile; task.activeTools = event.tools; if (event.envProbe) task.envProbe = event.envProbe; if (event.model) task.actualModel = event.model; if(event.effort) task.actualEffort=event.effort; task.modelBindingDigest = digest(task.modelBinding);
         this.store.save(task);
         if (task.executionMode === 'CONTEXT_ONLY' && (!Array.isArray(event.tools) || event.tools.length !== 0)) {
           this.update(taskId, t => { this.state(t, 'FAILED'); t.reasonCode = 'CONTEXT_ONLY_TOOLS_EXPOSED'; });
@@ -969,7 +1009,7 @@ export class PiHost {
       // First observed turn start is a real run fact even when dispatch was
       // bypassed (steer/follow-up sent straight to a live child); ??= keeps
       // the earliest recorded fact.
-      case 'started': task.runStartedAt ??= now(); if (!['PAUSED', 'PAUSE_REQUESTED'].includes(task.state)) this.state(task, 'RUNNING'); if (event.model) task.actualModel = event.model; break;
+      case 'started': task.runStartedAt ??= now(); if (!['PAUSED', 'PAUSE_REQUESTED'].includes(task.state)) this.state(task, 'RUNNING'); if (event.model) task.actualModel = event.model; if(event.effort) task.actualEffort=event.effort; break;
       case 'assistant': {
         live.preview = undefined;
         const text = publicText(event.text ?? ''); if (text) { task.output = (task.output + text + '\n').slice(-262144); task.publicMessages.push({ role: 'assistant', text, commandId: task.currentCommandId, nativeTurnId: task.nativeTurnId, occurredAt: now() }); }
@@ -1133,6 +1173,10 @@ export class PiHost {
     const task = this.store.task(taskId); this.guard(task, body); this.assertUnsealed(task); const live = this.live.get(taskId);
     if (this.transitionsInFlight.has(taskId) || (live && this.settlingReviews.has(live))) throw new Error('LOCAL_TASK_BUSY');
     if (task.state === 'BUDGET_EXCEEDED') throw new Error('BUDGET_EXCEEDED');
+    if(body.kind==='NATIVE_FOLLOW_UP' && task.modelBinding.upstreamId){
+      if(queued && queued.binding!==task.modelBinding.revision) throw Error('MODEL_BINDING_CHANGED');
+      this.assertModelReferences(task);
+    }
     if ((!live || !live.child.connected || live.stopping) && body.kind === 'NATIVE_FOLLOW_UP') {
       let reopenAttach: Row | null = null;
       if (body.materials !== undefined) reopenAttach = this.materials.attach(task, body.materials, this.taskCreateKey(taskId));
@@ -1200,7 +1244,7 @@ export class PiHost {
   private reopenCompleted(task: Row, body: Row, attached: Row | null = null, reviewContext = '') {
     if (!this.canReopen(task)) throw new Error('COMPLETED_SESSION_REQUIRED');
     this.assertSlotAvailable(task.taskId);
-    if (!process.env.MODEL_API_KEY) throw new Error('MODEL_AUTH_UNAVAILABLE');
+    if (!task.modelBinding.upstreamId && !process.env.MODEL_API_KEY) throw new Error('MODEL_AUTH_UNAVAILABLE');
     this.assertModelReferences(task);
     if (task.engineBindingDigest !== this.engineBinding.digest || engineBinding(this.executionProfile).digest !== this.engineBinding.digest) throw new Error('ENGINE_BINDING_CHANGED');
     if (!this.modelBindingCurrent(task) || digest(task.modelBinding) !== task.completedSessionSeal.modelBindingDigest) throw new Error('MODEL_BINDING_CHANGED');
@@ -1474,7 +1518,7 @@ export class PiHost {
   private resumeRelaunch(taskId: string, body: Row, task: Row) {
     const manifest = task.checkpointManifest;
     if (!this.config.childModule) {
-      if (!process.env.MODEL_API_KEY) throw new Error('MODEL_AUTH_UNAVAILABLE');
+      if (!task.modelBinding.upstreamId && !process.env.MODEL_API_KEY) throw new Error('MODEL_AUTH_UNAVAILABLE');
       this.assertModelReferences(task);
       if (!this.modelBindingCurrent(task)) throw new Error('MODEL_BINDING_CHANGED');
     }
@@ -1503,7 +1547,7 @@ export class PiHost {
     if (!task.nativeSessionFile) throw new Error('NATIVE_SESSION_UNAVAILABLE');
     try { realpathSync(task.nativeSessionFile); } catch { throw new Error('NATIVE_SESSION_UNAVAILABLE'); }
     if (!this.config.childModule) {
-      if (!process.env.MODEL_API_KEY) throw new Error('MODEL_AUTH_UNAVAILABLE');
+      if (!task.modelBinding.upstreamId && !process.env.MODEL_API_KEY) throw new Error('MODEL_AUTH_UNAVAILABLE');
       this.assertModelReferences(task);
       if (!this.modelBindingCurrent(task)) throw new Error('MODEL_BINDING_CHANGED');
     }
@@ -1826,6 +1870,8 @@ export class PiHost {
       mkdirSync(aux.sessionDir, { recursive: true });
       const environment: NodeJS.ProcessEnv = {};
       for (const key of ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'TEMP', 'TMP', 'HOME', 'USERPROFILE']) if (process.env[key]) environment[key] = process.env[key];
+      this.assertModelReferences(task);
+      const launchBinding=this.resolvedModel(task);
       const credential = this.modelSecret(task.modelBinding);
       if (credential) environment[task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY'] = credential;
       for (const key of task.modelBinding.headerEnvKeys ?? []) { const raw = process.env[key]; if (raw !== undefined) environment[key] = taskLlmHeaderValue(key, raw, 'aux-' + auxSessionId); }
@@ -1852,7 +1898,7 @@ export class PiHost {
         if (a && a.state === 'RUNNING' && !live.stopping) void this.finishAux(taskId, auxSessionId, 'FAILED', 'AUX_PROCESS_EXITED_UNCONFIRMED', live);
         else this.auxLive.delete(auxSessionId);
       });
-      child.send({ type: 'init', executionProfile: this.executionProfile, workspace: aux.workspace, sessionDir: aux.sessionDir, model: task.modelBinding, probeEnv: task.environment?.envAllowlist ?? [], checkBudget: !!aux.budget, checkWriteScope: true, mcpServers: [], extensions: [] });
+      child.send({ type: 'init', executionProfile: this.executionProfile, workspace: aux.workspace, sessionDir: aux.sessionDir, model: launchBinding, probeEnv: task.environment?.envAllowlist ?? [], checkBudget: !!aux.budget, checkWriteScope: true, mcpServers: [], extensions: [] });
     } catch { void this.finishAux(taskId, auxSessionId, 'FAILED', 'LOCAL_LAUNCH_FAILED', this.auxLive.get(auxSessionId)); }
   }
   private auxEvent(taskId: string, auxSessionId: string, live: AuxLive, event: Row) {
@@ -2006,7 +2052,7 @@ export class PiHost {
   }
   private transitionModelGate(task: Row) {
     if (!this.config.childModule) {
-      if (!process.env.MODEL_API_KEY) throw new Error('MODEL_AUTH_UNAVAILABLE');
+      if (!task.modelBinding.upstreamId && !process.env.MODEL_API_KEY) throw new Error('MODEL_AUTH_UNAVAILABLE');
       this.assertModelReferences(task);
       if (!this.modelBindingCurrent(task)) throw new Error('MODEL_BINDING_CHANGED');
     }
@@ -2282,6 +2328,8 @@ export class PiHost {
       mkdirSync(child.sessionDir, { recursive: true });
       const environment: NodeJS.ProcessEnv = {};
       for (const key of ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)', 'TEMP', 'TMP', 'HOME', 'USERPROFILE']) if (process.env[key]) environment[key] = process.env[key];
+      this.assertModelReferences(task);
+      const launchBinding=this.resolvedModel(task);
       const credential = this.modelSecret(task.modelBinding);
       if (credential) environment[task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY'] = credential;
       for (const key of task.modelBinding.headerEnvKeys ?? []) { const raw = process.env[key]; if (raw !== undefined) environment[key] = taskLlmHeaderValue(key, raw, 'collab-' + collabId + '-' + childId); }
@@ -2308,7 +2356,7 @@ export class PiHost {
         if (c && c.state === 'RUNNING' && !live.stopping) void this.finishCollabChild(taskId, collabId, childId, 'FAILED', 'COLLAB_PROCESS_EXITED_UNCONFIRMED', live);
         else this.collabLive.delete(collabId + '/' + childId);
       });
-      proc.send({ type: 'init', executionProfile: this.executionProfile, workspace: child.workspace, sessionDir: child.sessionDir, model: task.modelBinding, probeEnv: task.environment?.envAllowlist ?? [], checkBudget: !!child.budget, checkWriteScope: true, mcpServers: [], extensions: [] });
+      proc.send({ type: 'init', executionProfile: this.executionProfile, workspace: child.workspace, sessionDir: child.sessionDir, model: launchBinding, probeEnv: task.environment?.envAllowlist ?? [], checkBudget: !!child.budget, checkWriteScope: true, mcpServers: [], extensions: [] });
     } catch (error) { const reason = error instanceof Error && /^[A-Z][A-Z0-9_]+$/.test(error.message) ? error.message : 'LOCAL_LAUNCH_FAILED'; void this.finishCollabChild(taskId, collabId, childId, 'FAILED', reason, this.collabLive.get(collabId + '/' + childId)); }
   }
   private collabEvent(taskId: string, collabId: string, childId: string, live: CollabLive, event: Row) {
@@ -3226,6 +3274,13 @@ export class PiHost {
         send(200, this.reserveUpdate(url.pathname.endsWith('/release'), body));
         return;
       }
+      if(method==='POST' && url.pathname==='/local/v1/desktop-retire' && this.config.desktopBuildTools) {
+        const reservation=this.currentUpdateReservation();
+        if(!reservation || reservation.operationId!==body.operationId) throw Error('UPDATE_RESERVED');
+        send(200,{retiring:true});
+        void this.close();
+        return;
+      }
       if (method !== 'GET' && url.pathname !== '/worker-host/v1/operations/lookup') {
         if (this.currentUpdateReservation()) throw new Error('UPDATE_RESERVED');
         this.mutationsInFlight++;
@@ -3300,7 +3355,7 @@ export class PiHost {
             const detail = this.detail(task);
             const rows = this.store.db.prepare("SELECT value FROM events WHERE task=? AND json_extract(value,'$.targetCommandId')=? AND json_extract(value,'$.kind') IN ('TOOL_START','TOOL_END','INPUT_ACCEPTED','INPUT_CONSUMED','NATIVE_SETTLED') ORDER BY seq DESC LIMIT 100").all(task.taskId, task.currentCommandId);
             result = {taskId:task.taskId, storeId:detail.storeId, projectId:task.projectId, state:task.state,
-              goal:publicText(task.goal || ''), model:task.actualModel || task.configuredModel, reason:detail.reasonCode,
+              binding:this.publicBinding(task),heldTurns:task.heldTurns,goal:publicText(task.goal || ''), model:task.actualModel || task.configuredModel, reason:detail.reasonCode,
               generation:task.generation, segmentId:task.segmentId, nativeSessionId:task.nativeSessionId, nativeTurnId:task.nativeTurnId,
               targetCommandId:task.currentCommandId, canStop:detail.capabilities.stop, queuedTurns:this.queuedTurns(task.taskId).map(op=>({requestKey:op.requestKey,text:publicText(op.request.content)})), canSteer:detail.capabilities.steer, canFollowUp:detail.capabilities.followUp, cursor:this.store.lastEventSeq(task.taskId),
               reviewTurns:this.store.db.prepare('SELECT key FROM operations WHERE task=? ORDER BY rowid').all(task.taskId)

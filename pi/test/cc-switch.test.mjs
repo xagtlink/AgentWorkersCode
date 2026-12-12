@@ -61,6 +61,14 @@ test('native Pi uses only the selected CC provider for equal model IDs, never ov
     const pre=await call('/task-preflights',scope);
     assert.equal(pre.models[0].modelRef,'central');
     assert.doesNotMatch(JSON.stringify(pre),/fixture-first|fixture-second/);
+    assert.equal(pre.ccSwitch.state,'ready');
+    assert.notEqual(pre.models[1].providerRef,pre.models[2].providerRef);
+    const change=()=>writeFileSync(join(root,'models.json'),JSON.stringify({providers}));
+    const old={...scope,requestKey:randomUUID(),optionsRevision:pre.optionsRevision,model:pre.models[1].modelRef,instruction:'Say hello'};
+    providers.first.apiKey='fixture-rotated';change();
+    await assert.rejects(call('/tasks',old),/PREFLIGHT_CHANGED/);
+    providers.first.apiKey='fixture-first';change();
+    await assert.rejects(call('/tasks',{...old,effort:'unsupported'}),/MODEL_EFFORT_UNSUPPORTED/);
     for (const item of pre.models.slice(1)) {
       const requestKey=randomUUID();
       const {taskId}=await call('/tasks',{...scope,requestKey,optionsRevision:pre.optionsRevision,model:item.modelRef,instruction:'Say hello'});
@@ -71,6 +79,15 @@ test('native Pi uses only the selected CC provider for equal model IDs, never ov
         assert.ok(state.state!=='FAILED' && Date.now()-start<20000, state.reasonCode || state.state);
         await new Promise(r=>setTimeout(r,60));
       }
+      const view=await call('/tasks/'+taskId+'/workbench-view');
+      assert.equal(view.binding.actualModel,'shared-model');
+      assert.equal(view.binding.providerName,item.providerName);
+      assert.doesNotMatch(JSON.stringify(host.store.task(taskId)),/fixture-first|fixture-second|127\.0\.0\.1:/);
+      providers[item.providerName].apiKey='fixture-changed';change();
+      assert.equal((await call('/tasks/'+taskId+'/workbench-view')).binding.state,'unavailable');
+      assert.equal((await call('/tasks',{...old,requestKey,model:item.modelRef})).taskId,taskId);
+      await assert.rejects(call('/tasks',{...old,requestKey,model:'other'}),/IDEMPOTENCY_CONFLICT/);
+      providers[item.providerName].apiKey='fixture-'+item.providerName;change();
     }
     assert.deepEqual(received,[['first','shared-model',true],['second','shared-model',true]]);
   }finally{
