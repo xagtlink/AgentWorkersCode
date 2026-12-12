@@ -19,6 +19,7 @@ import http from 'node:http';
 import { opendir, lstat, realpath } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { compactContext } from './adapters/codex/compact.mjs';
+import { sessionContext } from './adapters/context-usage.mjs';
 import { randomUUID, createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, readdirSync, lstatSync, realpathSync, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync, statSync, createReadStream } from 'node:fs';
 import { join, resolve, relative, isAbsolute, sep, dirname, basename } from 'node:path';
@@ -26,7 +27,7 @@ import { hookPath, hookCommand, sessionHookCommand, quoteHookArg } from './adapt
 import { scopeCatalog, ccAccount, ccCatalog, ccSelection, cliSettingsPath, modelSourceVersion } from './adapters/cc-switch.mjs';
 import { inspectAccount } from './adapters/codex/account-info.mjs';
 import { nativeImages } from './adapters/workbench-images.mjs';
-import { workbenchExtensions } from './adapters/workbench-extensions.mjs';
+import { workbenchExtensions, sessionExtensions } from './adapters/workbench-extensions.mjs';
 import { readTurnReview } from './adapters/turn-review.mjs';
 import { desktopProjection, readDesktopTranscript, desktopReview, desktopImage } from './adapters/desktop-transcript.mjs';
 import { execFileSync } from 'node:child_process';
@@ -3971,6 +3972,18 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     const envelope = { schemaVersion: 'worker-vendor-transcript/1', sessionId: id, engine,
       ...(projectId !== null ? { projectId, ...(compactionBinary ? { contextCompaction: true } : {}) } : {}),
       ...(mobileDesktop ? { projection: desktopProjection } : {}) };
+    if (query.has('extensionsOnly')) {
+      if (projectId === null || !query.has('engine') || query.get('extensionsOnly') !== '1' ||
+          [...query.keys()].length !== 3) fail('INVALID_REQUEST', 400);
+      if (!['codex', 'codex-desktop', 'claude', 'claude-desktop'].includes(engine)) fail('UNSUPPORTED_ENGINE', 422);
+      return { ...envelope, items: [], extensionsOnly: true, ...sessionExtensions(engine, cwd, homedir()) };
+    }
+    if (query.has('contextOnly')) {
+      if (projectId === null || query.get('contextOnly') !== '1' ||
+          [...query.keys()].some(k => !['engine', 'projectId', 'contextOnly'].includes(k))) fail('INVALID_REQUEST', 400);
+      const usage = sessionContext(file ?? stored?.transcriptPath, engine, decodeSession);
+      return { ...envelope, items: [], contextOnly: true, ...(usage ? { contextUsage: usage } : {}) };
+    }
     const readMobile = () => {
       if (!file) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
       return readDesktopTranscript(file, cwd, imageRef);

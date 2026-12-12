@@ -469,6 +469,22 @@ test('shared Codex history stays in the registered workspace and supports increm
         { type: 'irrelevant', payload: 'x'.repeat(4 * 1024 * 1024 + 1) },
       ].map(row => JSON.stringify(row)).join('\n'));
     }
+    const contextPath = id => '/local/v1/history/sessions/' + id + '?engine=codex&projectId=workspace&contextOnly=1';
+    const usage = JSON.stringify({ type: 'event_msg', payload: { type: 'token_count',
+      info: { last_token_usage: { total_tokens: 25 }, total_token_usage: { total_tokens: 875 }, model_context_window: 100 } } });
+    appendFileSync(join(sessions, 'rollout-' + inside + '.jsonl'), '\n' + usage + '\n');
+    const extensions = id => contextPath(id).replace('contextOnly', 'extensionsOnly');
+    const inventory = (await h.call(extensions(inside))).body;
+    assert.equal(inventory.extensionsOnly, true);
+    assert.deepEqual(inventory.items, []);
+    assert.equal((await h.call(extensions(outside))).status, 404);
+    assert.equal((await h.call(extensions(inside) + '&limit=1')).status, 400);
+    const snapshot = (await h.call(contextPath(inside))).body;
+    assert.equal(snapshot.contextOnly, true);
+    assert.equal(snapshot.contextCompaction, true);
+    assert.deepEqual(snapshot.items, []);
+    assert.deepEqual(snapshot.contextUsage, {usedTokens: 25, windowTokens: 100});
+    assert.equal((await h.call(contextPath(outside))).status, 404);
     const query = 'engine=codex&projectId=workspace&limit=20';
     const listed = await h.call('/local/v1/history?' + query);
     assert.equal(listed.body.projectId, 'workspace');
