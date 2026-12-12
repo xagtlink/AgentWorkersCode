@@ -7,6 +7,9 @@ DerivedData/
 
 # Local run state and evidence scratch
 .local/
+# Disposable bridge state contains local credentials and task ledgers.
+/cli-bridge/smoke/state-*/
+/cli-bridge/**/files.key
 *.log
 
 # OS noise

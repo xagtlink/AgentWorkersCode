@@ -36,7 +36,7 @@ The Windows Sage Code package starts its bundled Pi service on demand. Choose a 
 
 Steering targets the running turn. A queued prompt runs as a separate turn in the same session after its predecessor's review is sealed. Stop, failure and host restart cancel pending queue entries. Each action retains its original receipt key.
 
-For an explicitly managed host, load the machine's central environment in each PowerShell terminal using `. D:\project\env\env.ps1`. The host needs the configured model endpoint, model key and a local owner token. The CLI and desktop authenticate with the same `WORKER_LOCAL_TOKEN`. After building the Worker with `npm run build`, start it from the Worker package directory with a registered Git repository:
+For an explicitly managed host, load the machine's central environment in each PowerShell terminal by dot-sourcing your local environment script, for example `. "C:\path\to\env.ps1"`. The host needs the configured model endpoint, model key and a local owner token. The CLI and desktop authenticate with the same `WORKER_LOCAL_TOKEN`. After building the Worker with `npm run build`, start it from the Worker package directory with a registered Git repository:
 
 ```powershell
 $env:MODEL_DEFAULT_MODEL = $env:MODEL_NAME
