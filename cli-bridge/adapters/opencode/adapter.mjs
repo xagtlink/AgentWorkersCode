@@ -1,5 +1,6 @@
 // worker-adapter/1 — opencode adapter: headless `run` turns plus the shared
 // SQLite session store the desktop app and this CLI write side by side.
+import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -109,6 +110,28 @@ const transcript = (id) => {
   finally { try { handle.close(); } catch {} }
 };
 
+// The desktop build and standalone npm distribution expose different
+// run switches. Probe the executable that will actually receive the turn.
+const runFlags = new Map();
+function supportedFlags(bin) {
+  if (!bin) return [];
+  const key = JSON.stringify([bin.cmd, bin.pre]);
+  if (!runFlags.has(key)) {
+    try {
+      const help = execFileSync(bin.cmd, [...bin.pre, 'run', '--help'], {
+        encoding: 'utf8', timeout: 4000, maxBuffer: 256 * 1024, windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const flags = new Set([...help.matchAll(/(?:^|[\s,])(--[a-z][a-z0-9-]*)(?=[\s,=]|$)/gm)].map(m => m[1]));
+      runFlags.set(key, ['--standalone', '--archived', '--auto'].filter(flag => flags.has(flag)));
+    } catch {
+      // Old or localized CLIs may have no usable help. Use only core flags.
+      return [];
+    }
+  }
+  return runFlags.get(key);
+}
+
 export default {
   manifest: {
     id: 'opencode',
@@ -160,20 +183,10 @@ export default {
   },
   spawn: {
     bin: 'opencode',
-    argv: (instruction, sessionId, task, ctx) => [
+    argv: (instruction, sessionId, task, ctx, bin) => [
       'run', instruction, '--format', 'json',
-      // --standalone: a private per-run server — never hand the desktop app's
-      // background service our headless sessions.
-      '--standalone',
-      // Headless runs share the same opencode.db the desktop app and our
-      // store reader list — archive keeps them out of "native session" rows
-      // (adoption/standalone title still makes them identifiable).
-      '--archived',
+      ...supportedFlags(bin),
       ...(task?.taskId ? ['--title', `agent-link ${task.taskId}`] : []),
-      // Always --auto: headless has no channel to answer permission prompts
-      // (gemini's yolo reasoning). Routing opencode's permission asks to the
-      // phone is adapter-level future work; SKIP=off cannot sandbox here.
-      '--auto',
       ...(task?.model ?? ctx?.model ? ['--model', task?.model ?? ctx?.model] : []),
       ...(sessionId ? ['--session', sessionId] : []),
     ],

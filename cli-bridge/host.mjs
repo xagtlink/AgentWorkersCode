@@ -1357,8 +1357,14 @@ function desktopAppNotRunning(engineId) {
   } catch { return false; }
 }
 
-function requireDesktopApp(engineId = ENGINE) {
-  if (desktopAppNotRunning(engineId)) fail('DESKTOP_APP_NOT_RUNNING', 409);
+function launchAvailability(engineId = ENGINE) {
+  if (engineId === ENGINE && cliMissing) return { available: false, reasonCode: 'CLI_NOT_INSTALLED' };
+  if (desktopAppNotRunning(engineId)) return { available: false, reasonCode: 'DESKTOP_APP_NOT_RUNNING' };
+  return {};
+}
+function requireRunnableEngine(engineId = ENGINE) {
+  const { reasonCode } = launchAvailability(engineId);
+  if (reasonCode) fail(reasonCode, 409);
 }
 
 /** Pids that are this host's descendants — spawned one-shots (`claude -p`,
@@ -1597,6 +1603,7 @@ const SPAWN_CTX = {
     note: () => mcpToolsNote(),
   },
 };
+let cliMissing = false;
 let engineVersion = 'read-only';
 if (resolved) {
   try {
@@ -1607,6 +1614,7 @@ if (resolved) {
     // An explicit --executable pin stays fatal: the caller asked for that
     // exact binary.
     if (!EXECUTABLE && STORES[ENGINE]) {
+      cliMissing = true;
       console.error(`warn: ${engine.bin} not runnable — serving store sessions only`);
     } else {
       console.error(`${EXECUTABLE || engine.bin} not runnable`); process.exit(2);
@@ -2021,7 +2029,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
   const images = t.workbenchPolicy && materials.length ? nativeImages(ENGINE, materials) : [];
   const claudeInput = ENGINE === 'claude' && images.length > 0;
   const argv = phoneBot ? [join(dirname(fileURLToPath(import.meta.url)), 'adapters', 'codex', 'bot-turn.mjs')]
-    : [...resolved.pre, ...engine.argv(prompt, t.nativeSessionId, t, SPAWN_CTX)];
+    : [...resolved.pre, ...engine.argv(prompt, t.nativeSessionId, t, SPAWN_CTX, resolved)];
   if (!phoneBot && route) argv.push(...route.args);
   if (claudeInput) {
     const print = argv.indexOf('-p', resolved.pre.length);
@@ -2316,7 +2324,7 @@ const runSideQuestion = (t, q, previous, route = null) => {
   const stub = q.engine === ENGINE
     ? (q.model || q.effort ? { ...t, ...(q.model ? { model: q.model } : {}), ...(q.effort ? { effort: q.effort } : {}) } : t)
     : { model: q.model ?? '', effort: q.effort };
-  const argv = eng.argv(instruction, null, stub, SPAWN_CTX);
+  const argv = eng.argv(instruction, null, stub, SPAWN_CTX, bin);
   // Stream-capable engines call growLive/sealLive on the probe — give it a
   // throwaway message list so delta handling works without a real task row.
   const probe = { publicMessages: [] };
@@ -3467,7 +3475,7 @@ const preflight = () => {
     schemaVersion: 'worker-local-preflight/1',
     projectId: PROJECT_ID, engineId: ENGINE, engineVersion,
     // Owner scope validation also calls preflight for readable workspaces.
-    ...(desktopAppNotRunning(ENGINE) ? { available: false, reasonCode: 'DESKTOP_APP_NOT_RUNNING' } : {}),
+    ...launchAvailability(),
     optionsRevision: digest([PROJECT_ID, ENGINE, engineVersion, ...(cc?.current ? [cc.revision] : [])]),
     profileId: 'MANAGED', executionProfile: 'vendor-cli-v1',
     loadsUserExtensions: false, headRevision: null, hasUncommittedChanges: false,
@@ -3916,7 +3924,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     return { ...identity(), items: [engine ? { engineId: ENGINE, engineVersion, version: engineVersion,
       availability: 'AVAILABLE', profileId: 'MANAGED', sourceKind: 'cli',
       // The bridge and stored history remain reachable while the app is closed.
-      ...(desktopAppNotRunning(ENGINE) ? { available: false, reasonCode: 'DESKTOP_APP_NOT_RUNNING' } : {}),
+      ...launchAvailability(),
       capabilities: { executionModes: ['WORKSPACE_TASK'], steer: false, followUp: true,
                       ...(sharedSessionsSupported ? { sharedSessions: true } : {}),
                       ...(filesMcpSupported ? { phoneTools: true } : {}),
@@ -4672,7 +4680,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     if (route?.models && !body.model) fail('MODEL_REF_REQUIRED',400);
     if (body.model !== undefined && !catalog.some(m => m.modelRef === body.model)) fail('MODEL_REF_UNKNOWN', 400);
     if (body.effort !== undefined && !catalog.some(m => m.modelRef === (body.model ?? MODEL) && (m.efforts ?? []).includes(body.effort))) fail('MODEL_EFFORT_UNSUPPORTED', 400);
-    requireDesktopApp();
+    requireRunnableEngine();
     // A managed TUI (Agent Link opened this session inside `tmux` as
     // `agentlink-<id>`) takes the message by typed injection — the running
     // CLI owns the turn itself, so its writer lock is not a conflict.
@@ -5065,7 +5073,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
           || (ENGINE === 'codex' && externalSessionOwner(t.nativeSessionId, t.cwd ?? PROJECT_DIR)))) {
         fail('TASK_BUSY', 409);
       }
-      requireDesktopApp();
+      requireRunnableEngine();
       ledger.requests[body.requestKey] = {
         requestKey: body.requestKey, taskId: t.taskId, operation: body.kind,
         state: 'ACCEPTED', hash: digest({ c: body.content, k: body.kind, m: body.model ?? null, e: body.effort ?? null, a: (body.materials ?? []).map((x) => x?.materialRef ?? null) }),
@@ -5141,7 +5149,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         }
         return receipt(prior);
       }
-      requireDesktopApp(qengine);
+      requireRunnableEngine(qengine);
       if (liveQuestions.size >= 4) fail('TASK_BUSY', 409);
       const rows = t.sideQuestions ?? [];
       const previous = questionThread(rows, body.parentQuestionId, qengine);
@@ -5197,7 +5205,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       // late callbacks would land inside the new turn.
       if (intent === 'RESUME' && (t.state !== 'PAUSED' || live.has(t.taskId))) fail('NATIVE_ACTION_UNSUPPORTED', 409);
       const route = intent === 'RESUME' ? routeFor(t) : null;
-      if (intent === 'RESUME') requireDesktopApp();
+      if (intent === 'RESUME') requireRunnableEngine();
       if (intent === 'PAUSE') pauseTask(t); else if (intent === 'STOP') stopTask(t);
       else if (intent === 'ACCESS_MODE') {
         t.accessMode = body.accessMode;
