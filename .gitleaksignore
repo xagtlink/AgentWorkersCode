@@ -7,3 +7,13 @@
 7d2699af45561c25c15eba99513c241b601d3462:codex/scripts/start.ps1:internal-paths:9
 a1a48bed7f9cbd660e89b12918ae59e6606fb076:Run-NativeWorker.ps1:internal-paths:16
 a1a48bed7f9cbd660e89b12918ae59e6606fb076:codex/scripts/start.ps1:internal-paths:9
+
+# Reviewed Windows environment loader examples in the Pi README.
+41ad2d692f8633c97b2f62007144854700b35154:pi/README.md:internal-paths:13
+a0b3b9367bbe743778c13ef1463244ce2b62c3fa:pi/README.md:internal-paths:27
+
+# Generated filesKey values from the two disposable bridge smoke runs.
+# Their ledgers and key files were removed from the branch tip. Do not
+# reuse those state directories. New ledgers are still scanned.
+56979cdcc02e4564e9ddf538916ccdac296f895a:cli-bridge/smoke/state-claude/ledger.json:generic-api-key:1
+56979cdcc02e4564e9ddf538916ccdac296f895a:cli-bridge/smoke/state-codex/ledger.json:generic-api-key:1
