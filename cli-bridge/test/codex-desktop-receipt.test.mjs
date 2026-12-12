@@ -1,0 +1,131 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { receiptReader } from '../adapters/codex-desktop/receipt.mjs';
+
+function fixture() {
+  const state = { now: 0, reads: [], compact: [], full: [] };
+  state.poll = receiptReader(async (method, params) => {
+    assert.equal(method, 'thread/turns/list');
+    assert.equal(params.threadId, 'thread');
+    assert.equal(params.sortDirection, 'desc');
+    const full = params.itemsView === 'full';
+    state.reads.push(full ? 'full' : 'summary');
+    if (full) {
+      assert.equal(params.limit, 4);
+      if (state.error) throw new Error('read failed');
+    }
+    return { data: full ? state.full : state.compact };
+  }, 'thread', 'mine', () => state.now);
+  return state;
+}
+
+const turn = (id, status, items = []) => ({ id, status, items });
+test('most recent exact message wins over an interrupted run without extra reads', async () => {
+  const f = fixture();
+  f.compact = [turn('new', 'completed', [{ clientId: 'mine' }]),
+    turn('old', 'interrupted', [{ clientUserMessageId: 'mine' }])];
+  assert.equal((await f.poll()).id, 'new');
+  assert.deepEqual(f.reads, ['summary']);
+});
+
+test('steering id missing from summary binds the right turn and keeps the display projection', async () => {
+  const f = fixture();
+  f.compact = [turn('other', 'completed'), turn('target', 'inProgress')];
+  f.full = [turn('target', 'inProgress', [{ clientUserMessageId: 'mine' }, { type: 'agentMessage', text: 'commentary' }])];
+  assert.deepEqual(await f.poll(), f.compact[1]);
+  f.compact[1] = turn('target', 'completed', [{ type: 'agentMessage', text: 'final' }]);
+  assert.deepEqual(await f.poll(), f.compact[1]);
+  assert.deepEqual(f.reads, ['summary', 'full', 'summary']);
+});
+
+test('a different user message is never accepted, and a slow turn gets a bounded recheck', async () => {
+  const f = fixture();
+  f.compact = [turn('a', 'inProgress')];
+  f.full = [turn('a', 'inProgress', [{ clientId: 'other' }])];
+  assert.equal(await f.poll(), undefined);
+  assert.equal(await f.poll(), undefined);
+  f.now = 5500;
+  f.full[0].items.push({ clientId: 'mine' });
+  assert.equal((await f.poll()).id, 'a');
+  assert.deepEqual(f.reads, ['summary', 'full', 'summary', 'summary', 'full']);
+});
+
+test('a rejected detail read cannot prevent a later summary match', async () => {
+  const f = fixture();
+  f.compact = [turn('a', 'inProgress')];
+  f.error = true;
+  await assert.rejects(f.poll(), /read failed/);
+  f.compact = [turn('a', 'completed', [{ clientId: 'mine' }])];
+  assert.equal((await f.poll()).status, 'completed');
+  assert.deepEqual(f.reads, ['summary', 'full', 'summary']);
+});
+
+test('a new turn appearing between reads waits for its compact projection', async () => {
+  const f = fixture();
+  f.compact = [turn('old', 'completed')];
+  f.full = [turn('next', 'completed', [{ clientId: 'mine' }, { type: 'agentMessage', text: 'internal' }])];
+  assert.equal(await f.poll(), undefined);
+  f.compact = [turn('next', 'completed', [{ type: 'agentMessage', text: 'final' }])];
+  assert.equal(await f.poll(), f.compact[0]);
+});
+
+// Exercise the actual stdio wrapper with an isolated fake CLI and wake handler.
+function dispatch(t, errorCode = 0) {
+  const home = mkdtempSync(join(tmpdir(), 'codex-receipt-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  writeFileSync(join(home, 'open'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const codex = join(home, 'codex');
+  writeFileSync(codex, `#!/usr/bin/env node
+const trace = s => require('node:fs').appendFileSync('trace', s+'\\n');
+if (process.argv[2] === 'queue') { trace('cli-queue'); process.exit(1); }
+let cid;
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const {id,method,params} = JSON.parse(line);
+  if (!id) return;
+  trace(method);
+  let result = {}, error;
+  if (method === 'thread/queue/add') {
+    cid = params.clientUserMessageId;
+    if (+process.env.ERROR_CODE) error = { code: +process.env.ERROR_CODE, message: 'store error' };
+  } else if (method === 'thread/turns/list') {
+    const full = params.itemsView === 'full';
+    result.data = [{id:'turn',status:'completed',items:[
+      {type:'userMessage',clientId: full ? cid : 'other'},
+      {type:'agentMessage',id:'msg',text:full ? 'internal' : '完成'}
+    ]}];
+  }
+  console.log(JSON.stringify({id,result,error}));
+});
+`, { mode: 0o700 });
+  const wrapper = fileURLToPath(new URL('../adapters/codex-desktop/app-server-turn.mjs', import.meta.url));
+  const run = spawnSync(process.execPath, [wrapper, '--codex', codex, '--session', 'test', '--prompt', 'fixture'], {
+    cwd: home, encoding: 'utf8', timeout: 7000,
+    env: { PATH: home + ':' + dirname(process.execPath), HOME: home, ERROR_CODE: String(errorCode) },
+  });
+  assert.equal(run.status, 0, run.stderr);
+  return {
+    calls: readFileSync(join(home, 'trace'), 'utf8').trim().split('\n'),
+    events: run.stdout.trim().split('\n').map(line => JSON.parse(line)),
+  };
+}
+
+test('the stdio wrapper queues once and emits only the matching compact reply', { skip: process.platform === 'win32' }, t => {
+  const { calls, events } = dispatch(t);
+  assert.deepEqual(calls, ['initialize', 'thread/queue/add', 'thread/turns/list', 'thread/turns/list']);
+  assert.deepEqual(events.map(e => e.type), ['init', 'queued', 'turn_started', 'delta', 'result']);
+  assert.equal(events[3].text, '完成');
+  assert.equal(events[4].subtype, 'success');
+  assert.equal(events[4].result, '完成');
+});
+
+test('only a missing method permits a CLI queue fallback', { skip: process.platform === 'win32' }, t => {
+  const failure = dispatch(t, -32000);
+  assert.deepEqual(failure.calls, ['initialize', 'thread/queue/add']);
+  assert.equal(failure.events.at(-1).subtype, 'error');
+  assert.deepEqual(dispatch(t, -32601).calls, ['initialize', 'thread/queue/add', 'cli-queue']);
+});

@@ -20,6 +20,7 @@
 // Exit code 0 always — the result row carries the verdict.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { receiptReader } from './receipt.mjs';
 
 const args = process.argv.slice(2);
 const opt = { prompt: '', session: '', codex: '', cwd: '', model: '', effort: '', sandbox: '', approval: '', configJson: '' };
@@ -67,6 +68,7 @@ const call = (method, params) => {
 
 const lockish = (msg) => /active writer|thread-store conflict/i.test(String(msg ?? ''));
 
+child.stdout.setEncoding('utf8');
 child.stdout.on('data', (d) => {
   buf += d;
   let i;
@@ -76,7 +78,7 @@ child.stdout.on('data', (d) => {
     let msg; try { msg = JSON.parse(line); } catch { continue; }
     if (msg.id !== undefined && pending.has(msg.id)) {
       const p = pending.get(msg.id); pending.delete(msg.id);
-      if (msg.error) p.rej(new Error(msg.error.message ?? 'request failed'));
+      if (msg.error) p.rej(Object.assign(new Error(msg.error.message ?? 'request failed'), { code: msg.error.code }));
       else p.res(msg.result);
       continue;
     }
@@ -113,16 +115,6 @@ const cliQueue = () => new Promise((res, rej) => {
   q.on('exit', (code) => (code === 0 ? res() : rej(new Error(err.trim() || `codex queue 退出 ${code}`))));
 });
 
-// The turn carrying our queued message: match the userMessage's clientId.
-// Walk from the end — an interrupted consume may re-run under a new turn id.
-const findTurn = (turns, clientId) => {
-  for (let i = (turns?.length ?? 0) - 1; i >= 0; i -= 1) {
-    const t = turns[i];
-    if ((t.items ?? []).some((it) => it.clientId === clientId || it.clientUserMessageId === clientId)) return t;
-  }
-  return null;
-};
-
 const POLL_MS = 1500;
 const QUEUE_TIMEOUT_MS = 4 * 60 * 1000;
 
@@ -152,7 +144,9 @@ const run = async () => {
       clientUserMessageId: clientId,
       input: [{ type: 'text', text: opt.prompt }] });
   } catch (e) {
-    // Protocol queue unavailable on this build — try the queue CLI.
+    // Only a missing method proves the app-server did not accept the write.
+    // Never replay a message on a store failure or ambiguous acknowledgement.
+    if (e?.code !== -32601) throw e;
     try { await cliQueue(); }
     catch (e2) {
       if (lockish(e2?.message) || lockish(e?.message)) {
@@ -170,6 +164,7 @@ const run = async () => {
   // desktop is mid-turn interrupts it. Rewake only when the queue still
   // holds OUR item: a drained queue means the desktop consumed the message
   // (turn may simply not be visible in turns/list yet).
+  const readReceipt = receiptReader(call, sessionId, clientId);
   let turnSeen = false;
   const queueHasOurs = async () => {
     try {
@@ -198,12 +193,8 @@ const run = async () => {
   let lastAgent = '';
   let terminalAt = 0;
   while (Date.now() < deadline) {
-    let turns;
-    try {
-      const r = await call('thread/turns/list', { threadId: sessionId });
-      turns = r.data;
-    } catch { /* transient — keep polling */ }
-    const turn = findTurn(turns, clientId);
+    let turn;
+    try { turn = await readReceipt(); } catch { /* retry the read, never the write */ }
     if (turn) {
       stopRewakes();
       if (!turnSeen) { turnSeen = true; emit({ type: 'turn_started' }); }
