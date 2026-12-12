@@ -65,6 +65,10 @@ const COLLAB_PREFLIGHT_MAX = 32; const COLLAB_PREFLIGHT_TTL_MS = 300000; const C
  *  oversized content degrades to an honest TOO_LARGE fact row. The untracked
  *  manifest is a fact list; file bodies already flow through artifact rows. */
 const GIT_PART_MAX = 8388608; const GIT_UNTRACKED_MAX = 256; const GIT_SUBMODULE_MAX = 32;
+// A detached GUI host has no durable console. Do not create transient
+// Windows console windows for Git helpers or engine processes. Each is
+// still assigned to its own kill-on-close Job before receiving work.
+const ipcProcess = { detached: process.platform !== 'win32', windowsHide: true };
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 // Budget caps arrive as contract decimal strings; safe integers are tolerated.
 const budgetCap = (v: any) => { const n = typeof v === 'string' && /^(0|[1-9][0-9]*)$/.test(v) ? Number(v) : v; return Number.isSafeInteger(n) && n > 0 ? n : null; };
@@ -733,7 +737,7 @@ export class PiHost {
       environment.PI_CODING_AGENT_DIR = join(task.sessionDir, 'profile'); environment.PI_TELEMETRY = 'off';
       const module = this.config.childModule ?? fileURLToPath(new URL('../engine/bootstrap.js', import.meta.url));
       const profileOptions = isNoForkProfile(this.executionProfile) ? { execPath: SANDBOX_EXEC, execArgv: ['-p', NO_FORK_POLICY, process.execPath] } : {};
-      const child = fork(module, [], { ...profileOptions, cwd: task.workspace, env: environment, detached: process.platform !== 'win32', stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+      const child = fork(module, [], { ...profileOptions, cwd: task.workspace, env: environment, ...ipcProcess, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
       const live: Live = { child, freshCheckout:workspaceCommands && freshCheckout, stopping: false, ready: false, pending: new Map(), pauseWaiters: new Map(), resumeWaiters: new Map() }; this.live.set(taskId, live);
       child.on('message', msg => { this.event(taskId, live, msg as Row); });
       child.on('exit', (code, signal) => {
@@ -888,7 +892,7 @@ export class PiHost {
     return true;
   }
   private async prepareGit(taskId: string, cwd: string, args: string[]) {
-    const child = fork(fileURLToPath(new URL('../engine/git-child.js', import.meta.url)), [], { detached: process.platform !== 'win32', stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'HOME', 'USERPROFILE'].includes(key))), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' } });
+    const child = fork(fileURLToPath(new URL('../engine/git-child.js', import.meta.url)), [], { ...ipcProcess, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => ['PATH', 'Path', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'HOME', 'USERPROFILE'].includes(key))), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' } });
     const live: Live = { child, stopping: false, ready: false, pending: new Map(), pauseWaiters: new Map(), resumeWaiters: new Map() }; this.live.set(taskId, live);
     child.on('error', () => {});
     if (process.platform === 'win32') {
@@ -1879,7 +1883,7 @@ export class PiHost {
       environment.PI_CODING_AGENT_DIR = join(aux.sessionDir, 'profile'); environment.PI_TELEMETRY = 'off';
       const module = this.config.childModule ?? fileURLToPath(new URL('../engine/bootstrap.js', import.meta.url));
       const profileOptions = isNoForkProfile(this.executionProfile) ? { execPath: SANDBOX_EXEC, execArgv: ['-p', NO_FORK_POLICY, process.execPath] } : {};
-      const child = fork(module, [], { ...profileOptions, cwd: aux.workspace, env: environment, detached: process.platform !== 'win32', stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+      const child = fork(module, [], { ...profileOptions, cwd: aux.workspace, env: environment, ...ipcProcess, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
       child.on('error', () => {});
       const live: AuxLive = { child, stopping: false, ready: false, pending: new Map(), pauseWaiters: new Map(), resumeWaiters: new Map(), taskId, auxSessionId, instruction: this.auxInstruction(task, aux) };
       this.auxLive.set(auxSessionId, live);
@@ -2337,7 +2341,7 @@ export class PiHost {
       environment.PI_CODING_AGENT_DIR = join(child.sessionDir, 'profile'); environment.PI_TELEMETRY = 'off';
       const module = this.config.childModule ?? fileURLToPath(new URL('../engine/bootstrap.js', import.meta.url));
       const profileOptions = isNoForkProfile(this.executionProfile) ? { execPath: SANDBOX_EXEC, execArgv: ['-p', NO_FORK_POLICY, process.execPath] } : {};
-      const proc = fork(module, [], { ...profileOptions, cwd: child.workspace, env: environment, detached: process.platform !== 'win32', stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+      const proc = fork(module, [], { ...profileOptions, cwd: child.workspace, env: environment, ...ipcProcess, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
       proc.on('error', () => {});
       const live: CollabLive = { child: proc, stopping: false, ready: false, pending: new Map(), pauseWaiters: new Map(), resumeWaiters: new Map(), taskId, collaborationId: collabId, childId, instruction: this.collabInstruction(task, collab, child) };
       this.collabLive.set(collabId + '/' + childId, live);
