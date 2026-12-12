@@ -29,7 +29,8 @@ export function ccSwitchModels(profile: string, secret = ephemeral) {
       if (!Array.isArray(p?.models) || !p.models.length) {status.reason='no-models';continue;}
       const before=entries.length;
       status.skipped++;
-      if (!validName.test(id) || p.authHeader != null || p.compat != null || p.disabled === true || !Array.isArray(p?.models) || !p.models.length || typeof p.baseUrl !== 'string'
+      if(typeof p.apiKey==='string' && p.apiKey.trim().startsWith('!')){status.reason='command';continue;}
+      if (!validName.test(id) || p.authHeader != null || p.compat != null || p.disabled === true || typeof p.baseUrl !== 'string'
           || typeof p.apiKey !== 'string' || !p.apiKey.trim() || p.apiKey.trim().startsWith('!')
           || /[\0\r\n]/.test(p.apiKey) || Object.keys(p.headers ?? {}).length) continue;
       let url: URL;
@@ -61,7 +62,7 @@ export function ccSwitchModels(profile: string, secret = ephemeral) {
       if (entries.length>before) status.skipped--;
     }
     if(entries.length){status.state='ready';status.reason='';}
-    else if(status.skipped) status.reason='unsupported';
+    else if(status.skipped && status.reason!=='command') status.reason='unsupported';
   } catch (error) {
     entries.length=0;keys.clear();
     if ((error as NodeJS.ErrnoException).code!=='ENOENT') {status.state='unavailable';status.reason='read';}

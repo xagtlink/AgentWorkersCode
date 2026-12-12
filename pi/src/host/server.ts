@@ -3224,7 +3224,7 @@ export class PiHost {
     return this.updateReservation;
   }
 
-  private reserveUpdate(release: boolean, body: Row) {
+  private reserveUpdate(release: boolean, body: Row, desktopChange=false) {
     const { operationId } = body;
     if (typeof operationId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(operationId)) {
       throw new Error('INVALID_UPDATE_OPERATION');
@@ -3239,7 +3239,9 @@ export class PiHost {
     }
     const occupied = this.mutationsInFlight > 0 || this.activeTasks.size > 0 ||
       this.transitionsInFlight.size > 0 || this.auxLive.size > 0 || this.collabLive.size > 0 ||
-      this.terminals.size > 0 || this.store.tasks().some(task => task.quiescent !== true ||
+      this.terminals.size > 0 || this.store.tasks().some(task => desktopChange ?
+        (!TASK_TERMINAL_STATES.includes(task.state) || this.queuedTurns(task.taskId).length>0 ||
+          (!task.quiescent && !this.canRequestSourceSeal(task))) : task.quiescent !== true ||
         (!TASK_TERMINAL_STATES.includes(task.state) && task.state !== 'PAUSED'));
     if (occupied) {
       this.updateReservation = undefined;
@@ -3273,6 +3275,9 @@ export class PiHost {
           url.pathname === '/local/v1/update-reservation/release')) {
         send(200, this.reserveUpdate(url.pathname.endsWith('/release'), body));
         return;
+      }
+      if(method==='POST' && url.pathname==='/local/v1/desktop-model-reservation' && this.config.desktopBuildTools){
+        send(200,this.reserveUpdate(false,body,true));return;
       }
       if(method==='POST' && url.pathname==='/local/v1/desktop-retire' && this.config.desktopBuildTools) {
         const reservation=this.currentUpdateReservation();
