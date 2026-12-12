@@ -1521,7 +1521,7 @@ test('claude-desktop registers a session meta the app can list', async () => {
 });
 
 // A 'both' engine whose CLI is absent must not take the worker down: the
-// store side still serves (sessions/history), spawn attempts fail per-turn.
+// store side still serves history, but a launch is rejected before creating a task.
 test('opencode store-only degrade: dead bin keeps serve up, task fails honestly', async () => {
   // Windows also discovers the desktop binary outside PATH.
   const h = await serve({ PATH: '', APPDATA:'', LOCALAPPDATA:'' }, 'none', 'opencode');
@@ -1529,10 +1529,12 @@ test('opencode store-only degrade: dead bin keeps serve up, task fails honestly'
     const id = await h.call('/local/v1/identity');
     assert.equal(id.status, 200);
     assert.equal(id.body.engine?.id, 'opencode');
+    const catalog = await h.call('/local/v1/engines');
+    assert.equal(catalog.body.items[0].available, false);
+    assert.equal(catalog.body.items[0].reasonCode, 'CLI_NOT_INSTALLED');
     const t = await h.launch('list something');
-    assert.equal(t.status, 200, t.text);
-    await h.terminal(t.body.taskId);
-    assert.equal((await h.facts(t.body.taskId)).state, 'FAILED');
+    assert.equal(t.status, 409, t.text);
+    assert.match(t.text, /CLI_NOT_INSTALLED/);
     const alive = await h.call('/local/v1/identity');
     assert.equal(alive.status, 200, 'worker survives the failed spawn');
   } finally { h.close(); }
@@ -2114,4 +2116,18 @@ test('an account switch during discovery rejects the late response and leaves th
     assert.equal(updated.body.unavailableReason,undefined);
     assert.equal(updated.body.revision,p.revision);
   }finally {db.close();h.close();}
+});
+
+test('OpenCode uses only run flags supported by the selected executable', async () => {
+  const { default: adapter } = await import('../adapters/opencode/adapter.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'opencode-argv-'));
+  try {
+    for (const [i, flags] of [[], ['--standalone', '--archived', '--auto'], ['--archived']].entries()) {
+      const file = join(dir, String(i)+'.cjs');
+      writeFileSync(file, "if(process.argv.slice(2).join(' ')!=='run --help')process.exit(1);console.log(" +
+        JSON.stringify(['--auto-update', '--standalone-mode', ...flags].join('  ')) + ");");
+      const args = adapter.spawn.argv('hello', 'ses_1', {taskId:'t',model:'acme/m'}, {}, {cmd:process.execPath,pre:[file]});
+      assert.deepEqual(args, ['run','hello','--format','json',...flags,'--title','agent-link t','--model','acme/m','--session','ses_1']);
+    }
+  } finally { rmSync(dir, { recursive:true, force:true }); }
 });
