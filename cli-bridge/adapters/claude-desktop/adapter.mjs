@@ -383,6 +383,7 @@ export default {
             '--disallowedTools', 'AskUserQuestion',
           ]),
         ...(model ? ['--model', model] : []),
+        ...(task?.effort ? ['--effort', task.effort] : []),
         ...(sessionId ? ['--resume', sessionId] : []),
         ...files,
       ];

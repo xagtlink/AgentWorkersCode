@@ -2071,7 +2071,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
       ...(route?.modelProvider ? { modelProvider:route.modelProvider } : {}),
       ...(route?.chatgpt ? { chatgptPin:t.workbenchProvider, fullAccess:t.accessMode === 'open' } : {}),
       ...(executionApproval ? { executionCard: { module: mcpFilesEntry(), env: SPAWN_CTX.files.env(t.taskId) } } : {}),
-      cwd, prompt, images, hookStates: botGlobalHookStates(), sessionId: t.nativeSessionId, model: t.model ?? (MODEL || cliConfiguredModel() || CODEX_DEFAULT_MODEL) }));
+      cwd, prompt, images, hookStates: botGlobalHookStates(), sessionId: t.nativeSessionId, effort: t.effort, model: t.model ?? (MODEL || cliConfiguredModel() || CODEX_DEFAULT_MODEL) }));
   }
   live.set(t.taskId, child);
   t.state = 'RUNNING';
@@ -4701,8 +4701,9 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       fail('MODEL_OVERRIDE_REQUIRES_IDLE', 409);
     }
     const previousModel = sharedSession && resumeId && !tuiTarget ? recordedSessionModel(originalFile, ENGINE) : {};
-    const chosenModel = sharedSession && resumeId && ENGINE === 'codex-desktop' ? undefined
-      : body.model ?? (body.workbenchProvider ? (ENGINE === 'codex' ? cliConfiguredModel() : undefined) : previousModel.actualModel);
+    // Only explicit overrides should change a resumed desktop thread.
+    const chosenModel = body.model ?? (sharedSession && resumeId && ENGINE === 'codex-desktop' ? undefined
+      : body.workbenchProvider ? (ENGINE === 'codex' ? cliConfiguredModel() : undefined) : previousModel.actualModel);
     // An idle Codex resume launches another process. Carry the recorded effort
     // across that boundary when the caller keeps the same model.
     const chosenEffort = body.effort ?? (!body.workbenchProvider && ENGINE === 'codex' && chosenModel === previousModel.actualModel
@@ -5068,6 +5069,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       if (t.nativeSessionId && activeCompactions.has(t.nativeSessionId)) fail('SHARED_SESSION_BUSY', 409);
       if (t.nativeSessionId && ledger.workbenchHandoffs[t.nativeSessionId]) fail('SESSION_HANDOFF_LOCKED', 409);
       const msgTui = t.nativeSessionId ? managedTui(t.nativeSessionId) : null;
+      if (msgTui && (body.model !== undefined || body.effort !== undefined)) fail('MODEL_OVERRIDE_REQUIRES_IDLE', 409);
       if (msgTui && t.workbenchPolicy) fail('ACCESS_POLICY_REQUIRES_IDLE', 409);
       if (body.requireRoundReceipt === true && t.nativeSessionId && (msgTui
           || (ENGINE === 'codex' && externalSessionOwner(t.nativeSessionId, t.cwd ?? PROJECT_DIR)))) {
@@ -5078,7 +5080,10 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         requestKey: body.requestKey, taskId: t.taskId, operation: body.kind,
         state: 'ACCEPTED', hash: digest({ c: body.content, k: body.kind, m: body.model ?? null, e: body.effort ?? null, a: (body.materials ?? []).map((x) => x?.materialRef ?? null) }),
       };
-      if (body.model !== undefined) t.model = body.model;
+      if (body.model !== undefined && body.model !== t.model) {
+        t.model = body.model;
+        delete t.effort;
+      }
       if (body.effort !== undefined) t.effort = body.effort;
       // A draft's first message IS the launch — the content becomes the
       // instruction and the task turns into a real session from here.

@@ -405,7 +405,7 @@ export default {
         '--sandbox', sandbox,
         ...(mode === 'phone' ? ['--approval', 'on-request'] : []),
         ...(Object.keys(cfg).length ? ['--config-json', JSON.stringify(cfg)] : []),
-        '--model', (task?.model ?? ctx?.model) || DEFAULT_MODEL,
+        ...(sessionId && !task?.model ? [] : ['--model', (task?.model ?? ctx?.model) || DEFAULT_MODEL]),
         ...(task?.effort ? ['--effort', task.effort] : []),
       ];
     },

@@ -75,7 +75,7 @@ test('a new turn appearing between reads waits for its compact projection', asyn
 });
 
 // Exercise the actual stdio wrapper with an isolated fake CLI and wake handler.
-function dispatch(t, errorCode = 0) {
+function dispatch(t, errorCode = 0, scenario = '') {
   const home = mkdtempSync(join(tmpdir(), 'codex-receipt-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   writeFileSync(join(home, 'open'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
@@ -89,7 +89,22 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   if (!id) return;
   trace(method);
   let result = {}, error;
-  if (method === 'thread/queue/add') {
+  const mode = process.env.SCENARIO;
+  const fs = require('node:fs');
+  if (method === 'thread/read') {
+    result.thread = {id:'test', model:'old', reasoningEffort:'low'};
+    if (mode !== 'mismatch' && fs.existsSync('settings')) {
+      const settings = JSON.parse(fs.readFileSync('settings'));
+      result.thread = {id:settings.threadId, model:settings.model, reasoningEffort:settings.effort};
+    }
+  } else if (method === 'thread/queue/list') {
+    result.data = mode === 'busy' ? [{}] : [];
+  } else if (method === 'thread/resume') {
+    if (mode === 'locked') error = {code:-32600,message:'active writer'};
+    result.thread = {id:params.threadId};
+  } else if (method === 'thread/settings/update') {
+    fs.writeFileSync('settings', JSON.stringify(params));
+  } else if (method === 'thread/queue/add') {
     cid = params.clientUserMessageId;
     if (+process.env.ERROR_CODE) error = { code: +process.env.ERROR_CODE, message: 'store error' };
   } else if (method === 'thread/turns/list') {
@@ -103,9 +118,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
 });
 `, { mode: 0o700 });
   const wrapper = fileURLToPath(new URL('../adapters/codex-desktop/app-server-turn.mjs', import.meta.url));
-  const run = spawnSync(process.execPath, [wrapper, '--codex', codex, '--session', 'test', '--prompt', 'fixture'], {
+  const run = spawnSync(process.execPath, [wrapper, '--codex', codex, '--session', 'test', '--prompt', 'fixture',
+    ...(scenario ? ['--model', 'model-one', '--effort', 'high'] : [])], {
     cwd: home, encoding: 'utf8', timeout: 7000,
-    env: { PATH: home + ':' + dirname(process.execPath), HOME: home, ERROR_CODE: String(errorCode) },
+    env: { PATH: home + ':' + dirname(process.execPath), HOME: home, SCENARIO: scenario, ERROR_CODE: String(errorCode) },
   });
   assert.equal(run.status, 0, run.stderr);
   return {
@@ -129,3 +145,21 @@ test('only a missing method permits a CLI queue fallback', { skip: process.platf
   assert.equal(failure.events.at(-1).subtype, 'error');
   assert.deepEqual(dispatch(t, -32601).calls, ['initialize', 'thread/queue/add', 'cli-queue']);
 });
+
+test('a desktop resume verifies the model and effort after writer release, then queues once', {skip:process.platform === 'win32'}, t => {
+  const {calls,events} = dispatch(t, 0, 'change');
+  assert.deepEqual(calls.slice(0,8), ['initialize','thread/read','thread/queue/list','thread/resume',
+    'thread/settings/update','initialize','thread/read','thread/queue/add']);
+  assert.equal(calls.filter(m => m === 'thread/queue/add').length, 1);
+  assert.equal(events.at(-1).subtype, 'success');
+});
+
+for (const scenario of ['busy','locked','mismatch']) {
+  test('no enqueue or fallback with an unconfirmed desktop override: ' + scenario, {skip:process.platform === 'win32'}, t => {
+    const {calls, events} = dispatch(t, 0, scenario);
+    assert.equal(calls.includes('thread/queue/add'), false);
+    assert.equal(calls.includes('cli-queue'), false);
+    if (scenario !== 'mismatch') assert.equal(calls.includes('thread/settings/update'), false);
+    assert.equal(events.at(-1).subtype, scenario === 'locked' ? 'locked' : 'error');
+  });
+}

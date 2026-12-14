@@ -145,6 +145,9 @@ test('codex-desktop spawn argv: app-server wrapper new + resume', async () => {
   assert.ok(fresh.includes('--sandbox'));
   const cont = ad.spawn.argv('more', 'SID-9', { taskId: 't1' }, { projectDir: '/p', model: '', skip: '' });
   assert.ok(cont.includes('--session') && cont.includes('SID-9'));
+  assert.equal(cont.includes('--model'), false);
+  const next = ad.spawn.argv('more', 'SID-9', { model: 'model-one', effort: 'high' }, {projectDir: '/p'});
+  assert.deepEqual(next.slice(-4), ['--model', 'model-one', '--effort', 'high']);
 });
 
 test('claude-desktop lists app metadata + claims marked transcripts', async () => {
@@ -175,6 +178,8 @@ test('claude-desktop spawn argv: -p stream-json + --resume', async () => {
   assert.ok(fresh.includes('stream-json'));
   const cont = ad.spawn.argv('go2', 'SID-3', {}, { model: '', skip: '' });
   assert.ok(cont.includes('--resume') && cont.includes('SID-3'));
+  const next = ad.spawn.argv('go3', 'SID-3', {model:'sonnet', effort:'high'}, {skip:''});
+  assert.deepEqual(next.slice(next.indexOf('--model'), next.indexOf('--model') + 4), ['--model', 'sonnet', '--effort', 'high']);
 });
 
 // ---- desktop files-MCP injection --------------------------------------------

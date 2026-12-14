@@ -16,7 +16,7 @@
 // thread/turns/list for the turn carrying our clientUserMessageId.
 // "queued" = the desktop never consumed it within the timeout — the message
 // stays in the thread queue and the app drains it when it next wakes.
-// "locked" = only when the queue itself refuses (store-level failure).
+// "locked" = a writer conflict prevented a settings change or an enqueue.
 // Exit code 0 always — the result row carries the verdict.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -48,48 +48,73 @@ const codex = opt.codex || '/Applications/ChatGPT.app/Contents/Resources/codex-c
 let cfg = null;
 if (opt.configJson) { try { cfg = JSON.parse(opt.configJson); } catch { cfg = null; } }
 
-const child = spawn(codex, ['app-server'], { stdio: ['pipe', 'pipe', 'inherit'] });
-child.on('error', (e) => done('error', `codex app-server 启动失败：${e.message}`));
-// The host stops a turn by killing THIS process — forward the signal so the
-// app-server child dies with us instead of orphaned.
-for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
-  process.on(sig, () => { try { child.kill(sig); } catch {} });
-}
-child.on('exit', (code) => done('error', `codex app-server 中途退出（code ${code}）`));
-
-let buf = '';
-const pending = new Map();
-let nextId = 0;
-const call = (method, params) => {
-  const id = ++nextId;
-  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-  return new Promise((res, rej) => pending.set(id, { res, rej }));
-};
-
 const lockish = (msg) => /active writer|thread-store conflict/i.test(String(msg ?? ''));
+let active;
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+  process.on(sig, () => { active?.kill(sig); process.exit(1); });
+}
 
-child.stdout.setEncoding('utf8');
-child.stdout.on('data', (d) => {
-  buf += d;
-  let i;
-  while ((i = buf.indexOf('\n')) >= 0) {
-    const line = buf.slice(0, i); buf = buf.slice(i + 1);
-    if (!line.trim()) continue;
-    let msg; try { msg = JSON.parse(line); } catch { continue; }
-    if (msg.id !== undefined && pending.has(msg.id)) {
-      const p = pending.get(msg.id); pending.delete(msg.id);
-      if (msg.error) p.rej(Object.assign(new Error(msg.error.message ?? 'request failed'), { code: msg.error.code }));
-      else p.res(msg.result);
-      continue;
+async function openServer() {
+  const child = spawn(codex, ['app-server'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  child.on('error', (e) => done('error', `codex app-server 启动失败：${e.message}`));
+  child.on('exit', (code) => { if (active === child) done('error', `codex app-server 中途退出（code ${code}）`); });
+
+  let buf = '';
+  const pending = new Map();
+  let nextId = 0;
+  const call = (method, params) => {
+    const id = ++nextId;
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    return new Promise((res, rej) => pending.set(id, { res, rej }));
+  };
+
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (d) => {
+    buf += d;
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i); buf = buf.slice(i + 1);
+      if (!line.trim()) continue;
+      let msg; try { msg = JSON.parse(line); } catch { continue; }
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const p = pending.get(msg.id); pending.delete(msg.id);
+        if (msg.error) p.rej(Object.assign(new Error(msg.error.message ?? 'request failed'), { code: msg.error.code }));
+        else p.res(msg.result);
+        continue;
+      }
+      if (msg.method && msg.id !== undefined) {
+        // Server-initiated requests (approvals etc.): no human channel on this
+        // path — answer unsupported so the engine fails it honestly.
+        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id,
+          error: { code: -32601, message: 'unsupported' } }) + '\n');
+      }
     }
-    if (msg.method && msg.id !== undefined) {
-      // Server-initiated requests (approvals etc.): no human channel on this
-      // path — answer unsupported so the engine fails it honestly.
-      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id,
-        error: { code: -32601, message: 'unsupported' } }) + '\n');
-    }
-  }
-});
+  });
+
+  active = child;
+  await call('initialize', {
+    clientInfo: { name: 'agent-link', version: '0.2.1' },
+    capabilities: { experimentalApi: true },
+  });
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'initialized' }) + '\n');
+
+  // Unsubscribing alone leaves a loaded thread's writer in this process.
+  // Only stop the private server we spawned, never the desktop writer.
+  const release = async () => {
+    const exited = new Promise(resolve => child.once('exit', resolve));
+    active = null;
+    child.stdin.end();
+    child.kill('SIGTERM');
+    const timer = setTimeout(() => child.kill('SIGKILL'), 3000);
+    await exited;
+    clearTimeout(timer);
+  };
+  return { call, release };
+}
+
+const matches = thread => thread?.id === sessionId &&
+  (!opt.model || thread.model === opt.model) &&
+  (!opt.effort || thread.reasoningEffort === opt.effort);
 
 // Wake the running Codex app to consume the queued message. Background
 // delivery — does not focus or restart the app (LaunchServices on macOS;
@@ -119,11 +144,7 @@ const POLL_MS = 1500;
 const QUEUE_TIMEOUT_MS = 4 * 60 * 1000;
 
 const run = async () => {
-  await call('initialize', {
-    clientInfo: { name: 'agent-link', version: '0.2.1' },
-    capabilities: { experimentalApi: true },
-  });
-  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'initialized' }) + '\n');
+  let { call, release } = await openServer();
 
   if (!sessionId) {
     const r = await call('thread/start', {
@@ -136,6 +157,36 @@ const run = async () => {
   }
   if (sessionId) emit({ type: 'init', session_id: sessionId });
   if (!sessionId) done('error', 'thread/start 未返回会话 id');
+
+  // queue/add accepts input only. Verify an explicit next-turn selection
+  // on the same thread before the one and only enqueue attempt.
+  if (opt.model || opt.effort) {
+    const timer = setTimeout(() => done('error', '核对模型超时，消息未发送。'), 30000);
+    try {
+      const read = async () => (await call('thread/read', { threadId: sessionId })).thread;
+      const current = await read();
+      if (!matches(current)) {
+        if (current?.id !== sessionId) throw new Error('会话已变化，消息未发送。');
+        if (opt.session) {
+          const queue = await call('thread/queue/list', { threadId: sessionId });
+          if (current.status?.type === 'active' || !Array.isArray(queue.data) || queue.data.length) {
+            throw new Error('当前会话仍在执行或排队，请稍后重试。消息未发送。');
+          }
+          const resumed = await call('thread/resume', { threadId: sessionId, excludeTurns: true });
+          if (resumed.thread?.id !== sessionId || resumed.thread.status?.type === 'active') {
+            throw new Error('当前无法切换模型，消息未发送。');
+          }
+        }
+        await call('thread/settings/update', { threadId: sessionId,
+          ...(opt.model ? { model: opt.model } : {}), ...(opt.effort ? { effort: opt.effort } : {}) });
+        if (opt.session) {
+          await release();
+          ({ call, release } = await openServer());
+        }
+        if (!matches(await read())) throw new Error('模型或思考强度未生效，消息未发送。');
+      }
+    } finally { clearTimeout(timer); }
+  }
 
   const clientId = randomUUID();
   try {
