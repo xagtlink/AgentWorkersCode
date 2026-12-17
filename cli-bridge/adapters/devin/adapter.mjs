@@ -53,14 +53,14 @@ const sessions = ({ id, limit, before } = {}) => {
   finally { try { handle.close(); } catch {} }
 };
 
-const transcript = (id) => {
+const transcript = (id, _mine, dated = false) => {
   const handle = db();
   if (!handle) return null;
   try {
     const rows = handle.prepare(
-      `SELECT chat_message FROM message_nodes WHERE session_id = ? ORDER BY created_at`).all(id)
+      `SELECT chat_message, created_at FROM message_nodes WHERE session_id = ? ORDER BY created_at, rowid`).all(id)
       .map((r) => { try { const m = JSON.parse(r.chat_message);
-        return { role: m.role, text: String(m.content ?? '') }; }
+        return { role: m.role, text: String(m.content ?? ''), ...(dated ? { occurredAt: at(r.created_at) } : {}) }; }
       catch { return null; } })
       .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && m.text.trim());
     // The CLI sometimes double-writes a node — collapse consecutive

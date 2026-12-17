@@ -220,7 +220,7 @@ const sessionFile = async (id, mine) => {
   }
 };
 
-const transcript = async (id, mine) => {
+const transcript = async (id, mine, dated = false) => {
   const file = await sessionFile(id, mine);
   if (!file) return null;
   try {
@@ -233,7 +233,7 @@ const transcript = async (id, mine) => {
       const text = (p.content ?? []).filter(c => typeof c?.text === 'string')
         .map(c => c.text).join('\n').trim();
       if (text && !text.startsWith('<') && !(p.role === 'user' && text.startsWith('# AGENTS.md'))) {
-        out.push({ role: p.role, text });
+        out.push({ role: p.role, text, ...(dated ? { occurredAt: row.timestamp } : {}) });
       }
     }
     return out;

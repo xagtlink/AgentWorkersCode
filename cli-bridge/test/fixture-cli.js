@@ -141,6 +141,24 @@ if (conf.codex) {
   emit({ type: 'turn.completed' });
   process.exit(0);
 }
+if (conf.branchStream) {
+  emit({ type: 'assistant', message: { content: [{ type: 'text', text: '按日统计' }] } });
+  const stream = event => emit({ type: 'stream_event', event });
+  stream({ type: 'message_start' });
+  stream({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'private' } });
+  stream({ type: 'content_block_stop', index: 0 });
+  stream({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: '周一' } });
+  const timer = setInterval(() => {
+    if (!existsSync(conf.branchStream)) return;
+    clearInterval(timer);
+    stream({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: '两次' } });
+    stream({ type: 'content_block_stop', index: 1 });
+    emit({ type: 'assistant', message: { content: [{ type: 'text', text: '周一两次' }] } });
+    emit({ type: 'result', subtype: 'success', session_id: sid, result: '周一两次' });
+  }, 20);
+  setTimeout(() => process.exit(1), 12000).unref();
+  return;
+}
 if (conf.queued) {
   emit({ type: 'queued' });
   emit({ type: 'result', subtype: 'queued', session_id: sid });

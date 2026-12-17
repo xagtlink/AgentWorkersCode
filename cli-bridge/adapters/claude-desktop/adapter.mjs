@@ -144,7 +144,7 @@ const sessions = ({ id, limit, before, mine } = {}) => {
   return out;
 };
 
-const transcript = (id, mine) => {
+const transcript = (id, mine, dated = false) => {
   const file = transcriptFile(id);
   if (!file) return null;
   try {
@@ -161,7 +161,7 @@ const transcript = (id, mine) => {
       const text = (typeof c === 'string' ? [c] : (c ?? [])
         .filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text))
         .join('\n').trim();
-      if (text && !text.startsWith('<')) out.push({ role: row.type, text });
+      if (text && !text.startsWith('<')) out.push({ role: row.type, text, ...(dated ? { occurredAt: row.timestamp } : {}) });
     }
     return out;
   } catch { return null; }

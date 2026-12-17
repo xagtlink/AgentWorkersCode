@@ -1649,6 +1649,77 @@ test('mail proxy: no member link answers MAIL_CHANNEL_OFF', async () => {
   } finally { h.close(); }
 });
 
+for (const engine of ['claude', 'claude-desktop']) {
+  test(engine + ' side answer grows after a complete block and seals only visible text once', async () => {
+    const h = await serve({}, null, engine);
+    try {
+      const run = await h.launch('initial turn');
+      await h.terminal(run.body.taskId);
+      const path = '/local/v1/tasks/' + run.body.taskId + '/questions';
+      const gate = join(h.home, 'finish-stream');
+      h.setConf({ branchStream: gate });
+      const receipt = await h.call(path, { requestKey: randomUUID(), question: '按日统计下' });
+      assert.equal(receipt.status, 200, receipt.text);
+      const read = async () => (await h.call(path)).body.items[0];
+      await wait(async () => (await read()).progress?.includes('周一'));
+      const live = await read();
+      assert.equal(live.state, 'RUNNING');
+      assert.equal(live.progress, '按日统计\n周一');
+      assert.ok(!JSON.stringify(live).includes('private'));
+      writeFileSync(gate, 'ok');
+      await wait(async () => (await read()).state === 'SUCCEEDED');
+      const result = await read();
+      assert.equal(result.answer, '按日统计\n周一两次');
+      assert.equal(result.progress, undefined);
+    } finally { h.close(); }
+  });
+}
+
+test('Devin daily follow-up uses dated frozen evidence and no Claude shell commands', async () => {
+  const sessionId = randomUUID(), root = randomUUID(), other = randomUUID();
+  const legacy = (id, text) => ({
+    questionId: id, threadId: id, sourceEngine: 'devin', engine: 'claude-desktop',
+    state: 'SUCCEEDED', question: '拉取了几次', answer: '两轮', threadSource: text,
+  });
+  const h = await serve({}, null, 'claude-desktop', { [sessionId]: [
+    legacy(root, 'User: 同步仓库\n\nAssistant: 同步完成'),
+    legacy(other, 'User: 原始内容'),
+  ] });
+  try {
+    const folder = join(h.home, '.local', 'share', 'devin', 'cli');
+    mkdirSync(folder, { recursive: true });
+    const db = new DatabaseSync(join(folder, 'sessions.db'));
+    db.exec('CREATE TABLE sessions (id, title, working_directory, last_activity_at, hidden); CREATE TABLE message_nodes (session_id, chat_message, created_at)');
+    db.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?, 0)').run(sessionId, 'qa', h.project, 1797493500);
+    const insert = db.prepare('INSERT INTO message_nodes VALUES (?, ?, ?)');
+    insert.run(sessionId, JSON.stringify({ role: 'user', content: '同步仓库' }), 1797493500);
+    insert.run(sessionId, JSON.stringify({ role: 'assistant', content: '同步完成' }), 1797493600);
+    db.close();
+    const path = '/local/v1/history/questions';
+    for (const parentQuestionId of [root, other, undefined]) {
+      const receipt = await h.call(path, { sessionId, engine: 'claude-desktop', question: '按日统计下',
+        requestKey: randomUUID(), parentQuestionId });
+      assert.equal(receipt.status, 200, receipt.text);
+      const answer = await wait(async () => {
+        const row = (await h.call(path + '/' + receipt.body.result.questionId)).body;
+        return row.state === 'SUCCEEDED' && row;
+      });
+      assert.equal(answer.answer, 'fixture reply');
+      const args = h.argvLines().at(-1);
+      const prompt = args[args.indexOf('-p') + 1];
+      assert.equal(args[args.indexOf('--tools') + 1], 'WebSearch,WebFetch');
+      assert.ok(args.includes('--strict-mcp-config'));
+      if (parentQuestionId === other) {
+        assert.match(prompt, /原始内容/);
+        assert.doesNotMatch(prompt, /同步仓库/);
+      } else {
+        assert.match(prompt, /\[2026-12-1[67] .*?\] Assistant: 同步完成/);
+      }
+    }
+    assert.doesNotMatch((await h.call(path)).text, /threadSource|datedSource/);
+  } finally { h.close(); }
+});
+
 test('side search reports actual model, scopes cancellation to its attempt and retries cleanly', async () => {
   const h = await serve();
   try {

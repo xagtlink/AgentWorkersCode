@@ -897,7 +897,7 @@ const toolResultText = (block) => {
     : Array.isArray(c) ? c.map(x => typeof x?.text === 'string' ? x.text : '').join('\n') : '';
 };
 
-const transcriptMessages = (file, data = decodeSession(file), rich = false) => {
+const transcriptMessages = (file, data = decodeSession(file), rich = false, dated = false) => {
   if (file.endsWith('.json')) {
     const chat = JSON.parse(data);
     return (Array.isArray(chat.messages) ? chat.messages : []).flatMap(message => {
@@ -909,7 +909,7 @@ const transcriptMessages = (file, data = decodeSession(file), rich = false) => {
     });
   }
   const out = [];
-  let turn;
+  let turn, occurredAt;
   const edits = new Set(), lastByTurn = new Map();
   // kind: 'message' (default) | 'tool_use' | 'tool_result' | 'thinking' —
   // block-level items are what makes a long-poll feed feel live instead of
@@ -920,12 +920,13 @@ const transcriptMessages = (file, data = decodeSession(file), rich = false) => {
     // Whole-body <…> snapshots (desktop env-context/app-event injections)
     // are noise for reading — dropped from user/assistant text only.
     if ((!kind || kind === 'message') && t.startsWith('<')) return;
-    out.push({ role, text: rich ? text : t, ...(kind && kind !== 'message' ? { kind } : {}), ...extra });
+    out.push({ role, text: rich ? text : t, ...(dated ? { occurredAt } : {}), ...(kind && kind !== 'message' ? { kind } : {}), ...extra });
     if (rich && turn && (role === 'assistant' || role === 'tool')) lastByTurn.set(turn, out.length - 1);
   };
   for (const line of data.split('\n')) {
     if (!line.trim()) continue;
     let row; try { row = JSON.parse(line); } catch { continue; }
+    if (dated) occurredAt = row.timestamp;
     const p = row.payload;
     if (rich) {
       if (typeof p?.turn_id === 'string' && (row.type === 'turn_context' || row.type === 'event_msg')) turn = p.turn_id;
@@ -1165,7 +1166,7 @@ const loadAdapters = async () => {
         const raw = ad.store;
         STORES[id] = {
           sessions: (o) => raw.sessions({ ...o, mine: ownSpawnedIds() }),
-          transcript: (sessionId) => raw.transcript(sessionId, ownSpawnedIds()),
+          transcript: (sessionId, dated = false) => raw.transcript(sessionId, ownSpawnedIds(), dated),
           ...(raw.generationFacts ? { generationFacts: (id) => raw.generationFacts(id) } : {}),
           ...(raw.generationModel ? { generationModel: (id) => raw.generationModel(id) } : {}),
           row: (sessionId) => raw.row(sessionId, ownSpawnedIds()),
@@ -2274,8 +2275,13 @@ const SIDE_QUESTION_MARK = 'You are answering a side question';
 
 // A thread belongs to exactly one source collection. Capture the source only on
 // the first turn; later turns add that thread's own exchanges to the prompt.
-const questionSource = (messages) => (messages ?? []).slice(-30)
-  .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.text.slice(0, 2000)}`)
+const questionClock = new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23' });
+const questionSource = (messages, dated = true) => (messages ?? []).slice(-30)
+  .map((m) => {
+    const at = dated && m.occurredAt ? new Date(m.occurredAt) : null;
+    const stamp = at && Number.isFinite(+at) ? `[${questionClock.format(at)}] ` : '';
+    return `${stamp}${m.role === 'user' ? 'User' : 'Assistant'}: ${m.text.slice(0, 2000)}`;
+  })
   .join('\n\n').slice(-16000);
 
 function questionThread(rows, parentId, engine) {
@@ -2337,7 +2343,7 @@ function stopQuestion(rows, body, scope) {
 }
 
 function publicQuestion(q) {
-  const { threadSource, sourceCwd, sourceEngine, pinnedCwd, workspaceRoot, ...visible } = q;
+  const { threadSource, datedSource, sourceCwd, sourceEngine, pinnedCwd, workspaceRoot, ...visible } = q;
   return visible;
 }
 
@@ -2362,9 +2368,13 @@ const runSideQuestion = (t, q, previous, route = null) => {
       ? [`Assistant: ${turn.answer}`] : [])]).join('\n\n').slice(-24000);
   const instruction =
     `${SIDE_QUESTION_MARK} about a separate ${t.engineId} work session. `
+    + `The following excerpt contains at most 30 messages. Times are in ${questionClock.resolvedOptions().timeZone}. `
+    + 'For dates or frequency, state the excerpt range, count only visible events, and never infer dates from Git commits. If times are missing, say so. '
     + `Its transcript follows between markers — read-only context; do not continue its work.\n\n`
     + `<<<SESSION-TRANSCRIPT\n${transcript}\nSESSION-TRANSCRIPT>>>\n\n`
     + (conversation ? `Earlier turns of this side conversation:\n<<<SIDE-CONVERSATION\n${conversation}\nSIDE-CONVERSATION>>>\n\n` : '')
+    + 'For lengthy answers, share verified findings as they become available, in short user-facing sections. '
+    + 'Do not narrate private reasoning or invent progress.\n'
     + `Side question (answer in the question's own language): ${q.question}`;
   // Same-engine questions inherit the task's model choice unless the asker
   // pinned one; foreign engines get only an explicit pick (model:'' skips
@@ -2376,6 +2386,11 @@ const runSideQuestion = (t, q, previous, route = null) => {
   const argv = eng.argv(instruction, null, {...stub,cwd,pinnedCwd:cwd,phoneTools:false,botMcp:undefined}, {...SPAWN_CTX,projectDir:cwd}, bin);
   // Stream-capable engines call growLive/sealLive on the probe — give it a
   // throwaway message list so delta handling works without a real task row.
+  // A transcript question cannot respond to interactive shell approvals.
+  // Keep web lookup available without launching local commands to infer dates.
+  if (!t.taskId && (q.engine === 'claude' || q.engine === 'claude-desktop')) {
+    argv.push('--tools', 'WebSearch,WebFetch', '--strict-mcp-config');
+  }
   const probe = { publicMessages: [], sideQuestion: true };
   const account = !!route?.chatgpt;
   const child = spawn(account ? process.execPath : bin.cmd,
@@ -2422,24 +2437,30 @@ const runSideQuestion = (t, q, previous, route = null) => {
     q.activity = searches.values().next().value;
     if (q.activity !== before || priorModel !== q.actualModel) save();
   };
-  const chunks = [];
+  // Keep plain completed messages and live deltas on the same timeline.
+  // A completed introduction must not hide subsequent streamed blocks.
+  const answerText = (completedOnly) => probe.publicMessages
+    .filter(m => m.role === 'assistant' && (!completedOnly || m.textComplete !== false))
+    .map(m => m.text).filter(Boolean).join('\n').slice(0, 8000);
   let lastProgressFlush = 0;
   const flushProgress = () => {
-    const partial = (chunks.join('\n')
-      || probe.publicMessages.filter((m) => m.role === 'assistant').map((m) => m.text).join('\n'))
-      .slice(0, 8000);
+    const partial = answerText(false);
     if (partial === (q.progress ?? '')) return;
     q.progress = partial;
     const at = Date.now();
     if (at - lastProgressFlush >= 1500) { lastProgressFlush = at; save(); }
   };
-  const collect = (role, text) => { if (role === 'assistant' && text.trim()) chunks.push(text); };
+  const collect = (role, text, status) => {
+    if (role === 'assistant' && status !== 'FAILED' && text.trim()) {
+      probe.publicMessages.push({ role, text, textComplete: true });
+    }
+  };
   child.on('error', () => { reason ??= 'START_FAILED'; });
   // CLI diagnostics are not answers and can contain private configuration.
   child.stderr.resume();
   let buf = '';
-  child.stdout.on('data', (d) => {
-    buf += d.toString();
+  child.stdout.setEncoding('utf8').on('data', (d) => {
+    buf += d;
     let i;
     while ((i = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, i); buf = buf.slice(i + 1);
@@ -2460,12 +2481,10 @@ const runSideQuestion = (t, q, previous, route = null) => {
     liveQuestions.delete(q.questionId);
     delete q.activity;
     q.answeredAt = now();
-    // Delta-streaming engines seal the live row instead of re-adding the text,
-    // so completed probe messages are the fallback source of the answer.
-    const sealed = probe.publicMessages
-      .filter((m) => m.role === 'assistant' && m.textComplete !== false)
-      .map((m) => m.text).join('\n');
-    q.answer = (chunks.join('\n') || sealed).slice(0, 8000);
+    q.answer = answerText(true);
+    if (!q.answer.trim() && verdict === 'SUCCEEDED' && typeof probe.output === 'string') {
+      q.answer = probe.output.slice(0, 8000);
+    }
     delete q.progress;
     if (!reason && (code !== 0 || verdict === 'FAILED' || verdict === 'QUEUED' || !q.answer.trim())) reason = 'NO_ANSWER';
     if (reason) {
@@ -4542,12 +4561,20 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       if (previousRoot) {
         sessionEngine = previousRoot.sourceEngine ?? ENGINE;
         sessionCwdValue = previousRoot.sourceCwd;
+        // Only restore dates on legacy frozen Devin excerpts when the original
+        // transcript still matches byte for byte. Never import later messages.
+        if (sessionEngine === 'devin' && !previousRoot.datedSource && STORES.devin) {
+          const source = await STORES.devin.transcript(body.sessionId, true);
+          if (source?.length && questionSource(source, false) === previousRoot.threadSource) {
+            transcript = source;
+          }
+        }
       } else {
         for (const [storeEngine, store] of Object.entries(STORES)) {
           const row = await store.row(body.sessionId);
           if (row) {
             sessionEngine = storeEngine;
-            transcript = (await store.transcript(row.id)) ?? [];
+            transcript = (await store.transcript(row.id, true)) ?? [];
             sessionCwdValue = row.cwd ?? null;
             break;
           }
@@ -4555,7 +4582,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         if (sessionEngine === null) {
           const file = vendorFile(ENGINE, body.sessionId);
           if (!file) fail('SESSION_NOT_FOUND', 404);
-          sessionEngine = ENGINE; transcript = transcriptMessages(file); sessionCwdValue = sessionCwd(file);
+          sessionEngine = ENGINE; transcript = transcriptMessages(file, undefined, false, true); sessionCwdValue = sessionCwd(file);
         }
         if (!transcript?.length) fail('SESSION_EMPTY', 409);
       }
@@ -4575,7 +4602,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         ...questionDirectory(body,previous,questionId,sessionCwdValue),
         questionId, engine: qengine, threadId: previous?.root.questionId ?? questionId,
         ...(previous ? { parentQuestionId: body.parentQuestionId } : {
-          threadSource: questionSource(transcript), sourceCwd: sessionCwdValue, sourceEngine: sessionEngine }),
+          threadSource: questionSource(transcript), datedSource: true, sourceCwd: sessionCwdValue, sourceEngine: sessionEngine }),
         question: body.question.slice(0, 4096), answer: '', state: 'RUNNING',
         askedAt: now(), answeredAt: '',
         ...(body.model ? { model: body.model } : {}),
@@ -4589,6 +4616,10 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         state: 'SUCCEEDED', result: { questionId: q.questionId, sessionId: body.sessionId, threadId: q.threadId },
         hash,
       };
+      if (previousRoot && transcript?.length && attempt.previous?.root === previousRoot) {
+        previousRoot.threadSource = questionSource(transcript);
+        previousRoot.datedSource = true;
+      }
       save();
       // Stub task: the transcript plays publicMessages, engine/cwd label the
       // question and pick the spawn dir. model stays unset — a same-engine
