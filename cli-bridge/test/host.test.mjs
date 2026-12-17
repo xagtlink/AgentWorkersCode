@@ -1287,6 +1287,32 @@ test('codex-desktop follow-up keeps its execution unknown when only queued', asy
   } finally { h.close(); }
 });
 
+test('codex-desktop side questions return the actual answer, never a queue acknowledgement', async () => {
+  const h = await serve({}, null, 'codex-desktop');
+  try {
+    const run = await h.launch('initial turn');
+    const id = run.body.taskId;
+    await h.terminal(id);
+    const path = '/local/v1/tasks/' + id + '/questions';
+    for (const conf of [{ desktopReply: 'only this answer' }, { queued: true }]) {
+      h.setConf(conf);
+      const receipt = await h.call(path, { requestKey: randomUUID(), question: 'What changed?' });
+      assert.equal(receipt.status, 200, receipt.text);
+      const result = await wait(async () => {
+        const q = (await h.call(path)).body.items.find(item => item.questionId === receipt.body.result.questionId);
+        return q && TERMINAL.has(q.state) && q;
+      });
+      if (conf.queued) {
+        assert.equal(result.state, 'FAILED');
+        assert.equal(result.failureCode, 'NO_ANSWER');
+      } else {
+        assert.equal(result.state, 'SUCCEEDED');
+        assert.equal(result.answer, conf.desktopReply);
+      }
+    }
+  } finally { h.close(); }
+});
+
 test('codex-desktop follow-up receipt returns the streamed answer for its round', async () => {
   const h = await serve({}, null, 'codex-desktop');
   try {

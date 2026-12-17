@@ -416,6 +416,9 @@ export default {
       if (row.type === 'init' && typeof row.session_id === 'string') {
         task.nativeSessionId = row.session_id;
       }
+      // The side-question collector treats assistant messages as answers.
+      // Queue acknowledgements belong only in the main task timeline.
+      if (task.sideQuestion && (row.type === 'queued' || row.type === 'turn_started')) return null;
       if (row.type === 'queued') {
         addMessage('assistant', '已排入 Codex 桌面会话队列…');
         return null;

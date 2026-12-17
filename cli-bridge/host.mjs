@@ -2350,7 +2350,7 @@ const runSideQuestion = (t, q, previous, route = null) => {
   const argv = eng.argv(instruction, null, stub, SPAWN_CTX, bin);
   // Stream-capable engines call growLive/sealLive on the probe — give it a
   // throwaway message list so delta handling works without a real task row.
-  const probe = { publicMessages: [] };
+  const probe = { publicMessages: [], sideQuestion: true };
   const account = !!route?.chatgpt;
   const child = spawn(account ? process.execPath : bin.cmd,
     account ? [join(dirname(fileURLToPath(import.meta.url)), 'adapters', 'codex', 'bot-turn.mjs')] : [...bin.pre, ...argv, ...(route?.args ?? [])], {
@@ -2441,7 +2441,7 @@ const runSideQuestion = (t, q, previous, route = null) => {
       .map((m) => m.text).join('\n');
     q.answer = (chunks.join('\n') || sealed).slice(0, 8000);
     delete q.progress;
-    if (!reason && (code !== 0 || verdict === 'FAILED' || !q.answer.trim())) reason = 'NO_ANSWER';
+    if (!reason && (code !== 0 || verdict === 'FAILED' || verdict === 'QUEUED' || !q.answer.trim())) reason = 'NO_ANSWER';
     if (reason) {
       q.failureCode = reason;
       q.answer = ({
