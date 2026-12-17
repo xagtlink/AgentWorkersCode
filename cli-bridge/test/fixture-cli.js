@@ -26,6 +26,7 @@ try { conf = JSON.parse(readFileSync(process.env.FIXTURE_CONF ?? '', 'utf8')); }
 const argv = process.argv.slice(2);
 // The bridge's startup engineVersion probe also runs us — keep the log to
 // real turn invocations so tests can count dispatches.
+if (conf.cwdLog && !argv.includes('--version')) appendFileSync(conf.cwdLog, process.cwd() + '\n');
 if (conf.argvLog && !argv.includes('--version')) appendFileSync(conf.argvLog, JSON.stringify(argv) + '\n');
 if (argv.includes('--version')) { console.log('fixture-cli 0.0.0'); process.exit(0); }
 if (conf.ccLog) {

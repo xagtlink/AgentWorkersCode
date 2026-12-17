@@ -41,8 +41,9 @@ const wait = async (fn, n = 400, gap = 25) => {
   throw last ?? new Error('WAIT_TIMEOUT');
 };
 
-async function serve(env = {}, executableOverride = null, engine = 'claude') {
+async function serve(env = {}, executableOverride = null, engine = 'claude', initialQuestions = null, args = []) {
   const state = mkdtempSync(join(tmpdir(), 'cb-state-'));
+  if (initialQuestions) writeFileSync(join(state, 'ledger.json'), JSON.stringify({ sessionQuestions: initialQuestions }));
   const project = mkdtempSync(join(tmpdir(), 'cb-project-'));
   const home = mkdtempSync(join(tmpdir(), 'cb-home-'));
   const desktopProcesses = join(home, 'desktop-processes');
@@ -66,7 +67,7 @@ async function serve(env = {}, executableOverride = null, engine = 'claude') {
   if (process.platform !== 'win32') chmodSync(FIXTURE, 0o755);
   const child = spawn(process.execPath, [HOST, 'serve',
     '--engine', engine, '--state', state, '--port', String(port),
-    '--project', project,
+    '--project', project, ...args,
     ...(executableOverride === 'none' ? [] : ['--executable', executable])], {
     env: { ...process.env, WORKER_LOCAL_TOKEN: TOKEN, HOME: home, USERPROFILE: home,
       ...(desktopApp && process.platform === 'darwin' ? { PATH: bin + ':' + process.env.PATH } : {}),
@@ -2190,3 +2191,73 @@ test('OpenCode uses only run flags supported by the selected executable', async 
     }
   } finally { rmSync(dir, { recursive:true, force:true }); }
 });
+
+test('phone default isolates actual CLI cwd, Codex -C and pinned branch follow-ups', async () => {
+  const h = await serve({},null,'codex',null,['--phone-default','1']);
+  try {
+    const cwdLog=join(h.state,'locations');
+    h.setConf({cwdLog,codex:true});
+    const first=(await h.launch('first')).body.taskId;
+    await h.terminal(first);
+    const second=(await h.launch('second')).body.taskId;
+    await h.terminal(second);
+    const root=realpathSync(h.project);
+    const locations=()=>readFileSync(cwdLog,'utf8').trim().split('\n');
+    assert.deepEqual(locations(),[join(root,first),join(root,second)]);
+    const other=join(root,'other');
+    mkdirSync(other);
+    const override=await h.launch('must not run',{cwd:other});
+    assert.equal(override.status,409);
+    const info=await h.call('/local/v1/task-preflights',{projectId:'workspace',engineId:'codex'});
+    assert.deepEqual(info.body.workspaces,[h.project]);
+    const questionTarget={backendStoreId:'other',projectId:'other',engineId:'codex'};
+    const path='/local/v1/tasks/'+first+'/questions';
+    const ask=(parentQuestionId)=>h.call(path,{requestKey:randomUUID(),question:'branch',engine:'codex',
+      questionTarget,resolvedQuestionWorkspace:{...questionTarget,root:other,isolated:true},parentQuestionId});
+    const result=await ask();
+    assert.equal(result.status,200,result.text);
+    const id=result.body.result.questionId;
+    await wait(async()=> (await h.call(path)).body.items[0]?.state==='SUCCEEDED');
+    const branch=join(other,id);
+    assert.equal(locations()[2],branch);
+    const follow=await ask(id);
+    assert.equal(follow.status,200,follow.text);
+    await wait(async()=> (await h.call(path)).body.items.filter(q=>q.state==='SUCCEEDED').length===2);
+    assert.equal(locations()[3],branch);
+    assert.deepEqual(h.argvLines().map(args=>args[args.indexOf('-C')+1]),locations());
+    rmSync(branch,{recursive:true});
+    const missing=await ask(follow.body.result.questionId);
+    assert.equal(missing.status,409,missing.text);
+    assert.equal(missing.body.code,'WORKSPACE_UNAVAILABLE');
+    assert.equal(locations().length,4);
+  } finally { h.close(); }
+});
+
+for (const engine of ['codex','claude','codex-desktop','claude-desktop']) {
+  test(engine + ' phone draft reuses one folder and refuses a missing cwd before dispatch', async () => {
+    const h=await serve({},null,engine,null,['--phone-default','1']);
+    try {
+      const cwdLog=join(h.state,'cwd.log');
+      h.setConf({cwdLog,codex:engine==='codex'});
+      const requestKey=randomUUID();
+      const draft=await h.launch('',{requestKey});
+      assert.equal(draft.status,200,draft.text);
+      const id=draft.body.taskId;
+      assert.equal((await h.launch('',{requestKey})).body.taskId,id);
+      const folder=join(realpathSync(h.project),id);
+      assert.ok(existsSync(folder));
+      assert.equal(existsSync(cwdLog),false);
+      const send=async content=>h.call('/local/v1/tasks/'+id+'/messages',{
+        ...pins(await h.facts(id)),kind:'NATIVE_FOLLOW_UP',requestKey:randomUUID(),content});
+      const message=await send('start');
+      assert.equal(message.status,200,message.text);
+      await h.quiescent(id);
+      assert.equal(readFileSync(cwdLog,'utf8').trim(),folder);
+      rmSync(folder,{recursive:true});
+      const rejected=await send('continue');
+      assert.equal(rejected.status,409,rejected.text);
+      assert.equal(rejected.body.code,'WORKSPACE_UNAVAILABLE');
+      assert.equal(readFileSync(cwdLog,'utf8').trim(),folder);
+    } finally { h.close(); }
+  });
+}

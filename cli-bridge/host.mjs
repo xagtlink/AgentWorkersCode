@@ -528,7 +528,7 @@ const ENGINES = {
         ...(sessionId
           ? ['exec', 'resume', sessionId, instruction, '--json', '--skip-git-repo-check',
              '-c', `sandbox_mode="${sandbox}"`]
-          : ['exec', instruction, '--json', '-C', task?.botMcp || task?.botExecution ? (task.cwd ?? PROJECT_DIR) : PROJECT_DIR,
+          : ['exec', instruction, '--json', '-C', task?.cwd ?? PROJECT_DIR,
              '-s', sandbox, '--skip-git-repo-check']),
         ...(inj ? ['-c', 'features={hooks=true}', '-c', codexHooksToml(inj)] : []),
         // on-request keeps policy-flagged prompts routable to the
@@ -1943,8 +1943,33 @@ const childEnv = (t) => {
 };
 // A task/adopted session's recorded cwd may have been deleted since — spawn
 // with a missing cwd fails ENOENT and looks like "engine unavailable".
-const spawnCwd = (t) => t.cwd && existsSync(t.cwd) ? t.cwd
-  : existsSync(PROJECT_DIR) ? PROJECT_DIR : homedir();
+const isolatedPhoneWorkspace = opt['phone-default'] === '1';
+function spawnCwd(t) {
+  const cwd = t.cwd || PROJECT_DIR;
+  try {
+    if (isAbsolute(cwd) && statSync(cwd).isDirectory() &&
+        (!t.pinnedCwd || realpathSync(cwd) === t.pinnedCwd)) return cwd;
+  } catch {}
+  fail('WORKSPACE_UNAVAILABLE', 409);
+}
+function privateDirectory(root, id) {
+  const path = join(realpathSync(spawnCwd({cwd:root})), id);
+  try { mkdirSync(path, {mode:0o700}); }
+  catch { fail('WORKSPACE_UNAVAILABLE', 409); }
+  return spawnCwd({cwd:path,pinnedCwd:path});
+}
+function questionDirectory(body, previous, id, source) {
+  const target = body.questionTarget, scope = body.resolvedQuestionWorkspace;
+  const prior = previous?.root;
+  const key = value => value && [value.backendStoreId,value.engineId,value.projectId].join('|');
+  if (prior?.questionTarget && key(prior.questionTarget) !== key(target)) fail('WORKSPACE_CHANGED',409);
+  if (target && (!scope || key(scope) !== key(target) || !isAbsolute(scope.root))) fail('WORKSPACE_CHANGED',409);
+  const root = realpathSync(spawnCwd({cwd:target ? scope.root : source || PROJECT_DIR}));
+  if (prior?.workspaceRoot && prior.workspaceRoot !== root) fail('WORKSPACE_CHANGED',409);
+  const cwd = prior?.pinnedCwd ? spawnCwd({cwd:prior.pinnedCwd,pinnedCwd:prior.pinnedCwd})
+    : (target ? scope.isolated : isolatedPhoneWorkspace) ? privateDirectory(root,id) : root;
+  return { workspaceRoot:root, pinnedCwd:cwd, ...(target ? {questionTarget:target} : {}) };
+}
 
 /** §3/§4 context pack for an adopted FOREIGN session — the target CLI never
  * saw the transcript, so it rides inside the spawned instruction while the
@@ -2017,19 +2042,19 @@ const routeFor = t => {
 const dispatch = (t, instruction, requestKey, displayText, materials = [], route = null) => {
   // Capture changes during this execution. Keep the prior sealed files
   // readable while a follow-up is running.
-  if (!t.cwd || t.cwd === PROJECT_DIR) {
-    t.baseline = [...inventory()].map(([p, v]) => ({ p, s: v.s, m: v.m }));
+  if (!t.cwd || t.cwd === PROJECT_DIR || t.privateWorkspace) {
+    t.baseline = [...inventory(spawnCwd(t))].map(([p, v]) => ({ p, s: v.s, m: v.m }));
   }
   t.imageHarvestAfterMs = Date.now();
   const prompt = t.botMcp && !t.nativeSessionId ? t.botMcp.instructions + '\n\n' + instruction : instruction;
   const executionApproval = executionPolicy(t) && ['codex', 'codex-desktop'].includes(ENGINE) && t.accessMode !== 'open';
   // External ChatGPT login exists only on app-server, including full-access turns.
   const phoneBot = (t.botMcp && t.accessMode !== 'open') || executionApproval || !!route?.chatgpt;
-  const cwd = t.botMcp ? t.cwd ?? PROJECT_DIR : spawnCwd(t);
+  const cwd = spawnCwd(t);
   const images = t.workbenchPolicy && materials.length ? nativeImages(ENGINE, materials) : [];
   const claudeInput = ENGINE === 'claude' && images.length > 0;
   const argv = phoneBot ? [join(dirname(fileURLToPath(import.meta.url)), 'adapters', 'codex', 'bot-turn.mjs')]
-    : [...resolved.pre, ...engine.argv(prompt, t.nativeSessionId, t, SPAWN_CTX, resolved)];
+    : [...resolved.pre, ...engine.argv(prompt, t.nativeSessionId, t, {...SPAWN_CTX,projectDir:cwd}, resolved)];
   if (!phoneBot && route) argv.push(...route.args);
   if (claudeInput) {
     const print = argv.indexOf('-p', resolved.pre.length);
@@ -2312,7 +2337,7 @@ function stopQuestion(rows, body, scope) {
 }
 
 function publicQuestion(q) {
-  const { threadSource, sourceCwd, sourceEngine, ...visible } = q;
+  const { threadSource, sourceCwd, sourceEngine, pinnedCwd, workspaceRoot, ...visible } = q;
   return visible;
 }
 
@@ -2347,21 +2372,22 @@ const runSideQuestion = (t, q, previous, route = null) => {
   const stub = q.engine === ENGINE
     ? (q.model || q.effort ? { ...t, ...(q.model ? { model: q.model } : {}), ...(q.effort ? { effort: q.effort } : {}) } : t)
     : { model: q.model ?? '', effort: q.effort };
-  const argv = eng.argv(instruction, null, stub, SPAWN_CTX, bin);
+  const cwd = spawnCwd({cwd:q.pinnedCwd,pinnedCwd:q.pinnedCwd});
+  const argv = eng.argv(instruction, null, {...stub,cwd,pinnedCwd:cwd,phoneTools:false,botMcp:undefined}, {...SPAWN_CTX,projectDir:cwd}, bin);
   // Stream-capable engines call growLive/sealLive on the probe — give it a
   // throwaway message list so delta handling works without a real task row.
   const probe = { publicMessages: [], sideQuestion: true };
   const account = !!route?.chatgpt;
   const child = spawn(account ? process.execPath : bin.cmd,
     account ? [join(dirname(fileURLToPath(import.meta.url)), 'adapters', 'codex', 'bot-turn.mjs')] : [...bin.pre, ...argv, ...(route?.args ?? [])], {
-    cwd: spawnCwd(t), env: turnEnv(t, route), stdio: [account ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    cwd, env: turnEnv({...t,cwd,pinnedCwd:q.pinnedCwd}, route), stdio: [account ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
   if (account) {
     child.stdin.on('error', () => {});
     child.stdin.end(JSON.stringify({command:bin.cmd, argv:[...bin.pre,'app-server','--stdio', ...route.args,
       ...(stub.effort ? ['-c','model_reasoning_effort='+JSON.stringify(stub.effort)] : [])],
       workbenchCLI:true, chatgptPin:t.workbenchProvider, modelProvider:route.modelProvider,
-      sideQuestion:true, cwd:spawnCwd(t), prompt:instruction, model:stub.model}));
+      sideQuestion:true, cwd, prompt:instruction, model:stub.model}));
   }
   q.attemptId = randomUUID();
   let reason, searchTimer, forceKill, verdict;
@@ -2527,8 +2553,8 @@ const SKIP_DIRS = new Set(['.git', 'node_modules', '.idea', '.vscode', 'target',
 const SECRET_RE = /(?:sk-[A-Za-z0-9_-]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|(?:api[_-]?key|password|access[_-]?token)\s*[:=]\s*["']?[^\s"']{8,})/i;
 const knownSecrets = Object.entries(process.env).filter(([k, v]) => /(?:KEY|PASSWORD|TOKEN|SECRET)$/.test(k) && v && v.length >= 8).map(([, v]) => v);
 
-const inventory = () => {
-  const root = realpathSync(PROJECT_DIR);
+const inventory = (cwd=PROJECT_DIR) => {
+  const root = realpathSync(cwd);
   const map = new Map();
   const walk = (dir, depth) => {
     if (depth > 6 || map.size > 2000) return;
@@ -3422,18 +3448,18 @@ const harvestTextFileRefs = (t) => {
 const sealTurnFiles = (t) => {
   harvestGeneratedImages(t);
   harvestTextFileRefs(t);
-  if (t.cwd && t.cwd !== PROJECT_DIR) return;
+  if (!t.privateWorkspace && t.cwd && t.cwd !== PROJECT_DIR) return;
   try { sealArtifacts(t, true); }
   catch { /* file inventory failure must not change the execution verdict */ }
 };
 
 const sealArtifacts = (t, closedTurn = false) => {
   if (!closedTurn && t.artifactManifest) return t.artifactManifest;
-  if (!t.quiescent || live.has(t.taskId) || (t.cwd && t.cwd !== PROJECT_DIR)) {
+  if (!t.quiescent || live.has(t.taskId) || (!t.privateWorkspace && t.cwd && t.cwd !== PROJECT_DIR)) {
     return { items: [], reasonCode: 'STOP_TO_SEAL_RESULTS' };
   }
-  const root = realpathSync(PROJECT_DIR);
-  const current = inventory();
+  const root = realpathSync(spawnCwd(t));
+  const current = inventory(root);
   const before = new Map((t.baseline ?? []).map((r) => [r.p, r]));
   const names = new Map();
   for (const [rel, cur] of current) {
@@ -3545,7 +3571,7 @@ const preflight = () => {
     ...(ENGINE === 'codex' ? { botMcp: true, botWorkspaceApproval: true } : {}),
     botWorkspaces: projects().filter(inRegisteredProject),
     // Workspace dirs the create form offers for the session's cwd pick.
-    workspaceRoot: PROJECT_DIR,
+    workspaceRoot: PROJECT_DIR, isolatedPhoneWorkspace,
     workspaces: projects(),
     ...(provider ? { provider } : {}),
   };
@@ -3564,6 +3590,7 @@ const projects = () => {
     }
   };
   push(PROJECT_DIR);
+  if (isolatedPhoneWorkspace) return out;
   for (const t of Object.values(ledger.tasks)
       .sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')))) {
     push(t.cwd);
@@ -3576,6 +3603,7 @@ const terminals = terminalSessions(PROJECT_DIR, fail);
 if (cmd === 'serve') terminals.start();
 
 const identity = () => ({
+  questionWorkspaceVersion: 1,
   schemaVersion: 'worker-host/1', storeId: ledger.storeId, storeGuard: 'HEADER_V1',
   bootId: BOOT_ID, currentAvailability: 'AVAILABLE',
   engine: { id: ENGINE, version: engineVersion },
@@ -4492,7 +4520,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
           || !validSessionID(body.sessionId)
           || typeof body.question !== 'string' || !body.question.trim()) fail('INVALID_REQUEST', 400);
       if (Buffer.byteLength(body.question, 'utf8') > 4096) fail('REQUEST_TOO_LARGE', 413);
-      const fingerprint = { s: body.sessionId, q: body.question, e: body.engine ?? null };
+      const fingerprint = { ...(body.questionTarget ? {target:body.questionTarget} : {}), s: body.sessionId, q: body.question, e: body.engine ?? null };
       const legacyHash = digest({ ...fingerprint, model: body.model ?? null });
       const hash = digest({ ...fingerprint, model: body.model ?? null, effort: body.effort ?? null, parent: body.parentQuestionId ?? null });
       const replay = (prior) => {
@@ -4544,6 +4572,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       const previous = questionThread(rows, body.parentQuestionId, qengine);
       const questionId = 'q-' + randomUUID();
       const candidate = {
+        ...questionDirectory(body,previous,questionId,sessionCwdValue),
         questionId, engine: qengine, threadId: previous?.root.questionId ?? questionId,
         ...(previous ? { parentQuestionId: body.parentQuestionId } : {
           threadSource: questionSource(transcript), sourceCwd: sessionCwdValue, sourceEngine: sessionEngine }),
@@ -4635,9 +4664,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     //   - Cross-engine (adoptEngine names the source): the foreign session file
     //     cannot be resumed, so the first follow-up gets a transcript context
     //     pack prepended instead — a handoff, not a native resume.
-    // Adopted turns spawn in the SESSION's own working directory (read from
-    // the file's cwd stamps) — continuing in our project dir would strip the
-    // agent of the codebase the session was actually about.
+    // Native resumes keep the recorded directory. Transcript-only handoffs
+    // execute in the selected target workspace.
     const sharedSession = body.sharedSession === true;
     if (body.sharedSession !== undefined && (!sharedSession || !sharedSessionsSupported
         || body.adoptEngine !== undefined && body.adoptEngine !== ENGINE)) fail('SHARED_SESSION_UNSUPPORTED', 409);
@@ -4826,7 +4854,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       // time — but an adoption's own cwd wins: --resume only finds the
       // transcript under the project it was born in.
       ...(body.cwd ? { cwd: resolve(body.cwd) } : {}),
-      ...(adoption ? { adoption, ...(adoption.cwd ? { cwd: adoption.cwd } : {}) } : {}),
+      ...(adoption ? { adoption, ...(resumeId && adoption.cwd ? { cwd: adoption.cwd } : {}) } : {}),
       ...(body.workbenchProvider ? {workbenchProvider:body.workbenchProvider} : {}),
       ...(chosenModel !== undefined ? { model: chosenModel } : {}),
       ...(chosenEffort !== undefined ? { effort: chosenEffort } : {}),
@@ -4839,9 +4867,15 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       ...(body.phoneTools === false ? { phoneTools: false } : {}),
       ...(botMcp ? { botMcp } : {}),
       ...(body.botExecution === true ? { botExecution: true } : {}), ...(body.workbenchPolicy === true ? { workbenchPolicy:true } : {}),
-      baseline: [...inventory()].map(([p, v]) => ({ p, s: v.s, m: v.m })),
+      baseline: isolatedPhoneWorkspace ? [] : [...inventory()].map(([p, v]) => ({ p, s: v.s, m: v.m })),
     };
     if (adoptId && !forkHandoff && ledger.workbenchHandoffs[adoptId]) fail('SESSION_HANDOFF_LOCKED', 409);
+    if (isolatedPhoneWorkspace && !resumeId) {
+      if (t.cwd && t.cwd !== PROJECT_DIR) fail('WORKSPACE_CHANGED',409);
+      t.cwd = privateDirectory(PROJECT_DIR, t.taskId);
+      t.privateWorkspace = true;
+    }
+    t.pinnedCwd = realpathSync(spawnCwd(t));
     if(body.workbenchProvider)route=routeFor(body);
     ledger.tasks[t.taskId] = t;
     if (adoptId && body.accessMode) ledger.sessionModes[adoptId] = body.accessMode;
@@ -5139,6 +5173,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         fail('TASK_BUSY', 409);
       }
       requireRunnableEngine();
+      spawnCwd(t);
       ledger.requests[body.requestKey] = {
         requestKey: body.requestKey, taskId: t.taskId, operation: body.kind,
         state: 'ACCEPTED', hash: digest({ c: body.content, k: body.kind, m: body.model ?? null, e: body.effort ?? null, a: (body.materials ?? []).map((x) => x?.materialRef ?? null) }),
@@ -5209,8 +5244,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         fail('MODEL_REF_UNKNOWN', 400);
       }
       if (body.effort !== undefined && typeof body.effort !== 'string') fail('INVALID_REQUEST', 400);
-      const legacyHash = digest({ q: body.question, e: qengine });
-      const hash = digest({ q: body.question, e: qengine, m: body.model ?? null, f: body.effort ?? null, parent: body.parentQuestionId ?? null });
+      const legacyHash = digest({ ...(body.questionTarget ? {target:body.questionTarget} : {}), q: body.question, e: qengine });
+      const hash = digest({ ...(body.questionTarget ? {target:body.questionTarget} : {}), q: body.question, e: qengine, m: body.model ?? null, f: body.effort ?? null, parent: body.parentQuestionId ?? null });
       const prior = ledger.requests[body.requestKey];
       if (prior) {
         if (prior.taskId !== t.taskId || (prior.hash !== hash && (body.parentQuestionId !== undefined || prior.hash !== legacyHash))) {
@@ -5224,6 +5259,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       const previous = questionThread(rows, body.parentQuestionId, qengine);
       const questionId = 'q-' + randomUUID();
       const candidate = {
+        ...questionDirectory(body,previous,questionId,body.questionTarget ? undefined : spawnCwd(t)),
         questionId, engine: qengine, threadId: previous?.root.questionId ?? questionId,
         ...(previous ? { parentQuestionId: body.parentQuestionId } : { threadSource: questionSource(t.publicMessages) }),
         question: body.question.slice(0, 4096), answer: '', state: 'RUNNING',
@@ -5274,7 +5310,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       // late callbacks would land inside the new turn.
       if (intent === 'RESUME' && (t.state !== 'PAUSED' || live.has(t.taskId))) fail('NATIVE_ACTION_UNSUPPORTED', 409);
       const route = intent === 'RESUME' ? routeFor(t) : null;
-      if (intent === 'RESUME') requireRunnableEngine();
+      if (intent === 'RESUME') { requireRunnableEngine(); spawnCwd(t); }
       if (intent === 'PAUSE') pauseTask(t); else if (intent === 'STOP') stopTask(t);
       else if (intent === 'ACCESS_MODE') {
         t.accessMode = body.accessMode;
