@@ -1622,6 +1622,39 @@ test('mail proxy: no member link answers MAIL_CHANNEL_OFF', async () => {
   } finally { h.close(); }
 });
 
+test('side search reports actual model, scopes cancellation to its attempt and retries cleanly', async () => {
+  const h = await serve();
+  try {
+    const sessionId = randomUUID();
+    writeClaudeSession(h.home, sessionId, h.project);
+    const path = '/local/v1/history/questions';
+    const ask = (requestKey, parentQuestionId) => h.call(path, { requestKey, sessionId, question: 'search', engine: 'claude', parentQuestionId });
+    h.setConf({ search: true, delayMs: 8000 });
+    const root = (await ask('begin')).body.result.questionId;
+    const read = async () => (await h.call(path + '/' + root)).body;
+    await wait(async () => (await read()).activity === 'WebSearch');
+    const first = await read();
+    assert.equal(first.actualModel, 'provider-model');
+    const stop = { requestKey: 'stop', stopAttemptId: first.attemptId, sessionId };
+    assert.equal((await h.call(path, { ...stop, sessionId: randomUUID() })).status, 409);
+    assert.equal((await h.call(path, stop)).status, 200);
+    await wait(async () => (await read()).failureCode === 'STOPPED');
+    h.setConf({ search: 'unavailable', delayMs: 8000 });
+    await ask('retry', root);
+    assert.equal((await h.call(path, { ...stop, requestKey: 'stale' })).status, 409);
+    await wait(async () => (await read()).failureCode === 'SEARCH_UNAVAILABLE');
+    const failed = await read();
+    assert.notEqual(first.askedAt, failed.askedAt);
+    assert.notEqual(first.attemptId, failed.attemptId);
+    assert.ok(!failed.answer.includes('diagnostic'));
+    h.setConf({ reply: 'done' });
+    await ask('again', root);
+    await wait(async () => (await read()).state === 'SUCCEEDED');
+    assert.equal((await read()).answer, 'done');
+    assert.equal((await read()).failureCode, undefined);
+  } finally { h.close(); }
+});
+
 test('side thread follows only its own answers and freezes the source transcript', async () => {
   const h = await serve();
   try {

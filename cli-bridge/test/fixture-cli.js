@@ -157,6 +157,13 @@ const done = () => {
   process.exit(0);
 };
 emit({ type: 'system', subtype: 'init', session_id: sid });
+if (conf.search) {
+  console.error('[claude-code:unrecognized_model] private diagnostic');
+  emit({ type: 'assistant', message: { model: 'provider-model', content: [{ type: 'tool_use', id: 'search-1', name: 'WebSearch', input: {} }] } });
+  if (conf.search === 'unavailable') emit({ type: 'user', message: { content: [
+    { type: 'tool_result', tool_use_id: 'search-1', content: "I don't have a web search tool available in this session" },
+  ] } });
+}
 if (Array.isArray(conf.deltas) && conf.deltas.length) {
   // A transcript file with the user row exists from the start (as a real CLI
   // writes); the sealed assistant row lands just before the result emit.

@@ -2241,7 +2241,7 @@ const pauseTask = (t) => {
   t.updatedAt = now();
 };
 
-const liveQuestions = new Map(); // questionId -> ChildProcess
+const liveQuestions = new Map(); // questionId -> stop this attempt
 
 /** First-words marker of our detached side-question turns — used to filter
  * their session debris out of /local/v1/history. */
@@ -2283,9 +2283,32 @@ function questionAttempt(rows, candidate, previous) {
   if (last?.state !== 'FAILED' || last.question !== candidate.question) {
     return { question: candidate, rows: appendQuestion(rows, candidate), previous };
   }
-  Object.assign(last, { state: 'RUNNING', answer: '', answeredAt: '' });
+  Object.assign(last, { state: 'RUNNING', answer: '', askedAt: candidate.askedAt, answeredAt: '' });
+  for (const key of ['failureCode', 'attemptId', 'actualModel', 'activity']) delete last[key];
   delete last.progress;
   return { question: last, rows, previous: { root: previous.root, turns: previous.turns.slice(0, -1) } };
+}
+
+function stopQuestion(rows, body, scope) {
+  const { requestKey, stopAttemptId } = body;
+  if (typeof requestKey !== 'string' || !requestKey || typeof stopAttemptId !== 'string'
+      || !stopAttemptId || body.question !== undefined) fail('INVALID_REQUEST', 400);
+  const hash = digest({ stopAttemptId, ...scope });
+  const prior = ledger.requests[requestKey];
+  if (prior) {
+    if (prior.hash !== hash) fail('IDEMPOTENCY_PAYLOAD_MISMATCH', 409);
+    return receipt(prior);
+  }
+  const q = rows.find(row => row.attemptId === stopAttemptId);
+  const stop = q && liveQuestions.get(q.questionId);
+  if (!stop || q.state !== 'RUNNING') fail('QUESTION_THREAD_CHANGED', 409);
+  stop('STOPPED');
+  ledger.requests[requestKey] = {
+    requestKey, ...scope, operation: scope.taskId ? 'QUESTION' : 'SESSION_QUESTION',
+    state: 'SUCCEEDED', hash, result: { questionId: q.questionId, stopRequested: true },
+  };
+  save();
+  return receipt(ledger.requests[requestKey]);
 }
 
 function publicQuestion(q) {
@@ -2340,7 +2363,39 @@ const runSideQuestion = (t, q, previous, route = null) => {
       workbenchCLI:true, chatgptPin:t.workbenchProvider, modelProvider:route.modelProvider,
       sideQuestion:true, cwd:spawnCwd(t), prompt:instruction, model:stub.model}));
   }
-  liveQuestions.set(q.questionId, child);
+  q.attemptId = randomUUID();
+  let reason, searchTimer, forceKill, verdict;
+  const searches = new Map();
+  const stop = (code) => {
+    if (reason || child.exitCode != null || child.signalCode != null) return;
+    reason = code;
+    child.kill('SIGTERM');
+    forceKill = setTimeout(() => child.kill('SIGKILL'), 3000);
+    forceKill.unref();
+  };
+  liveQuestions.set(q.questionId, stop);
+  save();
+  const observeClaude = (row) => {
+    const model = row.message?.model ?? row.event?.message?.model ?? (row.subtype === 'init' ? row.model : null);
+    const before = q.activity;
+    const priorModel = q.actualModel;
+    if (typeof model === 'string' && /^[a-zA-Z0-9_.:/-]{1,128}$/.test(model)) q.actualModel = model;
+    for (const block of Array.isArray(row.message?.content) ? row.message.content : []) {
+      if (block?.type === 'tool_use' && ['WebSearch', 'WebFetch'].includes(block.name)) {
+        searches.set(block.id, block.name);
+        if (!searchTimer) {
+          searchTimer = setTimeout(() => stop('SEARCH_TIMEOUT'), 90_000);
+          searchTimer.unref();
+        }
+      } else if (block?.type === 'tool_result' && searches.delete(block.tool_use_id)) {
+        const text = typeof block.content === 'string' ? block.content : '';
+        if (/I (?:do not|don.t) have (?:a )?web[- ]search tool available/i.test(text)) stop('SEARCH_UNAVAILABLE');
+        if (!searches.size) { clearTimeout(searchTimer); searchTimer = null; }
+      }
+    }
+    q.activity = searches.values().next().value;
+    if (q.activity !== before || priorModel !== q.actualModel) save();
+  };
   const chunks = [];
   let lastProgressFlush = 0;
   const flushProgress = () => {
@@ -2353,12 +2408,9 @@ const runSideQuestion = (t, q, previous, route = null) => {
     if (at - lastProgressFlush >= 1500) { lastProgressFlush = at; save(); }
   };
   const collect = (role, text) => { if (role === 'assistant' && text.trim()) chunks.push(text); };
-  let stderr = '';
-  // A missing CLI (e.g. asking on a read-only bridge with no engines
-  // installed) surfaces as an async spawn 'error' — without a listener it
-  // would take the whole bridge down.
-  child.on('error', (e) => { stderr += `${q.engine} 不可用：${e.message}`; });
-  child.stderr.on('data', (d) => { stderr += d; if (stderr.length > 4096) stderr = stderr.slice(-4096); });
+  child.on('error', () => { reason ??= 'START_FAILED'; });
+  // CLI diagnostics are not answers and can contain private configuration.
+  child.stderr.resume();
   let buf = '';
   child.stdout.on('data', (d) => {
     buf += d.toString();
@@ -2367,19 +2419,20 @@ const runSideQuestion = (t, q, previous, route = null) => {
       const line = buf.slice(0, i); buf = buf.slice(i + 1);
       if (!line.trim()) continue;
       let row; try { row = JSON.parse(line); } catch { continue; }
-      eng.onEvent(row, probe, collect, SPAWN_CTX);
+      if (q.engine === 'claude' || q.engine === 'claude-desktop') observeClaude(row);
+      verdict = eng.onEvent(row, probe, collect, SPAWN_CTX) ?? verdict;
       flushProgress();
     }
     if (buf.length > (1 << 20)) buf = buf.slice(-(1 << 20));
   });
-  const watchdog = setTimeout(() => {
-    try { child.kill('SIGTERM'); } catch {}
-    setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 3000).unref();
-  }, 600_000);
+  const watchdog = setTimeout(() => stop('TIMEOUT'), 600_000);
   watchdog.unref();
   child.on('close', (code) => {
     clearTimeout(watchdog);
+    clearTimeout(forceKill);
+    clearTimeout(searchTimer);
     liveQuestions.delete(q.questionId);
+    delete q.activity;
     q.answeredAt = now();
     // Delta-streaming engines seal the live row instead of re-adding the text,
     // so completed probe messages are the fallback source of the answer.
@@ -2388,11 +2441,18 @@ const runSideQuestion = (t, q, previous, route = null) => {
       .map((m) => m.text).join('\n');
     q.answer = (chunks.join('\n') || sealed).slice(0, 8000);
     delete q.progress;
-    if (!q.answer) {
-      const tail = stderr.trim().split('\n').filter(Boolean).slice(-10).join('\n');
-      q.answer = tail || '(没有回答)';
+    if (!reason && (code !== 0 || verdict === 'FAILED' || !q.answer.trim())) reason = 'NO_ANSWER';
+    if (reason) {
+      q.failureCode = reason;
+      q.answer = ({
+        STOPPED: '已停止本轮回答。',
+        SEARCH_TIMEOUT: '联网检索超过 90 秒，已停止本轮回答。',
+        SEARCH_UNAVAILABLE: '当前模型无法使用联网搜索。',
+        TIMEOUT: '回答超过 10 分钟，已停止本轮回答。',
+        START_FAILED: '电脑未能启动回答进程。',
+      })[reason] ?? '未收到有效回答，请重试。';
     }
-    q.state = code === 0 ? 'SUCCEEDED' : 'FAILED';
+    q.state = reason ? 'FAILED' : 'SUCCEEDED';
     save();
   });
 };
@@ -4425,6 +4485,9 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       fail('NOT_FOUND', 404);
     }
     if (method === 'POST' && rest.length === 2) {
+      if (body?.stopAttemptId !== undefined && typeof body.sessionId === 'string' && validSessionID(body.sessionId)) {
+        return stopQuestion(ledger.sessionQuestions[body.sessionId] ?? [], body, { sessionId: body.sessionId });
+      }
       if (!body || typeof body.requestKey !== 'string' || typeof body.sessionId !== 'string'
           || !validSessionID(body.sessionId)
           || typeof body.question !== 'string' || !body.question.trim()) fail('INVALID_REQUEST', 400);
@@ -5129,6 +5192,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     // works for any engine (the user picks), and codex's missing fork
     // command stops mattering because nothing ever rejoins the main session.
     if (sub === 'questions' && method === 'POST' && rest.length === 3) {
+      if (body?.stopAttemptId !== undefined) return stopQuestion(t.sideQuestions ?? [], body, { taskId: t.taskId });
       if (!body || typeof body.requestKey !== 'string'
           || typeof body.question !== 'string' || !body.question.trim()) fail('INVALID_REQUEST', 400);
       if (Buffer.byteLength(body.question, 'utf8') > 4096) fail('REQUEST_TOO_LARGE', 413);
