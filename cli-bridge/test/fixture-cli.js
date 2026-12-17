@@ -159,6 +159,11 @@ if (conf.branchStream) {
   setTimeout(() => process.exit(1), 12000).unref();
   return;
 }
+if (conf.desktopLocked) {
+  emit({ type: 'init', session_id: sid });
+  emit({ type: 'result', subtype: 'locked', admission: 'PREPARING', session_id: sid });
+  process.exit(0);
+}
 if (conf.queued) {
   emit({ type: 'queued' });
   emit({ type: 'result', subtype: 'queued', session_id: sid });

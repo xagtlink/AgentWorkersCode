@@ -106,6 +106,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     fs.writeFileSync('settings', JSON.stringify(params));
   } else if (method === 'thread/queue/add') {
     cid = params.clientUserMessageId;
+    result.queuedSubmission = {clientUserMessageId: mode === 'wrong' ? 'foreign' : cid};
     if (+process.env.ERROR_CODE) error = { code: +process.env.ERROR_CODE, message: 'store error' };
   } else if (method === 'thread/turns/list') {
     const full = params.itemsView === 'full';
@@ -139,11 +140,14 @@ test('the stdio wrapper queues once and emits only the matching compact reply', 
   assert.equal(events[4].result, '完成');
 });
 
-test('only a missing method permits a CLI queue fallback', { skip: process.platform === 'win32' }, t => {
+test('queue RPC failures never retry via a second protocol', { skip: process.platform === 'win32' }, t => {
   const failure = dispatch(t, -32000);
   assert.deepEqual(failure.calls, ['initialize', 'thread/queue/add']);
   assert.equal(failure.events.at(-1).subtype, 'error');
-  assert.deepEqual(dispatch(t, -32601).calls, ['initialize', 'thread/queue/add', 'cli-queue']);
+  assert.deepEqual(dispatch(t, -32601).calls, ['initialize', 'thread/queue/add']);
+  const wrong = dispatch(t, 0, 'wrong');
+  assert.equal(wrong.events.at(-1).admission, 'UNCONFIRMED');
+  assert.equal(wrong.events.some(e => e.type === 'queued'), false);
 });
 
 test('a desktop resume verifies the model and effort after writer release, then queues once', {skip:process.platform === 'win32'}, t => {
@@ -159,6 +163,7 @@ for (const scenario of ['busy','locked','mismatch']) {
     const {calls, events} = dispatch(t, 0, scenario);
     assert.equal(calls.includes('thread/queue/add'), false);
     assert.equal(calls.includes('cli-queue'), false);
+    assert.equal(events.at(-1).admission, 'PREPARING');
     if (scenario !== 'mismatch') assert.equal(calls.includes('thread/settings/update'), false);
     assert.equal(events.at(-1).subtype, scenario === 'locked' ? 'locked' : 'error');
   });

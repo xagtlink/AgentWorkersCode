@@ -1259,6 +1259,14 @@ const sharedSessionsSupported = ENGINE === 'codex' || ENGINE === 'claude'
 // server records it in facts.phoneTools so the owner can see the channel.
 const filesMcpSupported = ['codex', 'claude', 'codex-desktop', 'claude-desktop'].includes(ENGINE);
 
+// The gateway marks authenticated host continuations only. The directory
+// must come from the native record, never a phone path or the bridge default.
+function sessionDirectoryAllowed(cwd, hostSession) {
+  if (!hostSession) return inRegisteredProject(cwd);
+  try { return !!cwd && isAbsolute(cwd) && statSync(cwd).isDirectory(); }
+  catch { return false; }
+}
+
 function inRegisteredProject(cwd) {
   if (!cwd || !PROJECT_DIR || !isAbsolute(cwd)) return false;
   try {
@@ -2110,6 +2118,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
   // this one's terminal state.
   t.stalled = false;
   t.pendingVerdict = undefined;
+  t.desktopDelivery = ENGINE === 'codex-desktop' && !phoneBot ? 'PREPARING' : undefined;
   t.output = '';
   t.reasonCode = '';
   // Per-turn live-row maps reset — keyed thinking/tool rows from a previous
@@ -2174,6 +2183,14 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
       try { row = JSON.parse(line); } catch { continue; }
       const verdict = (executionApproval ? ENGINES.codex : engine).onEvent(row, t,
         (role, text, status) => addMessage(t, role, text, requestKey, status), SPAWN_CTX);
+      if (t.desktopDelivery) {
+        if (row.type === 'queued' || row.type === 'turn_started') t.desktopDelivery = 'QUEUED';
+        if (row.type === 'result' && row.subtype === 'success') t.desktopDelivery = 'QUEUED';
+        if (row.type === 'result' && row.admission === 'PREPARING') {
+          t.desktopDelivery = 'REJECTED';
+          t.reasonCode = row.subtype === 'locked' ? 'CODEX_MODEL_WRITER_BUSY' : 'CODEX_DESKTOP_NOT_SENT';
+        }
+      }
       if (verdict) t.pendingVerdict = verdict;
       t.updatedAt = now();
     }
@@ -2205,7 +2222,10 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
       t.state = 'SUCCEEDED'; t.reasonCode = '';
     } else {
       t.state = 'FAILED';
-      t.reasonCode = t.pendingVerdict === 'FAILED' ? 'ENGINE_FAILED' : 'ENGINE_EXIT_' + code;
+      if (t.desktopDelivery !== 'REJECTED') {
+        t.reasonCode = t.desktopDelivery === 'PREPARING' ? 'NATIVE_TURN_UNCONFIRMED'
+          : t.pendingVerdict === 'FAILED' ? 'ENGINE_FAILED' : 'ENGINE_EXIT_' + code;
+      }
       const tail = stderr.trim().split('\n').filter(Boolean).slice(-20).join('\n');
       if (tail && !t.output) t.output = tail;
       if (tail && !t.publicMessages.some((m) => m.role === 'assistant')) addMessage(t, 'assistant', tail, undefined, 'FAILED');
@@ -2507,6 +2527,7 @@ const facts = (t) => ({
   taskId: t.taskId, projectId: t.projectId, engineId: t.engineId, engineVersion,
   profileId: 'MANAGED', storeId: ledger.storeId,
   state: t.state, launchState: t.launchState ?? t.state, reasonCode: t.reasonCode ?? '',
+  ...(t.desktopDelivery ? { desktopDelivery: t.desktopDelivery } : {}),
   quiescent: t.quiescent === true, draft: t.draft === true,
   generation: t.generation, segmentId: t.segmentId,
   nativeSessionId: t.nativeSessionId ?? null, nativeTurnId: t.nativeTurnId ?? null,
@@ -4046,6 +4067,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
   if (method === 'GET' && rest[0] === 'history' && rest[1] === 'sessions' && rest.length === 3) {
     const id = rest[2];
     const engine = query.get('engine') ?? ENGINE;
+    const hostSession = query.get('hostSession') === '1';
     const projectId = query.get('projectId');
     const after = query.has('after') ? Number(query.get('after')) : undefined;
     // SQLite stores are shared local data — any bridge may serve a read;
@@ -4081,7 +4103,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     let cwd;
     if (projectId !== null) {
       cwd = stored?.cwd ?? (file ? sessionCwd(file) : undefined);
-      if (!inRegisteredProject(cwd)) fail('SESSION_NOT_FOUND', 404);
+      if (!sessionDirectoryAllowed(cwd, hostSession)) fail('SESSION_NOT_FOUND', 404);
       rememberMentionRoot(id, cwd);
     }
     const envelope = { schemaVersion: 'worker-vendor-transcript/1', sessionId: id, engine,
@@ -4169,7 +4191,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         if (!stamp && !tail && !liveTaskForSession(id)) break;
       }
     }
-    if (mobileDesktop && !inRegisteredProject(cwd)) fail('SESSION_NOT_FOUND', 404);
+    if (mobileDesktop && !sessionDirectoryAllowed(cwd, hostSession)) fail('SESSION_NOT_FOUND', 404);
     const reset = mobileDesktop && after !== undefined && after > messages.length;
     const cursor = reset ? undefined : after;
     const end = Math.min(messages.length, cursor !== undefined ? cursor + limit : before === undefined ? messages.length : before - 1);
@@ -4698,6 +4720,10 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     // Native resumes keep the recorded directory. Transcript-only handoffs
     // execute in the selected target workspace.
     const sharedSession = body.sharedSession === true;
+    const hostSession = body.hostSession === true;
+    if (hostSession && (!sharedSession || !body.adoptSessionId || body.cwd !== undefined
+        || body.accessMode !== undefined || body.adoptEngine !== undefined || !body.instruction?.trim()))
+      fail('INVALID_REQUEST', 400);
     if (body.sharedSession !== undefined && (!sharedSession || !sharedSessionsSupported
         || body.adoptEngine !== undefined && body.adoptEngine !== ENGINE)) fail('SHARED_SESSION_UNSUPPORTED', 409);
     const forkHandoff = body.forkHandoff === true;
@@ -4729,7 +4755,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         // db session): the CLI can resume the native id — preset it and let
         // the first follow-up run the engine's resume path.
         const row = await STORES[source].row(body.adoptSessionId);
-        if (sharedSession && (!row || !inRegisteredProject(row.cwd))) fail('ADOPT_SESSION_NOT_FOUND', 404);
+        if (sharedSession && (!row || !sessionDirectoryAllowed(row.cwd, hostSession))) fail('ADOPT_SESSION_NOT_FOUND', 404);
         if (sharedSession && ENGINE === 'claude-desktop') originalFile = await STORES[source].sessionFile?.(body.adoptSessionId);
         const imported = row ? (await STORES[source].transcript(row.id))?.slice(-300) : null;
         if (!imported?.length) fail('ADOPT_SESSION_NOT_FOUND', 404);
@@ -4748,7 +4774,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       const file = vendorFile(source, body.adoptSessionId);
       if (!file) fail('ADOPT_SESSION_NOT_FOUND', 404);
       originalFile = file;
-      if (sharedSession && !inRegisteredProject(sessionCwd(file))) fail('ADOPT_SESSION_NOT_FOUND', 404);
+      if (sharedSession && !sessionDirectoryAllowed(sessionCwd(file), hostSession)) fail('ADOPT_SESSION_NOT_FOUND', 404);
       adoptId = body.adoptSessionId;
       const imported = sharedSession ? [] : transcriptMessages(file).filter(m => !m.kind).slice(-300);
       const at = new Date(lstatSync(file).mtimeMs).toISOString();
@@ -4781,7 +4807,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       fail('BOT_APPROVAL_RUNTIME_UNAVAILABLE', 409);
     }
     if (botMcp && body.cwd !== undefined && (!inRegisteredProject(body.cwd) || !projects().includes(body.cwd))) fail('BOT_TARGET_OUT_OF_SCOPE', 403);
-    const launchSelection = { ...(body.workbenchProvider ? {provider:body.workbenchProvider} : {}),
+    const launchSelection = { ...(hostSession ? {hostSession: true} : {}), ...(body.workbenchProvider ? {provider:body.workbenchProvider} : {}),
       ...(botMcp ? { bot: hashBytes(botMcp.token) } : {}),
       ...(body.botExecution === true ? { botExecution: true } : {}), ...(body.workbenchPolicy === true ? { workbenchPolicy:true } : {}), i: body.instruction, p: body.projectId, e: body.engineId, m: body.model, f: body.effort,
       ...(body.accessMode !== undefined ? { am: body.accessMode } : {}),

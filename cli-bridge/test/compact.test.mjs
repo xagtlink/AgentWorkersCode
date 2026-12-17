@@ -13,6 +13,7 @@ function vendor(compactionOutcome) {
       if (message.id === undefined) return;
       const threadId = 'session-id';
       if (message.method === 'thread/resume') {
+        if ('${compactionOutcome}' === 'locked') return output({id:message.id,error:{message:'thread-store conflict: active writer'}});
         output({ id: message.id, result: { thread: { id: threadId } } });
       } else if (message.method === 'thread/compact/start') {
         output({ id: message.id, result: {} });
@@ -41,4 +42,9 @@ test('returns the native turn only after matching context compaction completes',
 test('admission and a completed turn do not prove compaction by themselves', async () => {
   await assert.rejects(compactContext(vendor('foreign'), { cwd, sessionId: 'session-id' }),
     { message: 'COMPACTION_FAILED' });
+});
+
+test('a writer conflict reports the owner and never admits compaction', async () => {
+  await assert.rejects(compactContext(vendor('locked'), { cwd, sessionId: 'session-id' }),
+    { message: 'CODEX_COMPACT_WRITER_BUSY' });
 });

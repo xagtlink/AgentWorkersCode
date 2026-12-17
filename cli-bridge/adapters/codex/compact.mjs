@@ -34,11 +34,14 @@ export function compactContext(binary, { sessionId, cwd, model, effort }) {
         if (message.error) return finish('COMPACTION_UNAVAILABLE');
         write({ method: 'initialized' });
         call(2, 'thread/resume', { threadId: sessionId, excludeTurns: true,
-          approvalPolicy: 'never', ...(model ? { model } : {}),
+          ...(model ? { model } : {}),
           ...(effort ? { config: { model_reasoning_effort: effort } } : {}) });
       } else if (message.id === 2 && !message.method) {
         if (message.error || message.result?.thread?.id !== sessionId) {
-          return finish(/lock|writer|active turn/i.test(message.error?.message ?? '')
+          if (/active writer|live local writer|thread-store conflict/i.test(message.error?.message ?? '')) {
+            return finish('CODEX_COMPACT_WRITER_BUSY');
+          }
+          return finish(/active turn/i.test(message.error?.message ?? '')
             ? 'SHARED_SESSION_BUSY' : 'COMPACTION_UNAVAILABLE');
         }
         started = true;

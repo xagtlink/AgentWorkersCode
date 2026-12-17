@@ -1265,6 +1265,21 @@ test('codex-desktop honors off and protocol lanes, hook lane unchanged', async (
   } finally { h.close(); }
 });
 
+test('codex-desktop bound session does not imply message delivery on writer conflict', async () => {
+  const h = await serve({}, null, 'codex-desktop');
+  try {
+    h.setConf({ desktopLocked: true });
+    const run = await h.launch('reject model switch');
+    assert.equal(run.status, 200, run.text);
+    await h.terminal(run.body.taskId);
+    const facts = await h.facts(run.body.taskId);
+    assert.ok(facts.nativeSessionId);
+    assert.equal(facts.state, 'FAILED');
+    assert.equal(facts.desktopDelivery, 'REJECTED');
+    assert.equal(facts.reasonCode, 'CODEX_MODEL_WRITER_BUSY');
+  } finally { h.close(); }
+});
+
 test('codex-desktop follow-up keeps its execution unknown when only queued', async () => {
   const h = await serve({}, null, 'codex-desktop');
   try {

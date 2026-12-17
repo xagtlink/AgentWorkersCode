@@ -38,8 +38,9 @@ for (let i = 0; i < args.length; i += 1) {
 
 const emit = (row) => { try { process.stdout.write(JSON.stringify(row) + '\n'); } catch {} };
 let sessionId = opt.session;
+let admission = 'PREPARING';
 const done = (subtype, result) => {
-  emit({ type: 'result', subtype, result: String(result ?? ''), ...(sessionId ? { session_id: sessionId } : {}) });
+  emit({ type: 'result', subtype, admission, result: String(result ?? ''), ...(sessionId ? { session_id: sessionId } : {}) });
   process.exit(0);
 };
 
@@ -48,7 +49,7 @@ const codex = opt.codex || '/Applications/ChatGPT.app/Contents/Resources/codex-c
 let cfg = null;
 if (opt.configJson) { try { cfg = JSON.parse(opt.configJson); } catch { cfg = null; } }
 
-const lockish = (msg) => /active writer|thread-store conflict/i.test(String(msg ?? ''));
+const lockish = (msg) => /active writer|live local writer|thread-store conflict/i.test(String(msg ?? ''));
 let active;
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
   process.on(sig, () => { active?.kill(sig); process.exit(1); });
@@ -64,10 +65,17 @@ async function openServer() {
   let nextId = 0;
   const call = (method, params) => {
     const id = ++nextId;
-    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-    return new Promise((res, rej) => pending.set(id, { res, rej }));
+    return new Promise((res, rej) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        rej(new Error('Codex 桌面端请求超时'));
+      }, 15000);
+      pending.set(id, { res, rej, timer });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
   };
 
+  child.stdin.on('error', () => { if (active === child) done('error', '桌面连接中断'); });
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (d) => {
     buf += d;
@@ -76,8 +84,8 @@ async function openServer() {
       const line = buf.slice(0, i); buf = buf.slice(i + 1);
       if (!line.trim()) continue;
       let msg; try { msg = JSON.parse(line); } catch { continue; }
-      if (msg.id !== undefined && pending.has(msg.id)) {
-        const p = pending.get(msg.id); pending.delete(msg.id);
+      if (!msg.method && msg.id !== undefined && pending.has(msg.id)) {
+        const p = pending.get(msg.id); pending.delete(msg.id); clearTimeout(p.timer);
         if (msg.error) p.rej(Object.assign(new Error(msg.error.message ?? 'request failed'), { code: msg.error.code }));
         else p.res(msg.result);
         continue;
@@ -129,24 +137,14 @@ const wake = () => {
   } catch {}
 };
 
-// Fall back to the `codex queue` CLI when the protocol-level queue is not
-// available (older server builds). Needs an existing rollout — only ever
-// used for established sessions.
-const cliQueue = () => new Promise((res, rej) => {
-  const q = spawn(codex, ['queue', '--thread', sessionId, '--message', opt.prompt],
-    { stdio: ['ignore', 'pipe', 'pipe'] });
-  let err = '';
-  q.stderr.on('data', (d) => { err += d; });
-  q.on('exit', (code) => (code === 0 ? res() : rej(new Error(err.trim() || `codex queue 退出 ${code}`))));
-});
-
 const POLL_MS = 1500;
 const QUEUE_TIMEOUT_MS = 4 * 60 * 1000;
 
 const run = async () => {
   let { call, release } = await openServer();
 
-  if (!sessionId) {
+  const fresh = !sessionId;
+  if (fresh) {
     const r = await call('thread/start', {
       ...(opt.cwd ? { cwd: opt.cwd } : {}),
       ...(opt.model ? { model: opt.model } : {}),
@@ -160,7 +158,7 @@ const run = async () => {
 
   // queue/add accepts input only. Verify an explicit next-turn selection
   // on the same thread before the one and only enqueue attempt.
-  if (opt.model || opt.effort) {
+  if (fresh || opt.model || opt.effort) {
     const timer = setTimeout(() => done('error', '核对模型超时，消息未发送。'), 30000);
     try {
       const read = async () => (await call('thread/read', { threadId: sessionId })).thread;
@@ -179,36 +177,25 @@ const run = async () => {
         }
         await call('thread/settings/update', { threadId: sessionId,
           ...(opt.model ? { model: opt.model } : {}), ...(opt.effort ? { effort: opt.effort } : {}) });
-        if (opt.session) {
-          await release();
-          ({ call, release } = await openServer());
-        }
+      }
+      // Release the private writer before waking the desktop, even for new threads.
+      if (fresh || !matches(current)) {
+        await release();
+        ({ call, release } = await openServer());
         if (!matches(await read())) throw new Error('模型或思考强度未生效，消息未发送。');
       }
     } finally { clearTimeout(timer); }
   }
 
   const clientId = randomUUID();
-  try {
-    await call('thread/queue/add', {
-      threadId: sessionId,
-      clientUserMessageId: clientId,
-      input: [{ type: 'text', text: opt.prompt }] });
-  } catch (e) {
-    // Only a missing method proves the app-server did not accept the write.
-    // Never replay a message on a store failure or ambiguous acknowledgement.
-    if (e?.code !== -32601) throw e;
-    try { await cliQueue(); }
-    catch (e2) {
-      if (lockish(e2?.message) || lockish(e?.message)) {
-        done('locked',
-          '这条会话正在 Codex 桌面版里打开——桌面会话同一时间只能有一端写入。'
-          + '请在桌面关闭它再发，或直接在桌面里继续聊。');
-      }
-      done('error', `入队失败：${e2?.message ?? e?.message ?? '未知错误'}`);
-    }
+  admission = 'UNCONFIRMED';
+  const reply = await call('thread/queue/add', {
+    threadId: sessionId, clientUserMessageId: clientId,
+    input: [{ type: 'text', text: opt.prompt }] });
+  if (reply.queuedSubmission?.clientUserMessageId !== clientId) {
+    return done('error', '桌面未确认本条消息的入队结果。');
   }
-
+  admission = 'QUEUED';
   emit({ type: 'queued' });
   wake();
   // A re-wake covers the cold-launch delivery race — but waking while the
@@ -222,14 +209,14 @@ const run = async () => {
       const r = await call('thread/queue/list', { threadId: sessionId });
       return (r.data ?? []).some((it) =>
         it.clientUserMessageId === clientId || it.clientId === clientId);
-    } catch { return true; } // queue read unavailable → keep old rewake behavior
+    } catch { return false; }
   };
   const rewakeIfQueued = () => {
     (async () => {
       if (turnSeen || !await queueHasOurs()) return;
       try {
         const r = await call('thread/turns/list', { threadId: sessionId });
-        if ((r.data ?? []).some((t) => t.status === 'inProgress')) return;
+        if (turnSeen || (r.data ?? []).some(t => t.status === 'inProgress' || (t.status === 'interrupted' && t.completedAt == null))) return;
       } catch { return; }
       wake();
     })();
@@ -260,6 +247,13 @@ const run = async () => {
           }
         }
       }
+      // A separate app-server projects the desktop's still-open turn as
+      // interrupted until it records completedAt. Do not invent a failure.
+      if (turn.status === 'interrupted' && turn.completedAt == null && !turn.error) {
+        terminalAt = 0;
+        await new Promise(r => setTimeout(r, POLL_MS));
+        continue;
+      }
       if (turn.status === 'completed') done('success', lastAgent);
       if (turn.status === 'failed' || turn.status === 'interrupted' || turn.status === 'cancelled') {
         // May be transient — the app re-consumes an interrupted queue turn.
@@ -279,8 +273,8 @@ const run = async () => {
 run().catch((e) => {
   if (lockish(e?.message)) {
     done('locked',
-      '这条会话正在 Codex 桌面版里打开——桌面会话同一时间只能有一端写入。'
-      + '请在桌面关闭它再发，或直接在桌面里继续聊。');
+      'Codex 桌面端持有此会话，无法修改模型。'
+      + '消息未发送，请先在桌面释放会话后重试。');
   }
   done('error', e?.message ?? String(e));
 });
