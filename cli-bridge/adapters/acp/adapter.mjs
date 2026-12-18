@@ -1,9 +1,9 @@
 // An administrator configures each ACP command once on the host. Every
 // provider shares this transport but gets its own engine/session namespace.
 import { readFileSync, existsSync, statSync, realpathSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
-import { isAbsolute, parse } from 'node:path';
+import { isAbsolute, parse, join, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ACPClient, executable, sessionIdValid, currentModel, currentEffort } from './client.mjs';
 import { configuration, knownSessions, readSession, replayCollector } from './state.mjs';
@@ -11,9 +11,22 @@ import { configuration, knownSessions, readSession, replayCollector } from './st
 const WRAPPER = fileURLToPath(new URL('./turn.mjs', import.meta.url));
 const marker = 'You are answering a side question';
 function providers() {
-  if (!existsSync(configuration())) return [];
-  const document = JSON.parse(readFileSync(configuration(), 'utf8'));
-  if (!Array.isArray(document.providers)) throw new Error('ACP configuration requires a providers array');
+  const catalog = [
+    ['acp-cursor', 'Cursor Agent (ACP)', 'cursor-agent', ['acp']],
+    ['acp-gemini', 'Gemini CLI (ACP)', 'gemini', ['--acp']],
+    ['acp-grok-cli', 'Grok CLI (ACP)', 'grok', ['agent', 'stdio']],
+  ];
+  const roots = [...(process.env.PATH ?? '').split(delimiter).filter(isAbsolute),
+    join(homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
+  const discovered = catalog.flatMap(([id, displayName, bin, args]) => {
+    const command = roots.map(root => join(root, bin)).find(executable);
+    return command ? [{ id, displayName, command: realpathSync(command), args, discovered: true }] : [];
+  });
+  // Explicit profiles are retained for standalone Worker tests and operators.
+  if (!existsSync(configuration())) return discovered;
+  let document;
+  try { document = JSON.parse(readFileSync(configuration(), 'utf8')); } catch { return discovered; }
+  if (!Array.isArray(document.providers)) return discovered;
   const ids = new Set();
   const valid = [];
   for (const provider of document.providers) {
@@ -31,27 +44,39 @@ function providers() {
       console.error('ACP provider configuration entry is invalid or its workspace is unavailable');
     }
   }
-  return valid;
+  return [...valid, ...discovered.filter(row => !ids.has(row.id))];
 }
 function adapter(provider) {
-  const models = new Map(), modelFacts = new Map();
+  const models = new Map(), modelFacts = new Map(), pendingModels = new Map();
+  const defaultCwd = provider.workspace ?? process.cwd();
   const available = () => executable(provider.command);
   const withClient = async (options, fn) => {
-    const client = new ACPClient(provider, options.cwd ?? provider.workspace, options);
+    const client = new ACPClient(provider, options.cwd ?? defaultCwd, options);
     try { const capabilities = await client.initialize(); return await fn(client, capabilities); }
     finally { client.close(); }
   };
+  let listing, listCache;
   async function nativeSessions() {
+    if (listCache && Date.now() - listCache.at < 1500) return listCache.rows;
+    if (listing) return listing;
+    listing = fetchSessions().then(rows => {
+      listCache = { at: Date.now(), rows };
+      return rows;
+    }).finally(() => { listing = undefined; });
+    return listing;
+  }
+  async function fetchSessions() {
     return withClient({}, async (client, capabilities) => {
       if (!capabilities.sessionCapabilities?.list) return null;
       const rows = []; const seen = new Set(); let cursor;
+      let pages = 0;
       do {
         const page = await client.request('session/list', cursor ? { cursor } : {});
         rows.push(...(page.sessions ?? []));
         cursor = page.nextCursor;
         if (!cursor || seen.has(cursor)) break;
         seen.add(cursor);
-      } while (rows.length < 10000);
+      } while (rows.length < 10000 && ++pages < 40);
       return rows;
     });
   }
@@ -69,7 +94,7 @@ function adapter(provider) {
     if (id !== undefined && !sessionIdValid(id)) return [];
     const local = knownSessions(provider), byId = new Map(local.map(row => [row.id, row]));
     const native = available() ? await nativeSessions() : null;
-    let rows = (native === null ? local.map(row => normalize(null, row)) : native.map(row => normalize(row, byId.get(row.sessionId))))
+    let rows = (native === null ? local.map(row => normalize(null, row)) : [...native.map(row => normalize(row, byId.get(row.sessionId))), ...local.filter(row => !native.some(item => item.sessionId === row.id) && Date.now() - Date.parse(row.at) < 15000).map(row => normalize(null, row))])
       .filter(row => row && (!id || row.id === id) && (!acceptCwd || acceptCwd(row.cwd))
         && (!before || row.rawAt < before.at || (row.rawAt === before.at && row.id > before.id)))
       .sort((a, b) => b.rawAt - a.rawAt || a.id.localeCompare(b.id));
@@ -80,7 +105,20 @@ function adapter(provider) {
     if (!sessionIdValid(id)) return undefined;
     try { return (await sessions({ id, limit: 1 }))[0]; } catch { return undefined; }
   };
+  const replayCache = new Map(), pendingReplay = new Map();
   async function transcript(id) {
+    const cached = replayCache.get(id);
+    if (cached && Date.now() - cached.at < 1000) return cached.rows;
+    if (pendingReplay.has(id)) return pendingReplay.get(id);
+    const work = fetchTranscript(id).then(rows => {
+      if (replayCache.size >= 32) replayCache.delete(replayCache.keys().next().value);
+      replayCache.set(id, { at: Date.now(), rows });
+      return rows;
+    }).finally(() => pendingReplay.delete(id));
+    pendingReplay.set(id, work);
+    return work;
+  }
+  async function fetchTranscript(id) {
     const record = await row(id);
     if (!record) return null;
     const saved = readSession(provider, id);
@@ -94,30 +132,42 @@ function adapter(provider) {
       return replay.rows;
     });
   }
-  function modelCatalog(cwd = provider.workspace) {
-    const cached = models.get(cwd);
+  function modelCatalog(cwd = defaultCwd) {
+    return models.get(cwd)?.rows ?? [];
+  }
+  async function refreshModels(cwd = defaultCwd) {
     if (!available()) return [];
+    const cached = models.get(cwd);
     if (cached && Date.now() - cached.at < 30000) return cached.rows;
-    let rows = [];
-    try { rows = JSON.parse(execFileSync(process.execPath, [WRAPPER, JSON.stringify({ provider, mode: 'catalog' })],
-      { cwd, encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'] })); } catch {}
-    models.set(cwd, { at: Date.now(), rows });
-    return rows;
+    if (pendingModels.has(cwd)) return pendingModels.get(cwd);
+    const work = new Promise(resolve => {
+      execFile(process.execPath, [WRAPPER, JSON.stringify({ provider, mode: 'catalog' })],
+        { cwd, encoding: 'utf8', timeout: 30000 }, (error, stdout) => {
+          let rows = cached?.rows ?? [];
+          if (!error) { try { rows = JSON.parse(stdout); } catch {} }
+          models.set(cwd, { at: Date.now(), rows });
+          resolve(rows);
+        });
+    }).finally(() => pendingModels.delete(cwd));
+    pendingModels.set(cwd, work);
+    return work;
   }
   return {
     manifest: { id: provider.id, kind: 'both', displayName: provider.displayName,
-      detect: { configDirs: [configuration()], workspace: provider.workspace } },
+      detect: { present: available, providerCommand: provider.command, autoDiscovered: provider.discovered === true, configDirs: provider.discovered ? [] : [configuration()], workspace: provider.workspace } },
     spawn: {
       bin: process.execPath, nativeTransport: true, protocolVersion: 'acp/1', sharedSessions: true, available,
-      unavailableReason: 'CLI_NOT_INSTALLED', modelCatalog,
-      argv(prompt, sessionId, task, ctx) {
+      unavailableReason: 'CLI_NOT_INSTALLED', modelCatalog, refreshModels,
+      argv() { return [WRAPPER]; },
+      input(prompt, sessionId, task, ctx) {
         const sideQuestion = task?.sideQuestion === true;
-        return [WRAPPER, JSON.stringify({ provider, prompt, sessionId, model: task?.model ?? (sessionId ? undefined : ctx?.model),
+        return JSON.stringify({ provider, prompt, sessionId, model: task?.model ?? (sessionId ? undefined : ctx?.model),
           effort: task?.effort, sideQuestion,
-          ...(!sideQuestion && task?.taskId && ctx?.files ? { approval: ctx.files.env(task.taskId) } : {}) })];
+          ...(!sideQuestion && task?.taskId && ctx?.files ? { approval: ctx.files.env(task.taskId) } : {}) });
       },
       onEvent(event, task, add, ctx) {
         if (event.type === 'init' && sessionIdValid(event.session_id)) {
+          listCache = undefined; replayCache.delete(event.session_id);
           task.nativeSessionId = event.session_id;
           if (event.model) task.model = event.model;
           if (event.effort) task.effort = event.effort;
@@ -125,6 +175,7 @@ function adapter(provider) {
         if (event.type === 'text' && typeof event.text === 'string') ctx.protocolText(task, event.text);
         if (event.type === 'tool') ctx.protocolTool(task, event);
         if (event.type !== 'result') return null;
+        listCache = undefined; replayCache.delete(task.nativeSessionId);
         if (event.ok === true) {
           task.output = event.text || '';
           ctx.protocolText(task, task.output, true);

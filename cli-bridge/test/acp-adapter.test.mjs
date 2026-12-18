@@ -27,7 +27,7 @@ async function fixture(behavior = '') {
   writeFileSync(db2, '{}'); writeFileSync(log, ''); writeFileSync(log2, '');
   const provider = (id, database, logfile) => ({ id, displayName: id, command: process.execPath, args: [join(ROOT, 'fixture-acp.mjs'), database, logfile, behavior], workspace });
   writeFileSync(join(home, '.agent-gateway', 'acp-providers.json'), JSON.stringify({ providers: [provider('acp-one', db, log), provider('acp-two', db2, log2)] }));
-  const env = { ...process.env, HOME: home, USERPROFILE: home, WORKER_LOCAL_TOKEN: TOKEN };
+  const env = { ...process.env, HOME: home, USERPROFILE: home, PATH: '/usr/bin:/bin', WORKER_LOCAL_TOKEN: TOKEN };
   const found = JSON.parse(execFileSync(process.execPath, [HOST, 'detect'], { env, encoding: 'utf8' }));
   assert.deepEqual(found.engines.filter(row => row.id.startsWith('acp-')).map(row => row.id), ['acp-one', 'acp-two']);
   const server = createServer(); await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -144,4 +144,24 @@ test('ACP resumes own native sessions with local history when the provider canno
     assert.ok(f.calls().some(row => row.method === 'session/resume' && row.params.sessionId === first.nativeSessionId));
     assert.equal(f.calls().filter(row => row.method === 'session/new').length, 1);
   } finally { await f.close(); }
+});
+
+test('ACP discovers installed commands without configuration or launching the agent', () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'acp-discovery-')));
+  try {
+    const bin = join(home, 'bin');
+    mkdirSync(bin);
+    const marker = join(home, 'launched');
+    const command = join(bin, 'cursor-agent');
+    writeFileSync(command, '#!/bin/sh\ntouch "' + marker + '"\n', { mode: 0o700 });
+    const env = { ...process.env, HOME: home, USERPROFILE: home, PATH: bin };
+    const detect = () => JSON.parse(execFileSync(process.execPath, [HOST, 'detect'], { env, encoding: 'utf8' })).engines;
+    const row = detect().find(row => row.id === 'acp-cursor');
+    assert.equal(row.providerCommand, command);
+    assert.equal(row.autoDiscovered, true);
+    assert.equal(row.nativeTransport, true);
+    assert.throws(() => readFileSync(marker));
+    rmSync(command);
+    assert.equal(detect().some(row => row.id === 'acp-cursor'), false);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

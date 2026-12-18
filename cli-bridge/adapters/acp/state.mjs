@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { sessionIdValid } from './client.mjs';
 
 export const configuration = () => join(homedir(), '.agent-gateway', 'acp-providers.json');
-const directory = provider => join(homedir(), '.agent-gateway', 'acp-sessions', provider.id);
+const directory = provider => join(process.env.XAGT_ACP_STATE_ROOT ?? join(homedir(), '.agent-gateway', 'acp-sessions'), provider.id);
 const file = (provider, id) => join(directory(provider), `${id}.json`);
 export function readSession(provider, id) {
   if (!sessionIdValid(id)) return null;

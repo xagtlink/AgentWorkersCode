@@ -2,31 +2,24 @@
 
 The adapter uses ACP v1 over standard input/output. Each configured provider has a separate engine ID and native session namespace. The Grok Build desktop integration continues to use its own native Daemon.
 
-## Host configuration
+## Discover and enable in XAGT Link
 
-Create `~/.agent-gateway/acp-providers.json` on the computer that owns the Agent. The file contains executable paths, argument arrays and the authorized initial workspace. Credentials stay in the Agent's existing login or its normal host environment.
+The bundled detector finds installed Cursor Agent, Gemini CLI and Grok CLI
+executables in the host PATH and common local installation directories. It
+does not launch an agent or install software while scanning. Grok Build
+retains its independent desktop Daemon integration.
 
-```json
-{
-  "providers": [
-    {
-      "id": "acp-grok-cli",
-      "displayName": "Grok CLI",
-      "command": "/absolute/path/to/grok",
-      "args": ["agent", "stdio"],
-      "workspace": "/absolute/path/to/project"
-    }
-  ]
-}
-```
+Open the Agent menu in XAGT Link and enable the ACP entry for the installed
+CLI, selecting the workspace to share. The existing device directory grants
+control phone access. Use the engine test to verify real model access.
+Cursor receives its workspace trust flag only for the exact registered
+directory. Complete vendor login on the host when required. Pause or remove
+the workspace in the existing Agent menu.
 
-The executable must already be installed. Choose a unique `acp-` ID. For another vendor, use its documented ACP stdio command and the workspace it may access. Complete the Agent's normal login and workspace trust setup on the host before enabling it. The Worker launches the exact argument array without a shell and adds no approval-bypass or workspace-trust flags.
-
-```sh
-node cli-bridge/host.mjs detect
-```
-
-Agent Link discovers configured providers at service startup and registers the chosen workspace under the existing registration and device-grant flow. A standalone Worker can use `serve --engine acp-grok-cli` with the existing `--state`, `--project` and `--port` parameters and local Worker token.
+Cursor may persist model changes in its own CLI preferences. Model IDs are
+preserved verbatim, including vendor parameter suffixes. ACP session resume
+depends on vendor capabilities. Explicit JSON profiles remain available for
+standalone Worker testing.
 
 ## Supported capabilities
 

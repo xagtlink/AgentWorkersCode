@@ -3,7 +3,7 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { isAbsolute } from 'node:path';
-import { accessSync, constants, statSync } from 'node:fs';
+import { accessSync, constants, statSync, realpathSync } from 'node:fs';
 
 export const sessionIdValid = id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{5,127}$/.test(id);
 export function executable(command) {
@@ -22,7 +22,13 @@ export class ACPClient {
     for (const key of Object.keys(env)) {
       if (/^(WORKER_LOCAL_TOKEN|PAC_(BRIDGE_PORT|TASK_ID|STORE_ID|FILES_KEY_FILE)|XAGT_BOT_TOKEN|XAGT_CC_.*|CC_SWITCH_.*)$/i.test(key)) delete env[key];
     }
-    this.child = spawn(provider.command, provider.args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false, detached: process.platform !== 'win32' });
+    const args = [...provider.args];
+    // Only the exact directory registered by the owner may be trusted.
+    if (provider.id === 'acp-cursor' && provider.discovered && process.env.XAGT_ACP_APPROVED_PROJECT &&
+        realpathSync(cwd) === realpathSync(process.env.XAGT_ACP_APPROVED_PROJECT)) args.push('--trust');
+    delete env.XAGT_ACP_APPROVED_PROJECT;
+    delete env.XAGT_ACP_STATE_ROOT;
+    this.child = spawn(provider.command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false, detached: process.platform !== 'win32' });
     this.child.stderr.resume(); // Vendor diagnostics may contain account details.
     this.child.on('error', err => this.fail(err));
     this.child.on('close', () => this.fail(new Error('ACP agent disconnected')));

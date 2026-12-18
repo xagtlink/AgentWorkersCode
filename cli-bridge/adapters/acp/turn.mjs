@@ -4,7 +4,7 @@ import { ACPClient, catalog, currentModel, currentEffort, select } from './clien
 import { readSession, writeSession, replayCollector } from './state.mjs';
 
 const emit = value => console.log(JSON.stringify(value));
-const payload = JSON.parse(process.argv[2]);
+const payload = JSON.parse(process.argv[2] ?? readFileSync(0, 'utf8'));
 const { provider, prompt, model, effort, sideQuestion, approval, mode } = payload;
 const cwd = process.cwd();
 let sessionId = payload.sessionId;

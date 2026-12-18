@@ -1015,7 +1015,7 @@ const vendorFile = (engine, id) => {
 // Cache only model facts. Polling and list refreshes can read the same native
 // transcript many times between turns.
 const sessionModelCache = new Map();
-const validModelId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,299}$/.test(value);
+const validModelId = value => typeof value === 'string' && /^[^\x00-\x1f\x7f]{1,300}$/.test(value);
 
 function latestJsonlModel(data, engine, partialHead) {
   const codex = engine === 'codex' || engine === 'codex-desktop';
@@ -1490,6 +1490,8 @@ if (cmd === 'detect') {
     const bin = ENGINES[id]?.bin;
     if (ENGINES[id]?.nativeTransport) row.nativeTransport = true;
     if (typeof det.workspace === 'string') row.workspace = det.workspace;
+    if (det.providerCommand) row.providerCommand = det.providerCommand;
+    if (det.autoDiscovered) row.autoDiscovered = true;
     if (bin) {
       const exe = resolveBin(bin);
       if (exe) { row.bin = exe; if (!exe.pre?.length) row.binPath = exe.cmd; }
@@ -2109,8 +2111,12 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
       } : {}),
       ...(t.botMcp ? { XAGT_BOT_TOKEN: t.botMcp.token, AGENT_LINK_BOT_GATEWAY: t.botMcp.origin } : {}),
     },
-    stdio: [phoneBot || claudeInput ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    stdio: [phoneBot || claudeInput || engine.input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
+  if (engine.input && !phoneBot) {
+    child.stdin.on('error', () => {});
+    child.stdin.end(engine.input(prompt, t.nativeSessionId, t, {...SPAWN_CTX, projectDir: cwd}));
+  }
   if (claudeInput) {
     child.stdin.on('error', () => {});
     child.stdin.end(JSON.stringify({type:'user', message:{role:'user', content:[{type:'text', text:prompt}, ...images]}}) + '\n');
@@ -2439,8 +2445,12 @@ const runSideQuestion = (t, q, previous, route = null) => {
   const account = !!route?.chatgpt;
   const child = spawn(account ? process.execPath : bin.cmd,
     account ? [join(dirname(fileURLToPath(import.meta.url)), 'adapters', 'codex', 'bot-turn.mjs')] : [...bin.pre, ...argv, ...(route?.args ?? [])], {
-    cwd, env: turnEnv({...t,cwd,pinnedCwd:q.pinnedCwd}, route), stdio: [account ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    cwd, env: turnEnv({...t,cwd,pinnedCwd:q.pinnedCwd}, route), stdio: [account || eng.input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
+  if (eng.input && !account) {
+    child.stdin.on('error', () => {});
+    child.stdin.end(eng.input(instruction, null, {...stub,cwd,pinnedCwd:cwd,sideQuestion:true}, {...SPAWN_CTX,projectDir:cwd}));
+  }
   if (account) {
     child.stdin.on('error', () => {});
     child.stdin.end(JSON.stringify({command:bin.cmd, argv:[...bin.pre,'app-server','--stdio', ...route.args,
@@ -3930,6 +3940,11 @@ function workbenchRequests(t, includeExternal = false) {
 }
 
 const routes = async (method, seg, taskId, body, query, req, desktopResponse = false) => {
+  if (ENGINE.startsWith('acp-') && ENGINES[ENGINE]?.refreshModels &&
+      (seg.includes('task-preflights') || seg.includes('workbench') || body?.model !== undefined)) {
+    await ENGINES[ENGINE].refreshModels(PROJECT_DIR);
+  }
+
   // /local/v1/* and /worker-host/v1/* both arrive with the full path segments.
   if (seg[0] === 'worker-host' && seg[1] === 'v1') {
     if (method === 'GET' && seg[2] === 'manifest') return identity();
