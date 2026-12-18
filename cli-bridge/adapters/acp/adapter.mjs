@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, parse, join, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ACPClient, executable, sessionIdValid, currentModel, currentEffort } from './client.mjs';
-import { configuration, knownSessions, readSession, replayCollector } from './state.mjs';
+import { configuration, accountScope, knownSessions, readSession, replayCollector } from './state.mjs';
 
 const WRAPPER = fileURLToPath(new URL('./turn.mjs', import.meta.url));
 const marker = 'You are answering a side question';
@@ -49,6 +49,17 @@ function providers() {
 function adapter(provider) {
   const models = new Map(), modelFacts = new Map(), pendingModels = new Map();
   const defaultCwd = provider.workspace ?? process.cwd();
+  let scope = accountScope(provider);
+  let capability = null, diagnostic = null;
+  function currentScope() {
+    const next = accountScope(provider);
+    if (scope !== next) {
+      scope = next; models.clear(); modelFacts.clear(); pendingModels.clear();
+      listCache = undefined; listing = undefined; replayCache.clear(); pendingReplay.clear();
+      capability = null; diagnostic = null;
+    }
+    return scope;
+  }
   const available = () => executable(provider.command);
   const withClient = async (options, fn) => {
     const client = new ACPClient(provider, options.cwd ?? defaultCwd, options);
@@ -57,9 +68,12 @@ function adapter(provider) {
   };
   let listing, listCache;
   async function nativeSessions() {
+    currentScope();
     if (listCache && Date.now() - listCache.at < 1500) return listCache.rows;
     if (listing) return listing;
+    const account = scope;
     listing = fetchSessions().then(rows => {
+      if (currentScope() !== account) return [];
       listCache = { at: Date.now(), rows };
       return rows;
     }).finally(() => { listing = undefined; });
@@ -67,6 +81,7 @@ function adapter(provider) {
   }
   async function fetchSessions() {
     return withClient({}, async (client, capabilities) => {
+      capability = capabilities;
       if (!capabilities.sessionCapabilities?.list) return null;
       const rows = []; const seen = new Set(); let cursor;
       let pages = 0;
@@ -92,8 +107,10 @@ function adapter(provider) {
   };
   async function sessions({ id, limit, before, acceptCwd } = {}) {
     if (id !== undefined && !sessionIdValid(id)) return [];
-    const local = knownSessions(provider), byId = new Map(local.map(row => [row.id, row]));
+    const account = currentScope();
+    const local = knownSessions({...provider, scope: account}), byId = new Map(local.map(row => [row.id, row]));
     const native = available() ? await nativeSessions() : null;
+    if (currentScope() !== account) return [];
     let rows = (native === null ? local.map(row => normalize(null, row)) : [...native.map(row => normalize(row, byId.get(row.sessionId))), ...local.filter(row => !native.some(item => item.sessionId === row.id) && Date.now() - Date.parse(row.at) < 15000).map(row => normalize(null, row))])
       .filter(row => row && (!id || row.id === id) && (!acceptCwd || acceptCwd(row.cwd))
         && (!before || row.rawAt < before.at || (row.rawAt === before.at && row.id > before.id)))
@@ -107,10 +124,12 @@ function adapter(provider) {
   };
   const replayCache = new Map(), pendingReplay = new Map();
   async function transcript(id) {
+    const account = currentScope();
     const cached = replayCache.get(id);
     if (cached && Date.now() - cached.at < 1000) return cached.rows;
     if (pendingReplay.has(id)) return pendingReplay.get(id);
     const work = fetchTranscript(id).then(rows => {
+      if (currentScope() !== account) return null;
       if (replayCache.size >= 32) replayCache.delete(replayCache.keys().next().value);
       replayCache.set(id, { at: Date.now(), rows });
       return rows;
@@ -128,23 +147,32 @@ function adapter(provider) {
       if (!capabilities.loadSession) return saved?.messages ?? null;
       const state = await client.open(record.cwd, id, { replay: true });
       const model = currentModel(state);
-      if (model) modelFacts.set(id, { model, effort: currentEffort(state) });
+      if (model) modelFacts.set(id, { model: saved?.model ?? model, effort: saved?.effort ?? currentEffort(state) });
       return replay.rows;
     });
   }
   function modelCatalog(cwd = defaultCwd) {
+    currentScope();
     return models.get(cwd)?.rows ?? [];
   }
   async function refreshModels(cwd = defaultCwd) {
     if (!available()) return [];
+    const account = currentScope();
     const cached = models.get(cwd);
     if (cached && Date.now() - cached.at < 30000) return cached.rows;
     if (pendingModels.has(cwd)) return pendingModels.get(cwd);
     const work = new Promise(resolve => {
-      execFile(process.execPath, [WRAPPER, JSON.stringify({ provider, mode: 'catalog' })],
+      execFile(process.execPath, [WRAPPER, JSON.stringify({ provider: {...provider, scope: account}, mode: 'catalog' })],
         { cwd, encoding: 'utf8', timeout: 30000 }, (error, stdout) => {
-          let rows = cached?.rows ?? [];
-          if (!error) { try { rows = JSON.parse(stdout); } catch {} }
+          if (currentScope() !== account) return resolve([]);
+          let rows = [];
+          try {
+            const result = JSON.parse(stdout);
+            rows = result.models ?? [];
+            capability = result.capabilities ?? null;
+            diagnostic = result.error ?? null;
+          } catch { diagnostic = 'ACP_PROBE_FAILED'; }
+          if (error && !diagnostic) diagnostic = 'ACP_PROBE_FAILED';
           models.set(cwd, { at: Date.now(), rows });
           resolve(rows);
         });
@@ -154,14 +182,16 @@ function adapter(provider) {
   }
   return {
     manifest: { id: provider.id, kind: 'both', displayName: provider.displayName,
-      detect: { present: available, providerCommand: provider.command, autoDiscovered: provider.discovered === true, configDirs: provider.discovered ? [] : [configuration()], workspace: provider.workspace } },
+      detect: { present: available, providerCommand: provider.command, providerFingerprint: () => { const info = statSync(provider.command); return [info.dev, info.ino, info.size, info.mtimeMs].join(":"); }, autoDiscovered: provider.discovered === true, configDirs: provider.discovered ? [] : [configuration()], workspace: provider.workspace } },
     spawn: {
       bin: process.execPath, nativeTransport: true, protocolVersion: 'acp/1', sharedSessions: true, available,
       unavailableReason: 'CLI_NOT_INSTALLED', modelCatalog, refreshModels,
+      nativeCapabilities() { currentScope(); return capability; },
+      nativeDiagnostic() { currentScope(); return diagnostic; },
       argv() { return [WRAPPER]; },
       input(prompt, sessionId, task, ctx) {
         const sideQuestion = task?.sideQuestion === true;
-        return JSON.stringify({ provider, prompt, sessionId, model: task?.model ?? (sessionId ? undefined : ctx?.model),
+        return JSON.stringify({ provider: {...provider, scope: currentScope()}, prompt, sessionId, model: task?.model ?? (sessionId ? undefined : ctx?.model),
           effort: task?.effort, sideQuestion,
           ...(!sideQuestion && task?.taskId && ctx?.files ? { approval: ctx.files.env(task.taskId) } : {}) });
       },
@@ -185,7 +215,7 @@ function adapter(provider) {
         return 'FAILED';
       },
     },
-    store: { sessions, row, transcript, generationFacts: id => modelFacts.get(id) ?? readSession(provider, id) },
+    store: { sessions, row, transcript, generationFacts: id => { currentScope(); return modelFacts.get(id) ?? readSession(provider, id); } },
   };
 }
 export default providers().map(adapter);

@@ -1,11 +1,29 @@
 import { readFileSync, writeFileSync, readdirSync, mkdirSync, renameSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { sessionIdValid } from './client.mjs';
 
 export const configuration = () => join(homedir(), '.agent-gateway', 'acp-providers.json');
-const directory = provider => join(process.env.XAGT_ACP_STATE_ROOT ?? join(homedir(), '.agent-gateway', 'acp-sessions'), provider.id);
+// Never persist identity fields or credentials in the Worker catalog.
+export function accountScope(provider) {
+  if (!provider.discovered) return 'configured';
+  const hash = createHash('sha256').update(provider.id);
+  const add = value => hash.update(JSON.stringify(value ?? null));
+  const read = path => { try { return JSON.parse(readFileSync(join(homedir(), path), 'utf8')); } catch { return null; } };
+  if (provider.id === 'acp-cursor') {
+    const auth = read('.cursor/cli-config.json')?.authInfo;
+    add(auth?.userId); add(auth?.authId); add(process.env.CURSOR_API_KEY);
+  } else if (provider.id === 'acp-gemini') {
+    add(read('.gemini/google_accounts.json')?.active);
+    add(process.env.GEMINI_API_KEY); add(process.env.GOOGLE_API_KEY);
+  } else {
+    add(process.env.GROK_API_KEY);
+    add(read('.grok/config.json')?.account);
+  }
+  return hash.digest('hex');
+}
+const directory = provider => join(process.env.XAGT_ACP_STATE_ROOT ?? join(homedir(), '.agent-gateway', 'acp-sessions'), provider.id, provider.scope ?? accountScope(provider));
 const file = (provider, id) => join(directory(provider), `${id}.json`);
 export function readSession(provider, id) {
   if (!sessionIdValid(id)) return null;

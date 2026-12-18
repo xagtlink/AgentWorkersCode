@@ -1371,6 +1371,8 @@ function desktopAppNotRunning(engineId) {
 
 function launchAvailability(engineId = ENGINE) {
   if (ENGINES[engineId]?.available && !ENGINES[engineId].available()) return { available: false, reasonCode: ENGINES[engineId].unavailableReason ?? 'DESKTOP_APP_NOT_RUNNING' };
+  const diagnostic = ENGINES[engineId]?.nativeDiagnostic?.();
+  if (diagnostic) return { available: false, reasonCode: diagnostic };
   if (engineId === ENGINE && cliMissing) return { available: false, reasonCode: 'CLI_NOT_INSTALLED' };
   if (desktopAppNotRunning(engineId)) return { available: false, reasonCode: 'DESKTOP_APP_NOT_RUNNING' };
   return {};
@@ -1491,6 +1493,7 @@ if (cmd === 'detect') {
     if (ENGINES[id]?.nativeTransport) row.nativeTransport = true;
     if (typeof det.workspace === 'string') row.workspace = det.workspace;
     if (det.providerCommand) row.providerCommand = det.providerCommand;
+    if (det.providerFingerprint) { try { row.providerFingerprint = det.providerFingerprint(); } catch { continue; } }
     if (det.autoDiscovered) row.autoDiscovered = true;
     if (bin) {
       const exe = resolveBin(bin);
@@ -3943,6 +3946,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
   if (ENGINE.startsWith('acp-') && ENGINES[ENGINE]?.refreshModels &&
       (seg.includes('task-preflights') || seg.includes('workbench') || body?.model !== undefined)) {
     await ENGINES[ENGINE].refreshModels(PROJECT_DIR);
+    const native = ENGINES[ENGINE].nativeCapabilities?.();
+    if (native) sharedSessionsSupported = !!(native.loadSession || native.sessionCapabilities?.resume);
   }
 
   // /local/v1/* and /worker-host/v1/* both arrive with the full path segments.

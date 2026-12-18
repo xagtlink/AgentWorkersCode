@@ -165,3 +165,29 @@ test('ACP discovers installed commands without configuration or launching the ag
     assert.equal(detect().some(row => row.id === 'acp-cursor'), false);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test('ACP discovered account cache is isolated when Cursor changes login', () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'acp-account-')));
+  try {
+    const folder = join(home, '.cursor');
+    mkdirSync(folder);
+    const config = join(folder, 'cli-config.json');
+    writeFileSync(config, JSON.stringify({ authInfo: { userId: 'one', authId: 'a' } }));
+    const state = new URL('../adapters/acp/state.mjs', import.meta.url).href;
+    const script = `import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { accountScope, writeSession, readSession, knownSessions } from ${JSON.stringify(state)};
+const p = {id:'acp-cursor',discovered:true};
+const first = accountScope(p);
+writeSession(p,{id:'test-session',messages:[{role:'assistant',text:'private'}]});
+assert.equal(knownSessions(p).length,1);
+writeFileSync(${JSON.stringify(config)},JSON.stringify({authInfo:{userId:'two',authId:'b'}}));
+assert.notEqual(accountScope(p),first);
+assert.equal(readSession(p,'test-session'),null);
+assert.deepEqual(knownSessions(p),[]);
+writeFileSync(${JSON.stringify(config)},JSON.stringify({authInfo:{userId:'one',authId:'a'},model:'new-model'}));
+assert.equal(accountScope(p),first);
+assert.equal(readSession(p,'test-session').messages[0].text,'private');`;
+    execFileSync(process.execPath, ['--input-type=module', '-e', script], { env: {...process.env, HOME:home, USERPROFILE:home} });
+  } finally { rmSync(home, { recursive:true, force:true }); }
+});

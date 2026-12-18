@@ -1,16 +1,36 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { ACPClient, catalog, currentModel, currentEffort, select } from './client.mjs';
-import { readSession, writeSession, replayCollector } from './state.mjs';
+import { readSession, writeSession, replayCollector, accountScope } from './state.mjs';
 
 const emit = value => console.log(JSON.stringify(value));
 const payload = JSON.parse(process.argv[2] ?? readFileSync(0, 'utf8'));
 const { provider, prompt, model, effort, sideQuestion, approval, mode } = payload;
+const account = provider.scope ?? accountScope(provider);
 const cwd = process.cwd();
 let sessionId = payload.sessionId;
 let stopped = false, running = false, denied = false;
 const cancelled = () => ({ outcome: { outcome: 'cancelled' } });
 let client;
+const cursorDefault = () => {
+  try { return JSON.parse(readFileSync(join(homedir(), '.cursor', 'acp-config.json'), 'utf8')).selectedModelVariantId; }
+  catch { return undefined; }
+};
+let originalDefault, selectedDefault;
+async function restoreCursorDefault() {
+  if (!originalDefault || !selectedDefault || originalDefault === selectedDefault ||
+      cursorDefault() !== selectedDefault || accountScope(provider) !== account) return;
+  const restore = new ACPClient(provider, cwd);
+  try {
+    await restore.initialize();
+    const state = await restore.open(cwd);
+    writeSession(provider, { id: state.sessionId, cwd, probe: true });
+    // Another CLI may have changed its preferences since our turn began.
+    if (cursorDefault() === selectedDefault) await select(restore, state.sessionId, state, originalDefault);
+  } finally { restore.close(); }
+}
 let progress = '', latestOptions;
 const replay = replayCollector();
 const pending = [];
@@ -78,10 +98,24 @@ function stop() {
 }
 process.on('SIGTERM', stop); process.on('SIGINT', stop);
 try {
+  if (accountScope(provider) !== account) throw new Error("ACP_ACCOUNT_CHANGED");
   client = new ACPClient(provider, cwd, { update, permission });
   const capabilities = await client.initialize();
   if (mode === 'catalog') {
     let state;
+    let models;
+    if (provider.id === 'acp-cursor' && provider.discovered) {
+      const result = await client.request('cursor/list_available_models', {}).catch(() => null);
+      if (Array.isArray(result?.models)) {
+        models = result.models.map(item => ({
+          modelRef: item.value + '[' + item.configOptions.map(option => option.id + '=' + option.currentValue).join(',') + ']',
+          displayName: item.name, imageInput: false,
+        }));
+      }
+    }
+    if (models?.length) {
+      emit({ models, capabilities });
+    } else {
     if (capabilities.sessionCapabilities?.options) state = await client.request('session/options', { cwd });
     else {
       state = await client.open(cwd);
@@ -92,13 +126,18 @@ try {
     }
     if (sessionId) for (const event of pending.splice(0)) update(event);
     if (latestOptions && !state.configOptions?.length) state.configOptions = latestOptions;
-    emit(catalog(state));
+    emit({ models: catalog(state), capabilities });
+    }
   } else {
+    if (provider.id === "acp-cursor" && provider.discovered) originalDefault = cursorDefault();
     let state = await client.open(cwd, sessionId) ?? {};
     sessionId = sessionId || state.sessionId;
     if (sessionId) for (const event of pending.splice(0)) update(event);
     if (latestOptions && !state.configOptions?.length) state.configOptions = latestOptions;
-    state = await select(client, sessionId, state, model, effort);
+    const remembered = readSession(provider, sessionId);
+    state = await select(client, sessionId, state, model || remembered?.model, effort || remembered?.effort);
+    if (originalDefault) selectedDefault = cursorDefault();
+    if (accountScope(provider) !== account) throw new Error('ACP_ACCOUNT_CHANGED');
     if (stopped) throw new Error('ACP turn cancelled before prompt');
     const old = readSession(provider, sessionId);
     const previous = replay.rows.length ? replay.rows : (old?.messages ?? []);
@@ -117,10 +156,17 @@ try {
     if (stopped || result.stopReason === 'cancelled') throw new Error('ACP turn cancelled');
     if (result.stopReason !== 'end_turn' && result.stopReason !== 'stop_sequence') throw new Error(`ACP turn stopped: ${result.stopReason || 'unknown'}`);
     if (denied && !progress) throw new Error('ACP permission was not granted');
+    await restoreCursorDefault().catch(() => {});
     emit({ type: 'result', ok: true, text: progress, session_id: sessionId });
   }
 } catch (err) {
-  if (mode === 'catalog') console.error(String(err.message || 'ACP catalog unavailable'));
+  if (mode === 'catalog') {
+    const message = String(err.message ?? '');
+    const error = /authentication|api key|not logged in/i.test(message) ? 'ACP_LOGIN_REQUIRED'
+      : /trust required|workspace trust/i.test(message) ? 'ACP_WORKSPACE_TRUST_REQUIRED'
+      : /protocol version/i.test(message) ? 'ACP_PROTOCOL_UNSUPPORTED' : 'ACP_PROBE_FAILED';
+    emit({ models: [], error });
+  }
   else emit({ type: 'result', ok: false, text: String(err.message || 'ACP turn failed'), ...(sessionId ? { session_id: sessionId } : {}) });
   process.exitCode = 1;
-} finally { client?.close(); }
+} finally { client?.close(); if (mode !== "catalog") await restoreCursorDefault().catch(() => {}); }
