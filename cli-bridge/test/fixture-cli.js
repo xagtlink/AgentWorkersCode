@@ -24,6 +24,15 @@ const { randomUUID } = require('node:crypto');
 let conf = {};
 try { conf = JSON.parse(readFileSync(process.env.FIXTURE_CONF ?? '', 'utf8')); } catch {}
 const argv = process.argv.slice(2);
+if (argv.includes('--version') || (argv[0] === 'debug' && argv[1] === 'models')) {
+  const unsafe = Object.keys(process.env).some(k => k.toUpperCase() === 'WORKER_LOCAL_TOKEN');
+  if (process.env.PROBE_AUDIT) appendFileSync(process.env.PROBE_AUDIT, argv[0] + ':' + unsafe + '\n');
+  if (unsafe) process.exit(71);
+  if (argv[0] === 'debug') {
+    console.log(JSON.stringify({models:conf.vendorModels ?? []}));
+    process.exit(0);
+  }
+}
 // The bridge's startup engineVersion probe also runs us — keep the log to
 // real turn invocations so tests can count dispatches.
 if (conf.cwdLog && !argv.includes('--version')) appendFileSync(conf.cwdLog, process.cwd() + '\n');

@@ -2361,3 +2361,25 @@ for (const engine of ['codex','claude','codex-desktop','claude-desktop']) {
     } finally { h.close(); }
   });
 }
+
+test('Codex probes strip worker bearer and preserve only explicit hidden API model capabilities', async () => {
+  const dir = mkdtempSync(join(tmpdir(),'cb-probes-'));
+  const log = join(dir,'events');
+  const model = 'gpt-5.6-sol';
+  const h = await serve({PROBE_AUDIT:log, CLI_BRIDGE_MODEL:model},null,'codex');
+  try {
+    const row = {slug:model, visibility:'hide', supported_in_api:true,
+      default_reasoning_level:'medium', supported_reasoning_levels:[{effort:'medium'},{effort:'high'}]};
+    h.setConf({vendorModels:[row,{...row,slug:'other'},{...row,visibility:'list',slug:'visible'},
+      {...row,visibility:'list',supported_in_api:false,slug:'offline'}]});
+    const {body} = await h.call('/local/v1/workbench/capabilities?engine=codex&projectId=workspace');
+    const selected = body.models.filter(m=>m.modelRef===model);
+    assert.equal(selected.length,1);
+    assert.deepEqual(selected[0].efforts,['medium','high']);
+    assert.equal(selected[0].defaultEffort,'medium');
+    assert.ok(!body.models.some(m=>['other','offline'].includes(m.modelRef)));
+    const probes=readFileSync(log,'utf8').trim().split('\n');
+    assert.ok(probes.includes('--version:false') && probes.includes('debug:false'));
+    assert.ok(probes.every(line=>line.endsWith(':false')));
+  } finally { h.close(); rmSync(dir,{recursive:true,force:true}); }
+});

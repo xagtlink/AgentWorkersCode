@@ -48,6 +48,11 @@ const PORT = Number(opt.port ?? 0);
 const PROJECT_DIR = opt.project ? resolve(opt.project) : '';
 const PROJECT_ID = opt['project-id'] ?? 'workspace';
 const TOKEN = process.env.WORKER_LOCAL_TOKEN ?? '';
+// Capture once for loopback authentication. Even early discovery probes and
+// adapters spawning with the default environment must not inherit this bearer.
+for (const key of Object.keys(process.env)) {
+  if (key.toUpperCase() === 'WORKER_LOCAL_TOKEN') delete process.env[key];
+}
 // Stock CLIs carry account-bound defaults that may not exist on the signed-in
 // plan — an explicit --model overrides the vendor config for spawned turns.
 const MODEL = opt.model ?? process.env.CLI_BRIDGE_MODEL ?? '';
@@ -94,11 +99,17 @@ const liveModels = () => {
       const name = ENGINE === 'codex-desktop'
         && existsSync('/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex')
         ? '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex' : 'codex';
-      const bin = resolveBin(name);
+      const bin = resolveBin(ENGINE === 'codex' && EXECUTABLE ? EXECUTABLE : name);
       const parsed = JSON.parse(execFileSync(bin.cmd, [...bin.pre, 'debug', 'models'],
         { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] }));
+      const explicit = new Set([MODEL, cliConfiguredModel()].filter(Boolean));
+      try {
+        const extra = JSON.parse(process.env.CLI_BRIDGE_MODELS ?? '[]');
+        if (Array.isArray(extra)) for (const n of extra) if (typeof n === 'string' && n) explicit.add(n);
+      } catch { /* optional extras */ }
       rows = (parsed?.models ?? [])
-        .filter(m => m.visibility === 'list' && m.supported_in_api)
+        .filter(m => m.supported_in_api && (m.visibility === 'list' ||
+          (m.visibility === 'hide' && explicit.has(m.slug))))
         .map(m => ({ modelRef: m.slug, displayName: m.display_name ?? m.slug,
           imageInput: (m.input_modalities ?? []).includes('image'),
           ...(m.default_reasoning_level ? { defaultEffort: m.default_reasoning_level } : {}),
@@ -148,8 +159,7 @@ const modelCatalog = () => {
     entries.unshift({modelRef:configured,displayName:configured,efforts:['minimal','low','medium','high','xhigh']});
   if (MODEL && !entries.some(e => e.modelRef === MODEL))
     entries.unshift({ modelRef: MODEL, displayName: MODEL, imageInput: false });
-  // The configured model leads when present; a configured model absent from
-  // the live list is not re-added (the CLI's own picker doesn't offer it).
+  // Preserve the configured model's vendor-reported effort levels.
   if (configured) entries.sort((a, b) => (a.modelRef === configured ? -1 : b.modelRef === configured ? 1 : 0));
   return entries;
 };
@@ -2635,7 +2645,7 @@ const digest = (v) => createHash('sha256').update(JSON.stringify(v)).digest('hex
 const ART_DIR = join(STATE_DIR, 'artifacts');
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.idea', '.vscode', 'target', 'dist', 'build', '__pycache__', '.next', '.cache', '.Trash']);
 const SECRET_RE = /(?:sk-[A-Za-z0-9_-]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|(?:api[_-]?key|password|access[_-]?token)\s*[:=]\s*["']?[^\s"']{8,})/i;
-const knownSecrets = Object.entries(process.env).filter(([k, v]) => /(?:KEY|PASSWORD|TOKEN|SECRET)$/.test(k) && v && v.length >= 8).map(([, v]) => v);
+const knownSecrets = Object.entries({...process.env, WORKER_LOCAL_TOKEN:TOKEN}).filter(([k, v]) => /(?:KEY|PASSWORD|TOKEN|SECRET)$/.test(k) && v && v.length >= 8).map(([, v]) => v);
 
 const inventory = (cwd=PROJECT_DIR) => {
   const root = realpathSync(cwd);
