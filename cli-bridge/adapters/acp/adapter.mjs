@@ -119,6 +119,9 @@ function adapter(provider) {
     const cwd = native?.cwd ?? cached?.cwd ?? '';
     const title = native?.title ?? cached?.title ?? '';
     if (!sessionIdValid(id) || !isAbsolute(cwd) || cached?.probe || cached?.sideQuestion || title.startsWith(marker)) return null;
+    // ACP load/resume spawns in the vendor session's exact workspace.
+    // Deleted QA or moved directories cannot be resumed safely.
+    try { if (!statSync(cwd).isDirectory()) return null; } catch { return null; }
     const stamp = native?.updatedAt ?? cached?.at ?? '';
     const rawAt = Date.parse(stamp) || 0;
     if (cached?.model) modelFacts.set(id, { model: cached.model, effort: cached.effort });

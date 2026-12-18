@@ -4144,6 +4144,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         || (reviewTurn === null && (!/^[a-f0-9]{64}$/.test(imageRef ?? '') || !/^(?:0|[1-9]\d?)$/.test(imageIndex ?? ''))))) {
       fail('INVALID_REQUEST', 400);
     }
+    if (engine === 'grok' && !ENGINES[engine]?.available?.()) fail('DESKTOP_APP_NOT_RUNNING', 503);
     const stored = await STORES[engine]?.row(id);
     const claudeDesktop = engine === 'claude-desktop';
     let file = !STORES[engine] ? vendorFile(engine, id) :
@@ -4370,6 +4371,10 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     const items = [];
     const pages = [];
     for (const engine of selected ? [selected] : engines) {
+      if (engine === 'grok' && !ENGINES[engine]?.available?.()) {
+        if (selected || engines.length === 1) fail('DESKTOP_APP_NOT_RUNNING', 503);
+        continue;
+      }
       const pageLimit = !paged && STORES[engine] ? 30 : limit;
       const records = [];
       // own: vendor session id → this bridge's taskId — history rows carry

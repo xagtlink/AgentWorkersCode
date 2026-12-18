@@ -40,7 +40,7 @@ async function fixture(behavior = '') {
   };
   await wait(async () => { try { return (await call('/identity')).status === 200; } catch { return false; } });
   const facts = async id => (await call(`/tasks/${id}`)).body;
-  return { call, facts, launch: (instruction, extra = {}) => call('/tasks', { requestKey: key(), projectId: 'workspace', engineId: 'acp-one', instruction, ...extra }),
+  return { call, facts, desktop, launch: (instruction, extra = {}) => call('/tasks', { requestKey: key(), projectId: 'workspace', engineId: 'acp-one', instruction, ...extra }),
     terminal: id => wait(async () => { const value = await facts(id); return ['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(value.state) ? value : null; }),
     calls: () => readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse),
     otherCalls: () => readFileSync(log2, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse),
@@ -73,6 +73,11 @@ test('ACP discovery, native host history, resume, model and reasoning switching 
     assert.equal(done.nativeSessionId, ORIGINAL); assert.equal(done.configuredModel, 'model-a'); assert.equal(f.sessions()[ORIGINAL].model, 'model-a');
     assert.equal(f.calls().filter(row => row.method === 'session/new').length, 0);
     assert.ok(f.calls().every(row => !row.leakedBearer));
+    rmSync(f.desktop, { recursive: true });
+    const stale = await f.call('/history');
+    assert.ok(!stale.body.items.some(row => row.id === ORIGINAL));
+    const gone = await f.call(`/history/sessions/${ORIGINAL}?engine=acp-one&projectId=workspace&hostSession=1`);
+    assert.equal(gone.status, 404);
   } finally { await f.close(); }
 });
 

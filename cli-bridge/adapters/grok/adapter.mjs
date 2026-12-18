@@ -1,5 +1,5 @@
 // Grok Build: the desktop daemon owns both the native history and the writer.
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { join, isAbsolute } from 'node:path';
@@ -19,6 +19,9 @@ function catalog() {
   return models.rows;
 }
 const mark = 'You are answering a side question';
+function workspacePresent(cwd) {
+  try { return isAbsolute(cwd) && statSync(cwd).isDirectory(); } catch { return false; }
+}
 async function nativeRows() {
   await handshake();
   const rows = await listSessions();
@@ -38,7 +41,7 @@ async function sessions({ id, limit, before, acceptCwd } = {}) {
       return { id: row.sessionId, title: row.title || '', cwd: row.workspace?.workspacePaths?.[0] || '', at,
         rawAt: Date.parse(at) || 0, ...(row.status === 'AGENT_HOST_SESSION_STATUS_RUNNING' ? { runState: 'RUNNING' } : {}),
         ...(row.requestedModel?.modelId && row.requestedModel.modelId !== 'default' ? { actualModel: row.requestedModel.modelId } : {}) };
-    }).filter(row => isAbsolute(row.cwd) && (!acceptCwd || acceptCwd(row.cwd)) && !row.title.startsWith(mark));
+    }).filter(row => workspacePresent(row.cwd) && (!acceptCwd || acceptCwd(row.cwd)) && !row.title.startsWith(mark));
   const ordered = rows.filter(row => !before || row.rawAt < before.at || (row.rawAt === before.at && row.id > before.id))
     .sort((a, b) => b.rawAt - a.rawAt || a.id.localeCompare(b.id));
   const page = limit === undefined ? ordered : ordered.slice(0, limit);

@@ -152,6 +152,11 @@ test('Grok native host listing, history, adoption and model switching share the 
     assert.equal(second.nativeSessionId, existing); assert.equal(second.configuredModel, 'grok-4.7');
     assert.equal(sendCalls(f)[1].body.sessionId, existing); assert.equal(sendCalls(f)[1].body.requestedModel.modelId, 'grok-4.7');
     assert.equal(f.sessions.get(existing).turns.length, 3);
+    rmSync(f.foreign, { recursive: true });
+    const stale = await f.call('/history');
+    assert.ok(!stale.body.items.some(row => row.id === existing));
+    const gone = await f.call(`/history/sessions/${existing}?engine=grok&projectId=workspace&hostSession=1`);
+    assert.equal(gone.status, 404);
   } finally { await f.close(); }
 });
 
