@@ -65,7 +65,7 @@ async function serve(env = {}, executableOverride = null, engine = 'claude', ini
   const port = await freePort();
   const executable = executableOverride ?? (process.platform === 'win32' ? FIXTURE_CMD : FIXTURE);
   if (process.platform !== 'win32') chmodSync(FIXTURE, 0o755);
-  const child = spawn(process.execPath, [HOST, 'serve',
+  const start = () => spawn(process.execPath, [HOST, 'serve',
     '--engine', engine, '--state', state, '--port', String(port),
     '--project', project, ...args,
     ...(executableOverride === 'none' ? [] : ['--executable', executable])], {
@@ -75,6 +75,7 @@ async function serve(env = {}, executableOverride = null, engine = 'claude', ini
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stderr = '';
+  let child = start();
   child.stderr.on('data', (d) => { stderr += d; });
   const call = async (path, body, override) => {
     const r = await fetch(`http://127.0.0.1:${port}${path}`, {
@@ -90,7 +91,13 @@ async function serve(env = {}, executableOverride = null, engine = 'claude', ini
   await wait(async () => (await call('/local/v1/identity')).status === 200)
     .catch((e) => { child.kill('SIGKILL'); throw new Error(`bridge did not start: ${stderr}\n${e}`); });
   const h = {
-    port, state, project, home, argvLog, call, child, setDesktopAppRunning,
+    port, state, project, home, argvLog, call, get child() { return child; }, setDesktopAppRunning,
+    restart: async () => {
+      await new Promise(resolve => { child.once('exit', resolve); child.kill('SIGTERM'); });
+      child = start();
+      child.stderr.on('data', d => { stderr += d; });
+      await wait(async () => (await call('/local/v1/identity')).status === 200);
+    },
     stderr: () => stderr,
     setConf: (o) => writeFileSync(conf, JSON.stringify({ argvLog, ...o })),
     facts: async (id) => (await call(`/local/v1/tasks/${id}`)).body,
@@ -2329,6 +2336,13 @@ for (const engine of ['codex','claude','codex-desktop','claude-desktop']) {
       const draft=await h.launch('',{requestKey});
       assert.equal(draft.status,200,draft.text);
       const id=draft.body.taskId;
+      const update = {operationId: randomUUID()};
+      assert.equal((await h.call('/local/v1/update-reservation', update)).body.state, 'held');
+      await h.restart();
+      const restored = await h.facts(id);
+      assert.equal(restored.draft, true);
+      assert.equal(restored.state, 'PREPARING');
+      assert.equal(restored.quiescent, true);
       assert.equal((await h.launch('',{requestKey})).body.taskId,id);
       const folder=join(realpathSync(h.project),id);
       assert.ok(existsSync(folder));

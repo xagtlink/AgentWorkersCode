@@ -1696,12 +1696,18 @@ const save = () => {
   renameSync(tmp, LEDGER);
 };
 
+// Empty phone drafts have no process to recover. Use the same narrow
+// exception during startup and update admission.
+const idleDraft = t => t.draft === true && t.quiescent === true &&
+  t.state === 'PREPARING' && t.launchState === 'PREPARING' &&
+  typeof t.instruction === 'string' && !t.instruction.trim();
+
 // A task left RUNNING by a dead process is unrecoverable — mark it so the
 // phone sees a terminal verdict instead of a frozen spinner. PAUSED rows are
 // the exception: pause means "the CLI session file survives, resume later" —
 // the child was already dead, so the row stays parked across restarts.
 for (const t of Object.values(ledger.tasks)) {
-  if (!TERMINAL.has(t.state) && t.state !== 'PAUSED') { t.state = 'FAILED'; t.reasonCode = 'HOST_RESTARTED'; t.quiescent = true; }
+  if (!TERMINAL.has(t.state) && t.state !== 'PAUSED' && !idleDraft(t)) { t.state = 'FAILED'; t.reasonCode = 'HOST_RESTARTED'; t.quiescent = true; }
   const current = ledger.requests[t.currentCommandId];
   if (current?.result?.executionState === 'RUNNING') {
     current.result = { ...current.result, executionState: 'UNKNOWN', reasonCode: 'HOST_RESTARTED' };
@@ -3715,7 +3721,7 @@ function reserveUpdate(path, body) {
     return { ...response, state: 'released' };
   }
   const occupied = live.size > 0 || liveQuestions.size > 0 || activeCompactions.size > 0 || terminals.busy() || Object.values(ledger.tasks).some(task =>
-    task.quiescent !== true || (!TERMINAL.has(task.state) && task.state !== 'PAUSED'));
+    task.quiescent !== true || (!TERMINAL.has(task.state) && task.state !== 'PAUSED' && !idleDraft(task)));
   if (occupied) {
     updateReservation = undefined;
     return { ...response, state: 'busy' };
