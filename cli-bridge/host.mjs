@@ -2141,7 +2141,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
       ...(route?.args ?? []), ...filesMcpArgv(t), ...botMcpArgv(t), ...(t.effort ? ['-c', 'model_reasoning_effort=' + JSON.stringify(t.effort)] : [])],
       // Codex Desktop claims the 'agent-link' originator. Keep CLI sessions
       // created from Mac Agent discoverable in their originating workspace.
-      ...(t.workbenchProvider ? { workbenchCLI:true } : {}),
+      workbenchCLI: ENGINE === 'codex',
       ...(route?.modelProvider ? { modelProvider:route.modelProvider } : {}),
       ...(route?.chatgpt ? { chatgptPin:t.workbenchProvider, fullAccess:t.accessMode === 'open' } : {}),
       ...(executionApproval ? { executionCard: { module: mcpFilesEntry(), env: SPAWN_CTX.files.env(t.taskId) } } : {}),

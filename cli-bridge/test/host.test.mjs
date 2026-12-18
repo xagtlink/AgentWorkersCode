@@ -1828,7 +1828,7 @@ test('Bot coordinator gets only its MCP on Codex launch and exposes the user goa
   try {
     const sid = randomUUID();
     const botRpcLog = join(h.state, 'bot-rpc.jsonl');
-    h.setConf({ codex: true, sessionId: sid, botRpcLog });
+    h.setConf({ codex: true, sessionId: sid, botRpcLog, requireCliIdentity:true });
     const script = join(h.project, 'xagt-collab-mcp.mjs');
     writeFileSync(script, '');
     mkdirSync(join(h.project, 'hooks'));

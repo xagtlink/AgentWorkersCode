@@ -61,7 +61,7 @@ if (argv.includes('app-server') && conf.codex) {
     if (conf.botRpcLog && ['thread/start', 'thread/resume', 'turn/start'].includes(m.method)) {
       appendFileSync(conf.botRpcLog, JSON.stringify(m) + '\n');
     }
-    if (conf.ccLog && m.method === 'initialize' && m.params.clientInfo.name !== 'agent-link-workbench') {
+    if ((conf.ccLog || conf.requireCliIdentity) && m.method === 'initialize' && m.params.clientInfo.name !== 'agent-link-workbench') {
       return emit({ id:m.id, error:{message:'Session would be claimed by Codex Desktop'} });
     }
     if (m.method === 'initialize') return emit({ id: m.id, result: {} });
