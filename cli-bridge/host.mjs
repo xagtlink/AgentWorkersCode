@@ -1493,6 +1493,7 @@ if (cmd === 'detect') {
     if (ENGINES[id]?.nativeTransport) row.nativeTransport = true;
     if (typeof det.workspace === 'string') row.workspace = det.workspace;
     if (det.providerCommand) row.providerCommand = det.providerCommand;
+    if (det.productId) row.productId = det.productId;
     if (det.providerFingerprint) { try { row.providerFingerprint = det.providerFingerprint(); } catch { continue; } }
     if (det.autoDiscovered) row.autoDiscovered = true;
     if (bin) {

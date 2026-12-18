@@ -11,17 +11,29 @@ import { configuration, accountScope, knownSessions, readSession, replayCollecto
 const WRAPPER = fileURLToPath(new URL('./turn.mjs', import.meta.url));
 const marker = 'You are answering a side question';
 function providers() {
-  const catalog = [
-    ['acp-cursor', 'Cursor Agent (ACP)', 'cursor-agent', ['acp']],
-    ['acp-gemini', 'Gemini CLI (ACP)', 'gemini', ['--acp']],
-    ['acp-grok-cli', 'Grok CLI (ACP)', 'grok', ['agent', 'stdio']],
-  ];
-  const roots = [...(process.env.PATH ?? '').split(delimiter).filter(isAbsolute),
-    join(homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
-  const discovered = catalog.flatMap(([id, displayName, bin, args]) => {
-    const command = roots.map(root => join(root, bin)).find(executable);
-    return command ? [{ id, displayName, command: realpathSync(command), args, discovered: true }] : [];
-  });
+  const roots = [...new Set([...(process.env.PATH ?? '').split(delimiter).filter(isAbsolute),
+    join(homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'])];
+  const find = bin => roots.map(root => join(root, bin)).find(executable);
+  const grok = find('grok');
+  const legacy = find('cursor-agent');
+  const gemini = find('gemini');
+  // Grok Build unified CLI and the earlier Cursor CLI can have distinct
+  // session stores. Keep enrolled engine IDs stable across a binary install.
+  // On a new host prefer the official unified CLI; aliases of that binary
+  // are a single candidate and must use its grok invocation name.
+  const enrolled = new Set((process.env.XAGT_ACP_REGISTERED_ENGINES ?? '').split(','));
+  const engineArg = process.argv.indexOf('--engine');
+  if (engineArg >= 0) enrolled.add(process.argv[engineArg + 1]);
+  const sameBinary = grok && legacy && realpathSync(grok) === realpathSync(legacy);
+  const variants = [];
+  if (grok) variants.push({ id: 'acp-grok-cli', displayName: 'Grok Build CLI', command: grok,
+    args: ['--no-auto-update', 'agent', 'stdio'], discovered: true, productId: 'grok-build-cli' });
+  if (legacy && !sameBinary) variants.push({ id: 'acp-cursor', displayName: 'Grok Build CLI',
+    command: realpathSync(legacy), args: ['acp'], discovered: true, productId: 'grok-build-cli' });
+  const registered = variants.filter(row => enrolled.has(row.id));
+  const discovered = registered.length ? registered : variants.slice(0, 1);
+  if (gemini) discovered.push({ id: 'acp-gemini', displayName: 'Gemini CLI',
+    command: realpathSync(gemini), args: ['--acp'], discovered: true, productId: 'gemini-cli' });
   // Explicit profiles are retained for standalone Worker tests and operators.
   if (!existsSync(configuration())) return discovered;
   let document;
@@ -182,7 +194,7 @@ function adapter(provider) {
   }
   return {
     manifest: { id: provider.id, kind: 'both', displayName: provider.displayName,
-      detect: { present: available, providerCommand: provider.command, providerFingerprint: () => { const info = statSync(provider.command); return [info.dev, info.ino, info.size, info.mtimeMs].join(":"); }, autoDiscovered: provider.discovered === true, configDirs: provider.discovered ? [] : [configuration()], workspace: provider.workspace } },
+      detect: { present: available, providerCommand: provider.command, productId: provider.productId, providerFingerprint: () => { const info = statSync(provider.command); return [info.dev, info.ino, info.size, info.mtimeMs].join(":"); }, autoDiscovered: provider.discovered === true, configDirs: provider.discovered ? [] : [configuration()], workspace: provider.workspace } },
     spawn: {
       bin: process.execPath, nativeTransport: true, protocolVersion: 'acp/1', sharedSessions: true, available,
       unavailableReason: 'CLI_NOT_INSTALLED', modelCatalog, refreshModels,

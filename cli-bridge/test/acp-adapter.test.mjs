@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, symlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -189,5 +189,30 @@ writeFileSync(${JSON.stringify(config)},JSON.stringify({authInfo:{userId:'one',a
 assert.equal(accountScope(p),first);
 assert.equal(readSession(p,'test-session').messages[0].text,'private');`;
     execFileSync(process.execPath, ['--input-type=module', '-e', script], { env: {...process.env, HOME:home, USERPROFILE:home} });
+  } finally { rmSync(home, { recursive:true, force:true }); }
+});
+
+test('Grok CLI discovery prefers native unified CLI and deduplicates aliases while preserving enrolled legacy sessions', () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'grok-discovery-')));
+  try {
+    const bin = join(home, 'bin');
+    mkdirSync(bin);
+    const grok = join(bin, 'grok'), cursor = join(bin, 'cursor-agent'), agent = join(bin, 'agent');
+    writeFileSync(grok, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    writeFileSync(cursor, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    symlinkSync(cursor, agent);
+    const env = { ...process.env, HOME: home, USERPROFILE: home, PATH: bin, XAGT_ACP_REGISTERED_ENGINES: '' };
+    const detect = (enrolled = '') => JSON.parse(execFileSync(process.execPath, [HOST, 'detect'],
+      { env: {...env, XAGT_ACP_REGISTERED_ENGINES: enrolled}, encoding:'utf8' })).engines.filter(row => row.productId === 'grok-build-cli');
+    let rows = detect();
+    assert.deepEqual(rows.map(row => row.id), ['acp-grok-cli']);
+    assert.equal(rows[0].displayName, 'Grok Build CLI');
+    assert.equal(rows[0].providerCommand, grok);
+    rows = detect('acp-cursor');
+    assert.deepEqual(rows.map(row => row.id), ['acp-cursor']);
+    assert.equal(rows[0].displayName, 'Grok Build CLI');
+    rmSync(cursor);
+    symlinkSync(grok, cursor);
+    assert.deepEqual(detect().map(row => row.id), ['acp-grok-cli']);
   } finally { rmSync(home, { recursive:true, force:true }); }
 });

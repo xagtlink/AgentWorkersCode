@@ -52,7 +52,7 @@ async function sessions({ id, limit, before, acceptCwd } = {}) {
 
 export default {
   manifest: {
-    id: 'grok', kind: 'both', displayName: 'Grok Build',
+    id: 'grok', kind: 'both', displayName: 'Grok Build Desktop',
     detect: {
       present: () => process.platform !== 'win32' && (existsSync(APP) || existsSync(root())),
       process: { exe: 'Cursor', posix: 'Grok Build\\.app/Contents/MacOS/' },
