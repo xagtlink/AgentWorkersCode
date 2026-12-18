@@ -216,3 +216,31 @@ test('Grok CLI discovery prefers native unified CLI and deduplicates aliases whi
     assert.deepEqual(detect().map(row => row.id), ['acp-grok-cli']);
   } finally { rmSync(home, { recursive:true, force:true }); }
 });
+
+test('Unified Grok login cache ignores token refresh and separates account switches', () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'grok-account-')));
+  try {
+    const profile = join(home, 'unified-profile');
+    mkdirSync(profile);
+    const file = join(profile, 'auth.json');
+    const write = (user, token) => writeFileSync(file, JSON.stringify({'cursor::session': {
+      user_id:user, refresh_token:token, expires_at:token, api_origin:'example', oidc_issuer:'issuer', auth_mode:'oidc'
+    }}));
+    write('one','old-token');
+    const state = new URL('../adapters/acp/state.mjs', import.meta.url).href;
+    const script = `import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { accountScope, writeSession, readSession } from ${JSON.stringify(state)};
+const p = { id:'acp-grok-cli', discovered:true, authRoot:${JSON.stringify(profile)} };
+const first = accountScope(p);
+writeSession(p,{id:'native-session',messages:[{role:'assistant',text:'private'}]});
+const login = (user, token) => writeFileSync(${JSON.stringify(file)}, JSON.stringify({'cursor::session':{user_id:user,refresh_token:token,expires_at:token,api_origin:'example',oidc_issuer:'issuer',auth_mode:'oidc'}}));
+login('one','refreshed');
+assert.equal(accountScope(p),first);
+assert.equal(readSession(p,'native-session').messages[0].text,'private');
+login('two','different');
+assert.notEqual(accountScope(p),first);
+assert.equal(readSession(p,'native-session'),null);`;
+    execFileSync(process.execPath, ['--input-type=module','-e',script], {env:{...process.env,HOME:home,USERPROFILE:home}});
+  } finally { rmSync(home,{recursive:true,force:true}); }
+});

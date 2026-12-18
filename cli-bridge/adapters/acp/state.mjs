@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync, readdirSync, mkdirSync, renameSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, isAbsolute } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { sessionIdValid } from './client.mjs';
 
@@ -10,7 +10,7 @@ export function accountScope(provider) {
   if (!provider.discovered) return 'configured';
   const hash = createHash('sha256').update(provider.id);
   const add = value => hash.update(JSON.stringify(value ?? null));
-  const read = path => { try { return JSON.parse(readFileSync(join(homedir(), path), 'utf8')); } catch { return null; } };
+  const read = path => { try { return JSON.parse(readFileSync(isAbsolute(path) ? path : join(homedir(), path), 'utf8')); } catch { return null; } };
   if (provider.id === 'acp-cursor') {
     const auth = read('.cursor/cli-config.json')?.authInfo;
     add(auth?.userId); add(auth?.authId); add(process.env.CURSOR_API_KEY);
@@ -18,8 +18,13 @@ export function accountScope(provider) {
     add(read('.gemini/google_accounts.json')?.active);
     add(process.env.GEMINI_API_KEY); add(process.env.GOOGLE_API_KEY);
   } else {
+    const root = provider.authRoot ?? process.env.GROK_HOME ?? join(homedir(), '.grok');
+    const auth = read(join(root, 'auth.json'));
+    const entries = Object.values(auth ?? {}).filter(value => value && typeof value === 'object');
+    add(entries.map(value => [value.user_id ?? value.userId, value.oidc_issuer, value.api_origin, value.auth_mode]));
+    add(process.env.XAI_API_KEY);
     add(process.env.GROK_API_KEY);
-    add(read('.grok/config.json')?.account);
+    add(read(join(root, 'config.json'))?.account);
   }
   return hash.digest('hex');
 }

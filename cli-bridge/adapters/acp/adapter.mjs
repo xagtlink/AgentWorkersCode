@@ -26,8 +26,15 @@ function providers() {
   if (engineArg >= 0) enrolled.add(process.argv[engineArg + 1]);
   const sameBinary = grok && legacy && realpathSync(grok) === realpathSync(legacy);
   const variants = [];
-  if (grok) variants.push({ id: 'acp-grok-cli', displayName: 'Grok Build CLI', command: grok,
-    args: ['--no-auto-update', 'agent', 'stdio'], discovered: true, productId: 'grok-build-cli' });
+  if (grok) {
+    // The local managed launcher uses an isolated vendor profile so its
+    // login and leader cannot overwrite Desktop or legacy CLI credentials.
+    const managedRoot = join(homedir(), '.local', 'share', 'steercrew', 'grok-cli', 'home');
+    const managed = grok === join(homedir(), '.local', 'bin', 'grok') && existsSync(join(managedRoot, 'auth.json'));
+    variants.push({ id: 'acp-grok-cli', displayName: 'Grok Build CLI', command: grok,
+      args: ['--no-auto-update', 'agent', 'stdio'], discovered: true, productId: 'grok-build-cli',
+      ...(managed ? { authRoot: managedRoot } : {}) });
+  }
   if (legacy && !sameBinary) variants.push({ id: 'acp-cursor', displayName: 'Grok Build CLI',
     command: realpathSync(legacy), args: ['acp'], discovered: true, productId: 'grok-build-cli' });
   const registered = variants.filter(row => enrolled.has(row.id));
