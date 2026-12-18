@@ -507,7 +507,7 @@ export class PiHost {
     task.engineBindingDigest = this.engineBinding.digest; let receipt: Row;
     this.store.transaction(() => {
       if (queued) { const ordinal = (this.store.getMeta('queue:ordinal') ?? 0) + 1; this.store.setMeta('queue:ordinal', ordinal); task.queueOrdinal = ordinal; }
-      receipt = this.store.accept(body.requestKey, taskId, body, { state: 'ACCEPTED', launchState: task.launchState, engineId: ENGINE_ID, engineVersion: PI_VERSION, projectId: body.projectId });
+      receipt = this.store.accept(body.requestKey, taskId, body, { operation: 'LAUNCH', state: 'ACCEPTED', launchState: task.launchState, engineId: ENGINE_ID, engineVersion: PI_VERSION, projectId: body.projectId });
       this.state(task, task.state); this.store.save(task); this.store.event(task, 'ACCEPTED');
       if (queued) this.store.event(task, 'QUEUED', { queueOrdinal: task.queueOrdinal });
     });
@@ -1802,9 +1802,21 @@ export class PiHost {
     parts.push('Reply with the answer text only.');
     return parts.join('\n\n');
   }
-  createAuxSession(taskId: string, body: Row) {
+  private taskQuestion(task: Row, body: Row) {
+    exact(body, ['requestKey', 'question', 'engine', 'model', 'effort', 'questionTarget', 'resolvedQuestionWorkspace']);
+    if ((body.engine !== undefined && body.engine !== ENGINE_ID) ||
+        (body.model !== undefined && body.model !== task.modelBinding.name) ||
+        (body.effort !== undefined && body.effort !== task.modelBinding.effort))
+      throw new Error('LOCAL_BINDING_MISMATCH');
+    for (const target of [body.questionTarget, body.resolvedQuestionWorkspace]) {
+      if (target !== undefined && (target?.engineId !== ENGINE_ID || target?.projectId !== task.projectId ||
+          target?.backendStoreId !== this.store.identity.storeId)) throw new Error('LOCAL_BINDING_MISMATCH');
+    }
+    return this.createAuxSession(task.taskId, body, true);
+  }
+  createAuxSession(taskId: string, body: Row, question = false) {
     if (this.store.task(taskId).executionMode === 'CONTEXT_ONLY') throw new Error('CONTEXT_ONLY_OPERATION_DENIED');
-    exact(body, ['requestKey', 'question', 'contextPackageIds', 'budget']);
+    if (!question) exact(body, ['requestKey', 'question', 'contextPackageIds', 'budget']);
     const prior = this.replay(body); if (prior) { if (prior.taskId !== taskId) throw new Error('IDEMPOTENCY_CONFLICT'); return prior; }
     const task = this.store.task(taskId); this.assertUnsealed(task);
     if (typeof body.question !== 'string' || !body.question.trim() || Buffer.byteLength(body.question) > AUX_MAX_QUESTION) throw new Error('INVALID_AUX_QUESTION');
@@ -1819,13 +1831,13 @@ export class PiHost {
     const auxWorkspace = join(auxDir, 'workspace'); const auxSessionDir = join(auxDir, 'session');
     let snapshot: Row; try { snapshot = this.snapshotWorkspace(task.workspace, auxWorkspace); }
     catch (error) { throw new Error(error instanceof Error && /^[A-Z][A-Z0-9_]+$/.test(error.message) ? error.message : 'AUX_SNAPSHOT_FAILED'); }
-    const aux: Row = { auxSessionId, taskId, requestKey: body.requestKey, state: 'RUNNING', question: body.question, contextPackageIds: ids, budget, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, answer: '', toolCalls: 0, workspace: auxWorkspace, sessionDir: auxSessionDir, snapshot, nativeSessionId: null, deadlineEpochMillis: String(Date.now() + AUX_DEADLINE_MS), createdAt: now() };
+    const aux: Row = { auxSessionId, taskId, taskQuestion: question, requestKey: body.requestKey, state: 'RUNNING', question: body.question, contextPackageIds: ids, budget, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, answer: '', toolCalls: 0, workspace: auxWorkspace, sessionDir: auxSessionDir, snapshot, nativeSessionId: null, deadlineEpochMillis: String(Date.now() + AUX_DEADLINE_MS), createdAt: now() };
     let op: Row;
     this.store.transaction(() => {
       const t = this.store.task(taskId);
       (t.auxSessions ??= {})[auxSessionId] = aux; this.store.save(t);
       this.store.event(t, 'aux-session.started', { auxSessionId, contextPackageIds: ids, budget: budget ?? null });
-      op = this.store.accept(body.requestKey, taskId, body, { kind: 'AUX_SESSION_CREATE', state: 'DISPATCHING', auxSessionId });
+      op = this.store.accept(body.requestKey, taskId, body, { kind: 'AUX_SESSION_CREATE', state: 'DISPATCHING', auxSessionId, ...(question ? { result: { questionId: auxSessionId } } : {}) });
     });
     setImmediate(() => { void this.launchAux(taskId, auxSessionId); });
     return op!;
@@ -3424,6 +3436,9 @@ export class PiHost {
           case 'files': result = this.files.list(task.taskId); break;
           case 'terminals': { const items = new Map<string, Row>(); for (const s of Object.values(task.terminals ?? {}) as Row[]) items.set(s.terminalId, s); for (const t of [...this.terminals.values()].filter(t => t.taskId === task.taskId)) items.set(t.terminalId, this.terminalPublic(t)); result = { items: [...items.values()] }; break; }
           case 'context-packages': result = { items: Object.values(task.contextPackages ?? {}).map((p: any) => this.packageMeta(p)), coverage: 'FROZEN_AT_CREATION' }; break;
+          case 'questions': result = { items: Object.values(task.auxSessions ?? {}).filter((a: any) => a.taskQuestion)
+            .map((a: any) => ({questionId:a.auxSessionId, askedAt:a.createdAt,
+              question:a.question, state:a.state, answer:a.answer ?? '', engine:ENGINE_ID, reasonCode:a.reasonCode ?? null})) }; break;
           case 'auxiliary-sessions': result = { items: Object.values(task.auxSessions ?? {}).map((a: any) => this.auxPublic(a)), coverage: 'ISOLATED_SNAPSHOT_READ_ONLY' }; break;
           case 'collaborations': result = { items: Object.values(task.collaborations ?? {}).map((c: any) => this.collabPublic(c)), coverage: 'ISOLATED_CHECKOUT_DAG' }; break;
           case 'transitions': result = { items: task.transitions ?? [] }; break;
@@ -3454,6 +3469,7 @@ export class PiHost {
           if (path[2] === 'commands') { const fields = ['requestKey', 'intent', 'generation', 'nativeSessionId', 'nativeTurnId', 'targetCommandId']; exact(body, body.intent === 'EXTEND_BUDGET' ? [...fields, 'budget'] : fields); result = { kind: 'WORKER_LOCAL', ...(await this.command(task.taskId, body)) }; status = 202; }
           if (path[2] === 'terminals') { result = this.createTerminal(task.taskId, body); status = 202; }
           if (path[2] === 'context-packages') { result = this.createContextPackage(task.taskId, body); status = 202; }
+          if (path[2] === 'questions') { result = this.taskQuestion(task, body); status = 202; }
           if (path[2] === 'auxiliary-sessions') { result = this.createAuxSession(task.taskId, body); status = 202; }
           // Explicit stage — files_stage MCP children (files.key bearer) and
           // local tooling POST here; the path must live inside this task's

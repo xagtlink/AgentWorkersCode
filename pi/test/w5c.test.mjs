@@ -437,3 +437,33 @@ test('L0-PI-04 image-role material refusal: rejected upfront, never dispatched o
     assert.equal(readFileSync(file, 'utf8').includes('look-at-this-image'), false, 'refused message content never dispatched');
   } finally { await s.host.close(); }
 });
+
+test('phone task questions bind to Pi and retain one read-only receipt across retries', async () => {
+  const s = await setup();
+  try {
+    const c = await create(s.call);
+    assert.equal(c.receipt.operation, 'LAUNCH');
+    const original = await succeeded(s.call, c.taskId);
+    const path = '/tasks/' + c.taskId + '/questions';
+    const body = {requestKey:'side-one', question:'why?', engine:'sage-pi',
+      questionTarget:{backendStoreId:s.host.identity().storeId, projectId:'demo', engineId:'sage-pi'}};
+    for (const bad of [{engine:'other'}, {model:'unknown'}, {questionTarget:{...body.questionTarget, projectId:'other'}},
+      {questionTarget:{...body.questionTarget, backendStoreId:'other'}}, {parentQuestionId:'made-up'}]) {
+      assert.ok((await s.call(path, {...body,...bad})).status >= 400);
+    }
+    const first = await s.call(path, body);
+    assert.equal(first.status,202);
+    const id = first.body.result.questionId;
+    assert.ok(id);
+    assert.equal((await s.call(path,body)).body.result.questionId,id);
+    assert.ok((await s.call(path,{...body,question:'changed'})).status >= 400);
+    await wait(async () => (await auxGet(s.call,c.taskId,id)).state === 'SUCCEEDED');
+    const rows = (await s.call(path)).body.items;
+    assert.equal(rows.length,1);
+    assert.equal(rows[0].questionId,id);
+    assert.equal(first.body.result.threadId,undefined);
+    assert.equal(rows[0].threadId,undefined);
+    assert.ok(rows[0].answer);
+    assert.equal((await s.call('/tasks/'+c.taskId)).body.currentCommandId,original.currentCommandId);
+  } finally { await s.host.close(); }
+});
