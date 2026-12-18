@@ -129,6 +129,7 @@ const liveModels = () => {
 // CLI accepts verbatim; effort levels map to `-c model_reasoning_effort=` and
 // `--effort` respectively.
 const modelCatalog = () => {
+  if (ENGINES[ENGINE]?.modelCatalog) return ENGINES[ENGINE].modelCatalog(PROJECT_DIR);
   const configured = cliConfiguredModel();
   const live = liveModels();
   let entries = live?.length ? [...live] : (() => {
@@ -1146,53 +1147,55 @@ const loadAdapters = async () => {
       if (!d.isDirectory() || !ADAPTER_ID.test(d.name)) continue;
       const file = join(root, d.name, 'adapter.mjs');
       if (!existsSync(file)) continue;
-      let ad;
-      try { ad = (await import(pathToFileURL(file).href)).default; } catch (e) {
+      let loaded;
+      try { loaded = (await import(pathToFileURL(file).href)).default; } catch (e) {
         adapterProblems.push(`${d.name}: ${e?.message ?? e}`); continue;
       }
-      const id = ad?.manifest?.id ?? d.name;
-      if (!ADAPTER_ID.test(id)) { adapterProblems.push(`${d.name}: bad manifest id`); continue; }
-      adapterManifests.set(id, ad.manifest ?? {});
-      if (typeof ad?.supported === 'function') {
-        let verdict;
-        try { verdict = ad.supported(adapterCtx()); } catch (e) { verdict = e?.message ?? 'check failed'; }
-        if (verdict !== true) {
-          STORES[id] = unsupportedStore(id, typeof verdict === 'string' ? verdict : 'data format not recognized');
-          continue;
+      for (const ad of Array.isArray(loaded) ? loaded : [loaded]) {
+        const id = ad?.manifest?.id ?? d.name;
+        if (!ADAPTER_ID.test(id)) { adapterProblems.push(`${d.name}: bad manifest id`); continue; }
+        adapterManifests.set(id, ad.manifest ?? {});
+        if (typeof ad?.supported === 'function') {
+          let verdict;
+          try { verdict = ad.supported(adapterCtx()); } catch (e) { verdict = e?.message ?? 'check failed'; }
+          if (verdict !== true) {
+            STORES[id] = unsupportedStore(id, typeof verdict === 'string' ? verdict : 'data format not recognized');
+            continue;
+          }
         }
+        if (ad?.store && typeof ad.store.sessions === 'function'
+            && typeof ad.store.transcript === 'function' && typeof ad.store.row === 'function') {
+          const raw = ad.store;
+          STORES[id] = {
+            sessions: (o) => raw.sessions({ ...o, mine: ownSpawnedIds() }),
+            transcript: (sessionId, dated = false) => raw.transcript(sessionId, ownSpawnedIds(), dated),
+            ...(raw.generationFacts ? { generationFacts: (id) => raw.generationFacts(id) } : {}),
+            ...(raw.generationModel ? { generationModel: (id) => raw.generationModel(id) } : {}),
+            row: (sessionId) => raw.row(sessionId, ownSpawnedIds()),
+            ...(typeof raw.sessionFile === 'function' ? { sessionFile: (sessionId) => raw.sessionFile(sessionId, ownSpawnedIds()) } : {}),
+          };
+        }
+        if (ad?.spawn && typeof ad.spawn.argv === 'function' && typeof ad.spawn.onEvent === 'function'
+            && typeof ad.spawn.bin === 'string' && ad.spawn.bin) {
+          ENGINES[id] = ad.spawn;
+        }
+        if (typeof ad?.claims?.test === 'function'
+            && typeof ad.claims.engine === 'string' && ADAPTER_ID.test(ad.claims.engine)) {
+          FILE_CLAIMS.push({ owner: id, ...ad.claims });
+        }
+        const det = ad?.manifest?.detect?.process;
+        if (det?.exe) {
+          try {
+            LIVE_PROCS.push({ engine: id,
+              exe: new RegExp(`^(${det.exe})([-\\w]*)?\\.(exe|cmd|bat|com)?$`, 'i'),
+              posix: det.posix ? new RegExp(det.posix)
+                : new RegExp(`(?:^|[/\\s])(${det.exe})(?:\\s|$)`),
+              exclude: det.excludeArgv ? new RegExp(det.excludeArgv) : null });
+          } catch (e) { adapterProblems.push(`${d.name}: bad detect regex — ${e?.message ?? e}`); }
+        }
+        if (typeof ad?.manifest?.detect?.binCandidates === 'function')
+          ADAPTER_BINS.set(ad?.spawn?.bin ?? id, ad.manifest.detect.binCandidates);
       }
-      if (ad?.store && typeof ad.store.sessions === 'function'
-          && typeof ad.store.transcript === 'function' && typeof ad.store.row === 'function') {
-        const raw = ad.store;
-        STORES[id] = {
-          sessions: (o) => raw.sessions({ ...o, mine: ownSpawnedIds() }),
-          transcript: (sessionId, dated = false) => raw.transcript(sessionId, ownSpawnedIds(), dated),
-          ...(raw.generationFacts ? { generationFacts: (id) => raw.generationFacts(id) } : {}),
-          ...(raw.generationModel ? { generationModel: (id) => raw.generationModel(id) } : {}),
-          row: (sessionId) => raw.row(sessionId, ownSpawnedIds()),
-          ...(typeof raw.sessionFile === 'function' ? { sessionFile: (sessionId) => raw.sessionFile(sessionId, ownSpawnedIds()) } : {}),
-        };
-      }
-      if (ad?.spawn && typeof ad.spawn.argv === 'function' && typeof ad.spawn.onEvent === 'function'
-          && typeof ad.spawn.bin === 'string' && ad.spawn.bin) {
-        ENGINES[id] = ad.spawn;
-      }
-      if (typeof ad?.claims?.test === 'function'
-          && typeof ad.claims.engine === 'string' && ADAPTER_ID.test(ad.claims.engine)) {
-        FILE_CLAIMS.push({ owner: id, ...ad.claims });
-      }
-      const det = ad?.manifest?.detect?.process;
-      if (det?.exe) {
-        try {
-          LIVE_PROCS.push({ engine: id,
-            exe: new RegExp(`^(${det.exe})([-\\w]*)?\\.(exe|cmd|bat|com)?$`, 'i'),
-            posix: det.posix ? new RegExp(det.posix)
-              : new RegExp(`(?:^|[/\\s])(${det.exe})(?:\\s|$)`),
-            exclude: det.excludeArgv ? new RegExp(det.excludeArgv) : null });
-        } catch (e) { adapterProblems.push(`${d.name}: bad detect regex — ${e?.message ?? e}`); }
-      }
-      if (typeof ad?.manifest?.detect?.binCandidates === 'function')
-        ADAPTER_BINS.set(ad?.spawn?.bin ?? id, ad.manifest.detect.binCandidates);
     }
   }
 };
@@ -1251,8 +1254,8 @@ const sessionCwd = (file, data) => {
 // tails it, and resumes it natively. codex-desktop/claude-desktop share the
 // same ~/.codex/sessions and ~/.claude/projects stores as their CLI twins so
 // the mechanism applies verbatim; devin's store is sqlite (no file to tail).
-const sharedSessionsSupported = ENGINE === 'codex' || ENGINE === 'claude'
-  || ENGINE === 'codex-desktop' || ENGINE === 'claude-desktop';
+let sharedSessionsSupported = ENGINE === 'codex' || ENGINE === 'claude'
+  || ENGINE === 'codex-desktop' || ENGINE === 'claude-desktop' || ENGINE === 'grok';
 // Engines whose sessions can carry the files MCP (phone card + file drop):
 // the CLI pair via spawn flags, the desktop pair via their own transports.
 // Advertised as capabilities.phoneTools — a task that actually attached the
@@ -1367,6 +1370,7 @@ function desktopAppNotRunning(engineId) {
 }
 
 function launchAvailability(engineId = ENGINE) {
+  if (ENGINES[engineId]?.available && !ENGINES[engineId].available()) return { available: false, reasonCode: ENGINES[engineId].unavailableReason ?? 'DESKTOP_APP_NOT_RUNNING' };
   if (engineId === ENGINE && cliMissing) return { available: false, reasonCode: 'CLI_NOT_INSTALLED' };
   if (desktopAppNotRunning(engineId)) return { available: false, reasonCode: 'DESKTOP_APP_NOT_RUNNING' };
   return {};
@@ -1471,6 +1475,7 @@ const injectTui = (name, text) => {
 // Adapters register into ENGINES/STORES/LIVE_PROCS before any command path
 // consults them — a directory scan with no side effects beyond registration.
 await loadAdapters();
+if (ENGINES[ENGINE]?.sharedSessions === true) sharedSessionsSupported = true;
 
 // `detect` reports what each loaded adapter can see on this machine — resolved
 // binary for spawn engines, existing data dirs for stores. Hosts consume the
@@ -1480,8 +1485,11 @@ if (cmd === 'detect') {
   const engines = [];
   for (const [id, manifest] of adapterManifests) {
     const det = manifest.detect ?? {};
+    if (typeof det.present === 'function' && !det.present()) continue;
     const row = { id, kind: manifest.kind ?? 'store', displayName: manifest.displayName ?? id };
     const bin = ENGINES[id]?.bin;
+    if (ENGINES[id]?.nativeTransport) row.nativeTransport = true;
+    if (typeof det.workspace === 'string') row.workspace = det.workspace;
     if (bin) {
       const exe = resolveBin(bin);
       if (exe) { row.bin = exe; if (!exe.pre?.length) row.binPath = exe.cmd; }
@@ -1582,7 +1590,8 @@ const resolvePath = (p) => {
   }
   return { cmd: abs, pre: [] };
 };
-const resolved = EXECUTABLE ? resolvePath(EXECUTABLE) : engine ? resolveBin(engine.bin) : null;
+const resolved = engine?.nativeTransport ? resolveBin(engine.bin)
+  : EXECUTABLE ? resolvePath(EXECUTABLE) : engine ? resolveBin(engine.bin) : null;
 const compactionBinary = ENGINE === 'codex' ? resolved
   : ENGINE === 'codex-desktop' && engine?.nativeCli ? resolveBin(engine.nativeCli) : null;
 const activeCompactions = new Map();
@@ -1593,6 +1602,20 @@ const activeCompactions = new Map();
 const SPAWN_CTX = {
   model: MODEL, stateDir: STATE_DIR, projectDir: PROJECT_DIR, skip: SKIP, botClaudePermissions,
   claudeEvent: ENGINES.claude.onEvent,
+  updateLiveText: (task, text) => { growLive(task, '').text = text.slice(0, 8192); },
+  sealLiveText: (task, text) => sealLive(task, text),
+  protocolText: (task, text, complete = false) => {
+    if (!text) return;
+    task.liveSeq = ++liveSeqCounter;
+    const update = complete ? sealKeyedRow : keyedRow;
+    update(task, 'acp-answer', 'assistant', { text });
+  },
+  protocolTool: (task, event) => {
+    task.liveSeq = ++liveSeqCounter;
+    const status = event.status === 'completed' ? 'COMPLETED' : event.status === 'failed' ? 'FAILED' : 'RUNNING';
+    const update = status === 'RUNNING' ? keyedRow : sealKeyedRow;
+    update(task, 'acp-tool:' + event.id, 'tool', { toolName: event.title, toolStatus: status });
+  },
   files: {
     dir: () => MCP_DIR,
     entry: () => mcpFilesEntry(),
@@ -1616,7 +1639,8 @@ let cliMissing = false;
 let engineVersion = 'read-only';
 if (resolved) {
   try {
-    engineVersion = execFileSync(resolved.cmd, [...resolved.pre, '--version'], { encoding: 'utf8' }).trim();
+    engineVersion = engine?.nativeTransport ? (engine.protocolVersion ?? 'grok-daemon/1')
+      : execFileSync(resolved.cmd, [...resolved.pre, '--version'], { encoding: 'utf8' }).trim();
   } catch {
     // 'both' engines are still worth serving for their store alone — a dead
     // CLI demotes this worker to read-only instead of crash-looping it.
@@ -2403,7 +2427,7 @@ const runSideQuestion = (t, q, previous, route = null) => {
     ? (q.model || q.effort ? { ...t, ...(q.model ? { model: q.model } : {}), ...(q.effort ? { effort: q.effort } : {}) } : t)
     : { model: q.model ?? '', effort: q.effort };
   const cwd = spawnCwd({cwd:q.pinnedCwd,pinnedCwd:q.pinnedCwd});
-  const argv = eng.argv(instruction, null, {...stub,cwd,pinnedCwd:cwd,phoneTools:false,botMcp:undefined}, {...SPAWN_CTX,projectDir:cwd}, bin);
+  const argv = eng.argv(instruction, null, {...stub,cwd,pinnedCwd:cwd,phoneTools:false,botMcp:undefined,sideQuestion:true}, {...SPAWN_CTX,projectDir:cwd}, bin);
   // Stream-capable engines call growLive/sealLive on the probe — give it a
   // throwaway message list so delta handling works without a real task row.
   // A transcript question cannot respond to interactive shell approvals.
@@ -2555,7 +2579,7 @@ const facts = (t) => ({
                   resume: t.state === 'PAUSED' && t.quiescent === true && !live.has(t.taskId),
                   // ACCESS_MODE is always offerable: it stores on the task
                   // and takes effect at the next turn's spawn.
-                  access_mode: true,
+                  access_mode: !engine?.nativeTransport,
                   // §5 honesty: spawned turns run with stdin 'ignore' — this
                   // bridge owns no in-turn input path, so steer is never
                   // supported here (native pi/codex hosts wire their own).
@@ -2564,7 +2588,7 @@ const facts = (t) => ({
   // Effective 授权模式 for the info sheet: the launch pick when set, else the
   // same derivation the spawn applies (hooks are healed on before exec, so
   // the spawned posture is phone unless SKIP pins otherwise).
-  accessMode: t.accessMode ?? (SKIP === 'on' ? 'open' : SKIP === 'off' ? 'workspace' : 'phone'),
+  ...(!engine?.nativeTransport ? { accessMode: t.accessMode ?? (SKIP === 'on' ? 'open' : SKIP === 'off' ? 'workspace' : 'phone') } : {}),
   ...(t.effort ? { effort: t.effort } : {}),
 });
 
@@ -3929,8 +3953,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     if (method === 'GET' && path === 'workbench/capabilities') {
       return { providerTasksVersion:['claude','codex'].includes(ENGINE)?1:undefined,ccSwitch: ccCatalog(ENGINE), sharedSessions: sharedSessionsSupported, models: engine && sharedSessionsSupported ? modelCatalog() : [],
         policyModes: ['codex','claude'].includes(ENGINE) ? ['workspace','phone','open'] : [],
-        materials: !!engine && sharedSessionsSupported, extensions: ['codex','claude'].includes(ENGINE),
-        collaboration: sharedSessionsSupported, controls: !!engine && sharedSessionsSupported, review: ['codex','claude'].includes(ENGINE), attention: true };
+        materials: !!engine && sharedSessionsSupported && !engine.nativeTransport, extensions: ['codex','claude'].includes(ENGINE),
+        collaboration: sharedSessionsSupported && !engine?.nativeTransport, controls: !!engine && sharedSessionsSupported && !engine.nativeTransport, review: ['codex','claude'].includes(ENGINE), attention: true };
     }
     if (method === 'GET' && path === 'workbench/extensions' && ['codex','claude'].includes(ENGINE)) {
       return workbenchExtensions(ENGINE, PROJECT_DIR, homedir());
@@ -4163,12 +4187,13 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     // rewrites some CLIs do. Clients re-issue on return, so idle cost is one
     // request per S seconds, not fixed polling.
     const tailStale = () => !tail || tail.seq <= (liveSeq ?? 0);
-    if (wait !== undefined && (file || claudeDesktop && liveTaskForSession(id))
+    if (wait !== undefined && (file || ENGINES[engine]?.nativeTransport || claudeDesktop && liveTaskForSession(id))
         && messages.length <= after && (!mobileDesktop || messages.length === after) && tailStale()) {
       const until = Date.now() + wait * 1000;
       let stamp; try { stamp = statSync(file); } catch { stamp = undefined; }
       while (Date.now() < until && !req.destroyed) {
-        await new Promise((resolve) => setTimeout(resolve, 200));
+        await new Promise((resolve) => setTimeout(resolve, ENGINES[engine]?.nativeTransport ? 750 : 200));
+        if (ENGINES[engine]?.nativeTransport) messages = await STORES[engine].transcript(id) ?? messages;
         if (!file && claudeDesktop) file = await STORES[engine].sessionFile?.(id);
         if (file) {
           try {
@@ -4188,7 +4213,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         tail = liveTail(id);
         dedupeTail();
         if ((mobileDesktop ? messages.length !== after : messages.length > after) || !tailStale()) break;
-        if (!stamp && !tail && !liveTaskForSession(id)) break;
+        if (!ENGINES[engine]?.nativeTransport && !stamp && !tail && !liveTaskForSession(id)) break;
       }
     }
     if (mobileDesktop && !sessionDirectoryAllowed(cwd, hostSession)) fail('SESSION_NOT_FOUND', 404);
@@ -4755,7 +4780,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         // db session): the CLI can resume the native id — preset it and let
         // the first follow-up run the engine's resume path.
         const row = await STORES[source].row(body.adoptSessionId);
-        if (sharedSession && (!row || !sessionDirectoryAllowed(row.cwd, hostSession))) fail('ADOPT_SESSION_NOT_FOUND', 404);
+        if ((sharedSession || engine?.nativeTransport && !forkHandoff) && (!row || !sessionDirectoryAllowed(row.cwd, hostSession))) fail('ADOPT_SESSION_NOT_FOUND', 404);
         if (sharedSession && ENGINE === 'claude-desktop') originalFile = await STORES[source].sessionFile?.(body.adoptSessionId);
         const imported = row ? (await STORES[source].transcript(row.id))?.slice(-300) : null;
         if (!imported?.length) fail('ADOPT_SESSION_NOT_FOUND', 404);
@@ -4848,7 +4873,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     if (sharedSession && tuiTarget && (body.model !== undefined || body.effort !== undefined)) {
       fail('MODEL_OVERRIDE_REQUIRES_IDLE', 409);
     }
-    const previousModel = sharedSession && resumeId && !tuiTarget ? recordedSessionModel(originalFile, ENGINE) : {};
+    const previousModel = sharedSession && resumeId && !tuiTarget && !engine?.nativeTransport ? recordedSessionModel(originalFile, ENGINE) : {};
     // Only explicit overrides should change a resumed desktop thread.
     const chosenModel = body.model ?? (sharedSession && resumeId && ENGINE === 'codex-desktop' ? undefined
       : body.workbenchProvider ? (ENGINE === 'codex' ? cliConfiguredModel() : undefined) : previousModel.actualModel);
