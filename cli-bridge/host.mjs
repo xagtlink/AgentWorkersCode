@@ -3888,7 +3888,8 @@ async function workspaceFileSearch(project, query) {
       cwd = head && !fileClaimsFor(ENGINE)(sessionId, head) && sessionCwd(file, head);
     }
   }
-  if (!inRegisteredProject(cwd)) fail('FILE_SEARCH_WORKSPACE_UNAVAILABLE', 409);
+  const hostSession = sessionId !== null && query.get('hostSession') === '1';
+  if (!sessionDirectoryAllowed(cwd, hostSession)) fail('FILE_SEARCH_WORKSPACE_UNAVAILABLE', 409);
   const root = await realpath(cwd);
   if (sessionId && !(mentionSessionRoots.get(sessionId)?.expires > Date.now())) rememberMentionRoot(sessionId, root);
   return { schemaVersion: 'workspace-file-search/1', projectId: project, engineId: ENGINE, sessionId, taskId,
@@ -3910,7 +3911,7 @@ async function sessionCompaction(sessionId, body) {
 
   const file = stored?.transcriptPath ?? vendorFile(ENGINE, sessionId);
   const cwd = stored?.cwd ?? (file && sessionCwd(file));
-  if (!file || !inRegisteredProject(cwd)) fail('SESSION_NOT_FOUND', 404);
+  if (!file || !sessionDirectoryAllowed(cwd, body.hostSession === true)) fail('SESSION_NOT_FOUND', 404);
   if (ledger.workbenchHandoffs[sessionId]) fail('SESSION_HANDOFF_LOCKED', 409);
   if (activeCompactions.has(sessionId) || managedTui(sessionId) || externalSessionOwner(sessionId, cwd)
       || Object.values(ledger.tasks).some(t => t.nativeSessionId === sessionId
@@ -4182,13 +4183,13 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       ...(mobileDesktop ? { projection: desktopProjection } : {}) };
     if (query.has('extensionsOnly')) {
       if (projectId === null || !query.has('engine') || query.get('extensionsOnly') !== '1' ||
-          [...query.keys()].length !== 3) fail('INVALID_REQUEST', 400);
+          [...query.keys()].some(k => !['engine', 'projectId', 'extensionsOnly', 'hostSession'].includes(k))) fail('INVALID_REQUEST', 400);
       if (!['codex', 'codex-desktop', 'claude', 'claude-desktop'].includes(engine)) fail('UNSUPPORTED_ENGINE', 422);
       return { ...envelope, items: [], extensionsOnly: true, ...sessionExtensions(engine, cwd, homedir()) };
     }
     if (query.has('contextOnly')) {
       if (projectId === null || query.get('contextOnly') !== '1' ||
-          [...query.keys()].some(k => !['engine', 'projectId', 'contextOnly'].includes(k))) fail('INVALID_REQUEST', 400);
+          [...query.keys()].some(k => !['engine', 'projectId', 'contextOnly', 'hostSession'].includes(k))) fail('INVALID_REQUEST', 400);
       const usage = sessionContext(file ?? stored?.transcriptPath, engine, decodeSession);
       return { ...envelope, items: [], contextOnly: true, ...(usage ? { contextUsage: usage } : {}) };
     }

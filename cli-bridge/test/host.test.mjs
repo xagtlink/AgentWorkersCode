@@ -199,8 +199,14 @@ test('workspace mentions search the registered session cwd and return bounded na
     assert.deepEqual((await search('Ignored')).body.paths, []);
     assert.equal((await search('登录')).body.sessionId, sessionId);
     const outside = randomUUID();
-    writeClaudeSession(h.home, outside, h.home);
+    const hostOnly = join(h.home, 'host-only');
+    mkdirSync(hostOnly);
+    writeFileSync(join(hostOnly, 'LoginHost.swift'), '');
+    writeClaudeSession(h.home, outside, hostOnly);
     assert.notEqual((await search('Login', outside)).status, 200);
+    const routed = await h.call('/local/v1/projects/workspace/file-search?' +
+      new URLSearchParams({q: 'Login', engine: 'claude', sessionId: outside, hostSession: '1'}));
+    assert.deepEqual(routed.body.paths, ['LoginHost.swift']);
     assert.equal((await search('')).status, 400);
   } finally { h.close(); }
 });
@@ -493,6 +499,8 @@ test('shared Codex history stays in the registered workspace and supports increm
     assert.deepEqual(snapshot.items, []);
     assert.deepEqual(snapshot.contextUsage, {usedTokens: 25, windowTokens: 100});
     assert.equal((await h.call(contextPath(outside))).status, 404);
+    assert.equal((await h.call(contextPath(outside) + '&hostSession=1')).body.contextOnly, true);
+    assert.equal((await h.call(extensions(outside) + '&hostSession=1')).body.extensionsOnly, true);
     const query = 'engine=codex&projectId=workspace&limit=20';
     const listed = await h.call('/local/v1/history?' + query);
     assert.equal(listed.body.projectId, 'workspace');
