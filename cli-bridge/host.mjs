@@ -3714,6 +3714,44 @@ const preflight = () => {
 // project first, then every workspace a ledger session was pinned to,
 // newest first. Deduped absolute dirs; a stale entry that vanished from
 // disk still lists (history honesty) but fails cwd validation at create.
+// Only cache session provenance, never task bodies, permissions or live state.
+// A ledger replacement or in-place update invalidates the affected worker.
+const siblingOrigins = new Map();
+const phoneSessionOrigins = () => {
+  const phoneIds = new Set(), desktopPhoneIds = new Set();
+  const extract = tasks => Object.values(tasks ?? {})
+    .filter(t => t.nativeSessionId && t.nativeSessionId !== t.adoption?.sessionId)
+    .map(t => [t.nativeSessionId, t.engineId === 'claude-desktop']);
+  const add = rows => {
+    for (const [id, desktop] of rows) {
+      phoneIds.add(id);
+      if (desktop) desktopPhoneIds.add(id);
+    }
+  };
+  add(extract(ledger.tasks));
+  const parent = dirname(STATE_DIR);
+  const seen = new Set();
+  try {
+    for (const worker of readdirSync(parent)) {
+      const path = join(parent, worker, 'ledger.json');
+      if (path === LEDGER) continue;
+      try {
+        const st = statSync(path, { bigint: true });
+        const version = [st.dev, st.ino, st.ctimeNs, st.mtimeNs, st.size].join(':');
+        let record = siblingOrigins.get(path);
+        if (record?.version !== version) {
+          record = { version, rows: extract(JSON.parse(readFileSync(path, 'utf8')).tasks) };
+          siblingOrigins.set(path, record);
+        }
+        seen.add(path);
+        add(record.rows);
+      } catch { /* Not a readable worker ledger. */ }
+    }
+  } catch { /* Workers parent unavailable. */ }
+  for (const path of siblingOrigins.keys()) if (!seen.has(path)) siblingOrigins.delete(path);
+  return { phoneIds, desktopPhoneIds };
+};
+
 const projects = () => {
   const seen = new Set();
   const out = [];
@@ -4420,6 +4458,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       .some(value => value.toLowerCase().includes(needle));
     const items = [];
     const pages = [];
+    const origins = phoneSessionOrigins();
     for (const engine of selected ? [selected] : engines) {
       if (engine === 'grok' && !ENGINES[engine]?.available?.()) {
         if (selected || engines.length === 1) fail('DESKTOP_APP_NOT_RUNNING', 503);
@@ -4436,24 +4475,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         .filter(t => t.nativeSessionId).map(t => [t.nativeSessionId, t.taskId]));
       // The current task is a binding for files and input cards. A resume
       // points at an existing session and cannot change where it was created.
-      const fromPhone = (task) => task.nativeSessionId && task.nativeSessionId !== task.adoption?.sessionId;
-      const phoneIds = new Set();
-      const desktopPhoneIds = new Set();
-      const rememberPhoneSession = t => {
-        if (!fromPhone(t)) return;
-        phoneIds.add(t.nativeSessionId);
-        if (t.engineId === 'claude-desktop') desktopPhoneIds.add(t.nativeSessionId);
-      };
-      Object.values(ledger.tasks).forEach(rememberPhoneSession);
-      try {
-        const parent = dirname(STATE_DIR);
-        for (const worker of readdirSync(parent)) {
-          try {
-            const sibling = JSON.parse(readFileSync(join(parent, worker, 'ledger.json'), 'utf8'));
-            Object.values(sibling.tasks ?? {}).forEach(rememberPhoneSession);
-          } catch { /* Not a readable worker ledger. */ }
-        }
-      } catch { /* Workers parent unavailable. */ }
+      const { phoneIds, desktopPhoneIds } = origins;
       if (STORES[engine]) {
         // Store adapters may be async (head-read scans) — await accepts
         // both promises and plain values from sync adapters.

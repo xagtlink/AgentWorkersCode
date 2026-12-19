@@ -506,6 +506,20 @@ test('shared Codex history stays in the registered workspace and supports increm
     assert.equal(listed.body.projectId, 'workspace');
     assert.deepEqual(listed.body.items.map(item => item.id), [inside]);
     assert.equal(listed.body.items[0].actualModel, 'current-model');
+    const sibling = mkdtempSync(join(tmpdir(), 'cb-sibling-'));
+    try {
+      const record = id => writeFileSync(join(sibling, 'ledger.json'),
+        JSON.stringify({ tasks: { one: { nativeSessionId: id, engineId: 'codex' } } }));
+      const source = async () => (await h.call('/local/v1/history?' + query)).body.items[0].source;
+      record(inside);
+      assert.equal(await source(), 'phone');
+      assert.equal(await source(), 'phone');
+      record(outside);
+      assert.notEqual(await source(), 'phone');
+      record(inside);
+      assert.equal(await source(), 'phone');
+    } finally { rmSync(sibling, { recursive: true, force: true }); }
+    assert.notEqual((await h.call('/local/v1/history?' + query)).body.items[0].source, 'phone');
     const delta = await h.call(`/local/v1/history/sessions/${inside}?${query}&after=1`);
     assert.deepEqual(delta.body.items.map(item => [item.id, item.text]), [['2', 'second']]);
     assert.equal(delta.body.actualModel, 'current-model');
