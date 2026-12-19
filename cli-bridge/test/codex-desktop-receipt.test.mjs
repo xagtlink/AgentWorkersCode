@@ -91,8 +91,16 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   let result = {}, error;
   const mode = process.env.SCENARIO;
   const fs = require('node:fs');
-  if (method === 'thread/read') {
-    result.thread = {id:'test', model:'old', reasoningEffort:'low'};
+  if (method === 'thread/start') {
+    result.thread = {id:'test', model:params.model};
+  } else if (method === 'turn/start') {
+    cid = params.clientUserMessageId;
+    if (mode === 'fresh' && (params.effort !== 'high' || params.input[1]?.type !== 'localImage' || params.input[1]?.path !== '/fixture.png')) {
+      error = {code:-32602,message:'missing native model effort or image'};
+    }
+    result.turn = {id:'turn'};
+  } else if (method === 'thread/read') {
+    result.thread = {id:'test', model:'old', reasoningEffort:'low', status:{type: !mode || mode === 'wrong' ? 'active' : 'idle'}};
     if (mode !== 'mismatch' && fs.existsSync('settings')) {
       const settings = JSON.parse(fs.readFileSync('settings'));
       result.thread = {id:settings.threadId, model:settings.model, reasoningEffort:settings.effort};
@@ -100,7 +108,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   } else if (method === 'thread/queue/list') {
     result.data = mode === 'busy' ? [{}] : [];
   } else if (method === 'thread/resume') {
-    if (mode === 'locked') error = {code:-32600,message:'active writer'};
+    if (mode === 'locked' || mode === 'mismatch') error = {code:-32600,message:'active writer'};
     result.thread = {id:params.threadId};
   } else if (method === 'thread/settings/update') {
     fs.writeFileSync('settings', JSON.stringify(params));
@@ -119,8 +127,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
 });
 `, { mode: 0o700 });
   const wrapper = fileURLToPath(new URL('../adapters/codex-desktop/app-server-turn.mjs', import.meta.url));
-  const run = spawnSync(process.execPath, [wrapper, '--codex', codex, '--session', 'test', '--prompt', 'fixture',
-    ...(scenario ? ['--model', 'model-one', '--effort', 'high'] : [])], {
+  const run = spawnSync(process.execPath, [wrapper, '--codex', codex, ...(scenario === 'fresh' ? ['--image','/fixture.png'] : ['--session', 'test']), '--prompt', 'fixture',
+    ...(scenario && scenario !== 'wrong' ? ['--model', 'model-one', '--effort', 'high'] : [])], {
     cwd: home, encoding: 'utf8', timeout: 7000,
     env: { PATH: home + ':' + dirname(process.execPath), HOME: home, SCENARIO: scenario, ERROR_CODE: String(errorCode) },
   });
@@ -133,7 +141,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
 
 test('the stdio wrapper queues once and emits only the matching compact reply', { skip: process.platform === 'win32' }, t => {
   const { calls, events } = dispatch(t);
-  assert.deepEqual(calls, ['initialize', 'thread/queue/add', 'thread/turns/list', 'thread/turns/list']);
+  assert.deepEqual(calls, ['initialize', 'thread/read', 'thread/queue/list', 'thread/queue/add', 'thread/turns/list', 'thread/turns/list']);
   assert.deepEqual(events.map(e => e.type), ['init', 'queued', 'turn_started', 'delta', 'result']);
   assert.equal(events[3].text, '完成');
   assert.equal(events[4].subtype, 'success');
@@ -142,19 +150,18 @@ test('the stdio wrapper queues once and emits only the matching compact reply', 
 
 test('queue RPC failures never retry via a second protocol', { skip: process.platform === 'win32' }, t => {
   const failure = dispatch(t, -32000);
-  assert.deepEqual(failure.calls, ['initialize', 'thread/queue/add']);
+  assert.deepEqual(failure.calls, ['initialize', 'thread/read', 'thread/queue/list', 'thread/queue/add']);
   assert.equal(failure.events.at(-1).subtype, 'error');
-  assert.deepEqual(dispatch(t, -32601).calls, ['initialize', 'thread/queue/add']);
+  assert.deepEqual(dispatch(t, -32601).calls, ['initialize', 'thread/read', 'thread/queue/list', 'thread/queue/add']);
   const wrong = dispatch(t, 0, 'wrong');
   assert.equal(wrong.events.at(-1).admission, 'UNCONFIRMED');
   assert.equal(wrong.events.some(e => e.type === 'queued'), false);
 });
 
-test('a desktop resume verifies the model and effort after writer release, then queues once', {skip:process.platform === 'win32'}, t => {
+test('an idle desktop resume starts one native turn on the original thread', {skip:process.platform === 'win32'}, t => {
   const {calls,events} = dispatch(t, 0, 'change');
-  assert.deepEqual(calls.slice(0,8), ['initialize','thread/read','thread/queue/list','thread/resume',
-    'thread/settings/update','initialize','thread/read','thread/queue/add']);
-  assert.equal(calls.filter(m => m === 'thread/queue/add').length, 1);
+  assert.deepEqual(calls, ['initialize','thread/read','thread/queue/list','thread/resume',
+    'turn/start','thread/turns/list','thread/turns/list']);
   assert.equal(events.at(-1).subtype, 'success');
 });
 
@@ -165,6 +172,13 @@ for (const scenario of ['busy','locked','mismatch']) {
     assert.equal(calls.includes('cli-queue'), false);
     assert.equal(events.at(-1).admission, 'PREPARING');
     if (scenario !== 'mismatch') assert.equal(calls.includes('thread/settings/update'), false);
-    assert.equal(events.at(-1).subtype, scenario === 'locked' ? 'locked' : 'error');
+    assert.equal(events.at(-1).subtype, scenario === 'busy' ? 'error' : 'locked');
   });
 }
+
+
+test('fresh desktop thread starts native first turn with image and effort before releasing the server', {skip:process.platform === 'win32'}, t => {
+  const { calls, events } = dispatch(t, 0, 'fresh');
+  assert.deepEqual(calls, ['initialize', 'thread/start', 'turn/start', 'thread/turns/list', 'thread/turns/list']);
+  assert.equal(events.at(-1).subtype, 'success');
+});

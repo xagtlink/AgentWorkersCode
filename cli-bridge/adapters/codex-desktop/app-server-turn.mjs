@@ -23,9 +23,10 @@ import { randomUUID } from 'node:crypto';
 import { receiptReader } from './receipt.mjs';
 
 const args = process.argv.slice(2);
-const opt = { prompt: '', session: '', codex: '', cwd: '', model: '', effort: '', sandbox: '', approval: '', configJson: '' };
+const opt = { images: [], prompt: '', session: '', codex: '', cwd: '', model: '', effort: '', sandbox: '', approval: '', configJson: '' };
 for (let i = 0; i < args.length; i += 1) {
   if (args[i] === '--prompt') opt.prompt = args[++i] ?? '';
+  else if (args[i] === '--image') opt.images.push(args[++i]);
   else if (args[i] === '--session') opt.session = args[++i] ?? '';
   else if (args[i] === '--codex') opt.codex = args[++i] ?? '';
   else if (args[i] === '--cwd') opt.cwd = args[++i] ?? '';
@@ -141,7 +142,7 @@ const POLL_MS = 1500;
 const QUEUE_TIMEOUT_MS = 4 * 60 * 1000;
 
 const run = async () => {
-  let { call, release } = await openServer();
+  const { call } = await openServer();
 
   const fresh = !sessionId;
   if (fresh) {
@@ -156,48 +157,59 @@ const run = async () => {
   if (sessionId) emit({ type: 'init', session_id: sessionId });
   if (!sessionId) done('error', 'thread/start 未返回会话 id');
 
-  // queue/add accepts input only. Verify an explicit next-turn selection
-  // on the same thread before the one and only enqueue attempt.
-  if (fresh || opt.model || opt.effort) {
+  // Use an owned native app-server for idle threads. If the desktop
+  // already owns the thread, queue only after verifying its settings and
+  // never take its writer lock. No retry is permitted after admission.
+  let directTurn = fresh;
+  if (!fresh) {
     const timer = setTimeout(() => done('error', '核对模型超时，消息未发送。'), 30000);
     try {
-      const read = async () => (await call('thread/read', { threadId: sessionId })).thread;
-      const current = await read();
-      if (!matches(current)) {
-        if (current?.id !== sessionId) throw new Error('会话已变化，消息未发送。');
-        if (opt.session) {
-          const queue = await call('thread/queue/list', { threadId: sessionId });
-          if (current.status?.type === 'active' || !Array.isArray(queue.data) || queue.data.length) {
-            throw new Error('当前会话仍在执行或排队，请稍后重试。消息未发送。');
+      const current = (await call('thread/read', { threadId: sessionId })).thread;
+      if (current?.id !== sessionId) throw new Error('会话已变化，消息未发送。');
+      const queue = await call('thread/queue/list', { threadId: sessionId });
+      if (!Array.isArray(queue.data)) throw new Error('无法确认桌面队列，消息未发送。');
+      if (current.status?.type !== 'active' && queue.data.length === 0) {
+        try {
+          const resumed = (await call('thread/resume', { threadId: sessionId, excludeTurns: true })).thread;
+          if (resumed?.id !== sessionId || resumed.status?.type === 'active') {
+            throw new Error('无法确认原会话已恢复，消息未发送。');
           }
-          const resumed = await call('thread/resume', { threadId: sessionId, excludeTurns: true });
-          if (resumed.thread?.id !== sessionId || resumed.thread.status?.type === 'active') {
-            throw new Error('当前无法切换模型，消息未发送。');
-          }
+          directTurn = true;
+        } catch (error) {
+          if (!lockish(error?.message)) throw error;
+          if (!matches(current)) throw error;
+          // The active writer retains control. Queue only the same model.
         }
-        await call('thread/settings/update', { threadId: sessionId,
-          ...(opt.model ? { model: opt.model } : {}), ...(opt.effort ? { effort: opt.effort } : {}) });
       }
-      // Release the private writer before waking the desktop, even for new threads.
-      if (fresh || !matches(current)) {
-        await release();
-        ({ call, release } = await openServer());
-        if (!matches(await read())) throw new Error('模型或思考强度未生效，消息未发送。');
+      if (!directTurn && !matches(current)) {
+        throw new Error('桌面会话正在执行或排队，模型未切换，消息未发送。');
       }
     } finally { clearTimeout(timer); }
   }
 
   const clientId = randomUUID();
   admission = 'UNCONFIRMED';
-  const reply = await call('thread/queue/add', {
-    threadId: sessionId, clientUserMessageId: clientId,
-    input: [{ type: 'text', text: opt.prompt }] });
-  if (reply.queuedSubmission?.clientUserMessageId !== clientId) {
-    return done('error', '桌面未确认本条消息的入队结果。');
+  const input = [{ type: 'text', text: opt.prompt }, ...opt.images.map(path => ({ type: 'localImage', path }))];
+  if (directTurn) {
+    // A newly started thread has no rollout until its first native turn.
+    // Keep its private app-server alive until completion so the rollout
+    // can be opened by the desktop for subsequent turns.
+    const reply = await call('turn/start', {
+      threadId: sessionId, clientUserMessageId: clientId, input,
+      ...(opt.model ? { model: opt.model } : {}),
+      ...(opt.effort ? { effort: opt.effort } : {}),
+    });
+    if (!reply.turn?.id) return done('error', '桌面未确认新会话的首轮执行。');
+  } else {
+    const reply = await call('thread/queue/add', {
+      threadId: sessionId, clientUserMessageId: clientId, input });
+    if (reply.queuedSubmission?.clientUserMessageId !== clientId) {
+      return done('error', '桌面未确认本条消息的入队结果。');
+    }
   }
   admission = 'QUEUED';
   emit({ type: 'queued' });
-  wake();
+  if (!directTurn) wake();
   // A re-wake covers the cold-launch delivery race — but waking while the
   // desktop is mid-turn interrupts it. Rewake only when the queue still
   // holds OUR item: a drained queue means the desktop consumed the message
@@ -221,7 +233,7 @@ const run = async () => {
       wake();
     })();
   };
-  const rewakes = [setTimeout(rewakeIfQueued, 5000), setTimeout(rewakeIfQueued, 15000)];
+  const rewakes = directTurn ? [] : [setTimeout(rewakeIfQueued, 5000), setTimeout(rewakeIfQueued, 15000)];
   const stopRewakes = () => rewakes.forEach(clearTimeout);
 
   // Poll shared store until the desktop picks up our queued message and runs

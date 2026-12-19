@@ -2101,13 +2101,20 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
     t.baseline = [...inventory(spawnCwd(t))].map(([p, v]) => ({ p, s: v.s, m: v.m }));
   }
   t.imageHarvestAfterMs = Date.now();
-  const prompt = t.botMcp && !t.nativeSessionId ? t.botMcp.instructions + '\n\n' + instruction : instruction;
+  let prompt = t.botMcp && !t.nativeSessionId ? t.botMcp.instructions + '\n\n' + instruction : instruction;
   const executionApproval = executionPolicy(t) && ['codex', 'codex-desktop'].includes(ENGINE) && t.accessMode !== 'open';
   // External ChatGPT login exists only on app-server, including full-access turns.
   const phoneBot = (t.botMcp && t.accessMode !== 'open') || executionApproval || !!route?.chatgpt;
   const cwd = spawnCwd(t);
-  const images = t.workbenchPolicy && materials.length ? nativeImages(ENGINE, materials) : [];
-  const claudeInput = ENGINE === 'claude' && images.length > 0;
+  const images = ['codex', 'codex-desktop', 'claude', 'claude-desktop'].includes(ENGINE) && materials.length ? nativeImages(ENGINE, materials) : [];
+  const claudeInput = isClaudeEngine && images.length > 0;
+  if (images.length && materials.length === images.length && displayText !== undefined) {
+    // The image is already supplied through the vendor input. Preserve
+    // adoption context and other instructions after the generated header.
+    const lines = materials.map(u => `- ${u.name} (${u.mediaType}, ${u.sizeBytes} bytes): ${u.path}`).join('\n');
+    const header = `The user attached ${materials.length} file(s) to this message, staged locally — open them with your file tools:\n${lines}\n\n`;
+    prompt = prompt.replace(header, '');
+  }
   const argv = phoneBot ? [join(dirname(fileURLToPath(import.meta.url)), 'adapters', 'codex', 'bot-turn.mjs')]
     : [...resolved.pre, ...engine.argv(prompt, t.nativeSessionId, t, {...SPAWN_CTX,projectDir:cwd}, resolved)];
   if (!phoneBot && route) argv.push(...route.args);
@@ -2115,6 +2122,8 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
     const print = argv.indexOf('-p', resolved.pre.length);
     argv.splice(print + 1, 1, '--input-format', 'stream-json');
   } else if (!phoneBot && ENGINE === 'codex') {
+    for (const image of images) argv.push('--image', image);
+  } else if (!phoneBot && ENGINE === 'codex-desktop') {
     for (const image of images) argv.push('--image', image);
   }
   const sessionTitle = (t.adoption?.sessionTitle
@@ -4575,7 +4584,11 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
           || hashBytes(readFileSync(u.path)) !== u.sha256) {
         fail('MATERIAL_UPLOAD_INCOMPLETE', 409);
       }
-      const done = join(MAT_DIR, u.uploadKey + '.bin');
+      // Choose only a fixed extension from the declared media type; never
+      // trust a phone-supplied filename to determine a filesystem path.
+      const suffix = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif',
+        'image/webp': '.webp', 'application/pdf': '.pdf', 'text/plain': '.txt' }[u.mediaType] ?? '.bin';
+      const done = join(MAT_DIR, u.uploadKey + suffix);
       renameSync(u.path, done);
       u.path = done;
       u.state = 'SEALED';

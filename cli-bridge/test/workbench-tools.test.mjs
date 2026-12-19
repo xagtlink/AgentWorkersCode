@@ -14,6 +14,8 @@ test('sealed image material maps to native Codex paths or Claude message content
   const record={path:join(root,'image'),mediaType:'image/png',sizeBytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};
   writeFileSync(record.path,bytes);
   assert.deepEqual(nativeImages('codex',[record]),[record.path]);
+  assert.deepEqual(nativeImages('codex-desktop',[record]),[record.path]);
+  assert.deepEqual(nativeImages('claude-desktop',[record]),nativeImages('claude',[record]));
   assert.deepEqual(nativeImages('claude',[record])[0].source,{type:'base64',media_type:'image/png',data:bytes.toString('base64')});
   assert.deepEqual(nativeImages('codex',[{...record, mediaType:'image/jpeg'},{...record,sha256:'bad'}]),[]);
 });

@@ -20,7 +20,7 @@ export function nativeImages(engine, materials) {
     const bytes = readFileSync(material.path);
     if (mediaType(bytes) !== material.mediaType || createHash('sha256').update(bytes).digest('hex') !== material.sha256) continue;
     remaining -= bytes.length;
-    images.push(engine === 'claude' ? {type:'image', source:{type:'base64',media_type:material.mediaType,data:bytes.toString('base64')}} : material.path);
+    images.push(['claude', 'claude-desktop'].includes(engine) ? {type:'image', source:{type:'base64',media_type:material.mediaType,data:bytes.toString('base64')}} : material.path);
   }
   return images;
 }
