@@ -9,17 +9,16 @@
 //   {"type":"delta","text":...}
 //   {"type":"result","subtype":"success"|"error"|"queued"|"locked","result":...,"session_id"}
 //
-// Execution model: the DESKTOP does the work. We create/locate the thread,
-// enqueue the user message via thread/queue/add (no writer lock needed),
-// background-deliver codex://threads/wake/<id> via LaunchServices so the
-// running app consumes it without stealing focus or restarting, then poll
-// thread/turns/list for the turn carrying our clientUserMessageId.
+// Shared mode submits to the desktop owner under a per-thread reservation.
+// Otherwise use private stdio, falling back to queue + wake for a busy writer.
+// Both paths bind the receipt to the exact clientUserMessageId.
 // "queued" = the desktop never consumed it within the timeout — the message
 // stays in the thread queue and the app drains it when it next wakes.
 // "locked" = a writer conflict prevented a settings change or an enqueue.
 // Exit code 0 always — the result row carries the verdict.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { sharedEnabled } from './shared/endpoint.mjs';
 import { receiptReader } from './receipt.mjs';
 
 const args = process.argv.slice(2);
@@ -51,9 +50,27 @@ let cfg = null;
 if (opt.configJson) { try { cfg = JSON.parse(opt.configJson); } catch { cfg = null; } }
 
 const lockish = (msg) => /active writer|live local writer|thread-store conflict/i.test(String(msg ?? ''));
-let active;
+let active, shared, nativeTurnId, queuedId, submitting, readReceipt, stopping = false;
+async function stop(sig) {
+  if (!shared) { active?.kill(sig); process.exit(1); }
+  if (stopping) return;
+  stopping = true;
+  try {
+    if (submitting) await submitting;
+    if (!nativeTurnId && queuedId) {
+      const { deleted } = await shared.call('thread/queue/delete', { threadId: sessionId, queuedSubmissionId: queuedId });
+      if (!deleted) {
+        const turn = await readReceipt?.();
+        if (!turn?.id) throw new Error('missing receipt');
+        if (turn.status === 'inProgress') nativeTurnId = turn.id;
+      }
+    }
+    if (nativeTurnId) await shared.call('turn/interrupt', { threadId: sessionId, turnId: nativeTurnId });
+  } catch { emit({ type: 'interrupt_unconfirmed' }); }
+  finally { shared.close(); process.exit(1); }
+}
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
-  process.on(sig, () => { active?.kill(sig); process.exit(1); });
+  process.on(sig, () => void stop(sig));
 }
 
 async function openServer() {
@@ -142,7 +159,11 @@ const POLL_MS = 1500;
 const QUEUE_TIMEOUT_MS = 4 * 60 * 1000;
 
 const run = async () => {
-  const { call } = await openServer();
+  if (sessionId && sharedEnabled()) {
+    const { connectShared } = await import('./shared/client.mjs');
+    shared = await connectShared(sessionId);
+  }
+  const { call } = shared ?? await openServer();
 
   const fresh = !sessionId;
   if (fresh) {
@@ -168,15 +189,17 @@ const run = async () => {
       if (current?.id !== sessionId) throw new Error('会话已变化，消息未发送。');
       const queue = await call('thread/queue/list', { threadId: sessionId });
       if (!Array.isArray(queue.data)) throw new Error('无法确认桌面队列，消息未发送。');
-      if (current.status?.type !== 'active' && queue.data.length === 0) {
+      if (shared && !['active', 'idle', 'notLoaded'].includes(current.status?.type)) throw new Error('SHARED_SESSION_BUSY');
+      if (current.status?.type !== 'active' && queue.data.length === 0 && !queue.nextCursor) {
         try {
           const resumed = (await call('thread/resume', { threadId: sessionId, excludeTurns: true })).thread;
           if (resumed?.id !== sessionId || resumed.status?.type === 'active') {
             throw new Error('无法确认原会话已恢复，消息未发送。');
           }
+          if (shared) await shared.idle();
           directTurn = true;
         } catch (error) {
-          if (!lockish(error?.message)) throw error;
+          if (shared || !lockish(error?.message)) throw error;
           if (!matches(current)) throw error;
           // The active writer retains control. Queue only the same model.
         }
@@ -188,33 +211,39 @@ const run = async () => {
   }
 
   const clientId = randomUUID();
+  readReceipt = receiptReader(call, sessionId, clientId);
+  if (stopping) return;
   admission = 'UNCONFIRMED';
   const input = [{ type: 'text', text: opt.prompt }, ...opt.images.map(path => ({ type: 'localImage', path }))];
   if (directTurn) {
     // A newly started thread has no rollout until its first native turn.
     // Keep its private app-server alive until completion so the rollout
     // can be opened by the desktop for subsequent turns.
-    const reply = await call('turn/start', {
+    submitting = call('turn/start', {
       threadId: sessionId, clientUserMessageId: clientId, input,
       ...(opt.model ? { model: opt.model } : {}),
       ...(opt.effort ? { effort: opt.effort } : {}),
     });
-    if (!reply.turn?.id) return done('error', '桌面未确认新会话的首轮执行。');
+    const reply = await submitting;
+    nativeTurnId = reply.turn?.id;
+    if (!nativeTurnId) return done('error', '桌面未确认本轮执行。');
   } else {
-    const reply = await call('thread/queue/add', {
+    submitting = call('thread/queue/add', {
       threadId: sessionId, clientUserMessageId: clientId, input });
+    const reply = await submitting;
     if (reply.queuedSubmission?.clientUserMessageId !== clientId) {
       return done('error', '桌面未确认本条消息的入队结果。');
     }
+    queuedId = reply.queuedSubmission.id;
   }
   admission = 'QUEUED';
   emit({ type: 'queued' });
-  if (!directTurn) wake();
+  if (shared) await shared.release();
+  if (!directTurn && !shared) wake();
   // A re-wake covers the cold-launch delivery race — but waking while the
   // desktop is mid-turn interrupts it. Rewake only when the queue still
   // holds OUR item: a drained queue means the desktop consumed the message
   // (turn may simply not be visible in turns/list yet).
-  const readReceipt = receiptReader(call, sessionId, clientId);
   let turnSeen = false;
   const queueHasOurs = async () => {
     try {
@@ -233,7 +262,7 @@ const run = async () => {
       wake();
     })();
   };
-  const rewakes = directTurn ? [] : [setTimeout(rewakeIfQueued, 5000), setTimeout(rewakeIfQueued, 15000)];
+  const rewakes = directTurn || shared ? [] : [setTimeout(rewakeIfQueued, 5000), setTimeout(rewakeIfQueued, 15000)];
   const stopRewakes = () => rewakes.forEach(clearTimeout);
 
   // Poll shared store until the desktop picks up our queued message and runs
@@ -243,9 +272,11 @@ const run = async () => {
   let lastAgent = '';
   let terminalAt = 0;
   while (Date.now() < deadline) {
+    if (shared && !shared.connected()) done('queued', '共享服务连接中断，消息执行结果尚未确认。');
     let turn;
     try { turn = await readReceipt(); } catch { /* retry the read, never the write */ }
     if (turn) {
+      nativeTurnId = turn.id;
       stopRewakes();
       if (!turnSeen) { turnSeen = true; emit({ type: 'turn_started' }); }
       for (const it of turn.items ?? []) {
@@ -283,6 +314,8 @@ const run = async () => {
 };
 
 run().catch((e) => {
+  if (shared && admission !== 'PREPARING' && e.rpcCode == null) done('queued', '共享服务未确认消息执行结果，请先检查原会话。');
+  if (e?.message === 'SHARED_SESSION_BUSY') done('error', '会话正在执行或压缩，请稍后重试。');
   if (lockish(e?.message)) {
     done('locked',
       'Codex 桌面端持有此会话，无法修改模型。'

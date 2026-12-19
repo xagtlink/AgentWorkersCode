@@ -4007,7 +4007,7 @@ async function sessionCompaction(sessionId, body) {
   const model = recordedSessionModel(file, ENGINE);
   const operation = grokCompaction ? grokCompaction(sessionId, stored) : isClaudeEngine
     ? compactClaude(compactionBinary, { sessionId, cwd, env, model: owner?.model || model.actualModel })
-    : compactContext(compactionBinary, { sessionId, cwd, model: model.actualModel,
+    : compactContext(compactionBinary, { sessionId, cwd, desktop: ENGINE === 'codex-desktop', model: model.actualModel,
       effort: model.actualEffort });
   void operation.then(turnId => {
     Object.assign(row, { state: 'SUCCEEDED', turnId });
@@ -4324,6 +4324,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     if (wait !== undefined && (file || ENGINES[engine]?.nativeTransport || claudeDesktop && liveTaskForSession(id))
         && messages.length <= after && (!mobileDesktop || messages.length === after) && tailStale()) {
       const until = Date.now() + wait * 1000;
+      const wasRunning = mobileDesktop && liveTaskForSession(id) !== null;
+      const wasFinished = mobile?.turnFinished;
       let stamp; try { stamp = statSync(file); } catch { stamp = undefined; }
       while (Date.now() < until && !req.destroyed) {
         await new Promise((resolve) => setTimeout(resolve, ENGINES[engine]?.nativeTransport ? 750 : 200));
@@ -4346,6 +4348,9 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         }
         tail = liveTail(id);
         dedupeTail();
+        // Completion often adds no visible row. Wake the reader on a
+        // state transition even if its numeric cursor has not advanced.
+        if ((wasRunning && !liveTaskForSession(id)) || (!wasFinished && mobile?.turnFinished)) break;
         if ((mobileDesktop ? messages.length !== after : messages.length > after) || !tailStale()) break;
         if (!ENGINES[engine]?.nativeTransport && !stamp && !tail && !liveTaskForSession(id)) break;
       }
@@ -4404,11 +4409,12 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       else visible.length = count;
     }
     const liveText = tail && (rich ? richText(tail.text) : tail.text.slice(0,4000));
-    // Presence hint: a running spawned turn or a recently-touched file —
-    // either way the session is still producing, so clients keep the "live"
-    // affordance lit through silent thinking gaps.
+    // File recency is only a fallback for silent gaps. An explicit
+    // completion never overrides a running child or an unfinished tail.
     let live = liveTaskForSession(id) !== null || tail?.done === false;
-    try { live = live || !!file && Date.now() - statSync(file).mtimeMs < 15000; } catch { /* keep prior verdict */ }
+    if (!live && file && !mobile?.turnFinished) {
+      try { live = Date.now() - statSync(file).mtimeMs < 15000; } catch { /* no presence hint */ }
+    }
     return {
       ...envelope, ...(reset ? { reset: true } : {}),
       ...(live ? { live: true } : {}),

@@ -532,6 +532,39 @@ test('shared Codex history stays in the registered workspace and supports increm
   } finally { h.close(); }
 });
 
+test('Codex Desktop completion wakes a cursor without new rows and never masks the next turn', async () => {
+  const h = await serve({}, null, 'codex-desktop');
+  try {
+    const id = randomUUID(), sessions = join(h.home, '.codex', 'sessions');
+    mkdirSync(sessions, { recursive: true });
+    const file = join(sessions, `rollout-${id}.jsonl`);
+    const path = `/local/v1/history/sessions/${id}?engine=codex-desktop&projectId=workspace`;
+    const timeline = path + '&display=control';
+    const event = (turn_id, type) => JSON.stringify({ type: 'event_msg', payload: { turn_id, type } }) + '\n';
+    writeFileSync(file, JSON.stringify({ type:'session_meta', payload:{ id, cwd:h.project, originator:'Codex Desktop' } }) + '\n'
+      + event('one', 'task_started')
+      + JSON.stringify({ type:'response_item', payload:{ type:'message', role:'assistant', content:[{ text:'done' }] } }) + '\n');
+    assert.equal((await h.call(timeline)).body.live, true);
+    const wait = h.call(timeline + '&after=1&wait=6');
+    await new Promise(resolve => setTimeout(resolve, 300));
+    appendFileSync(file, event('one', 'task_complete'));
+    const reply = await wait;
+    assert.equal(reply.status, 200);
+    assert.deepEqual(reply.body.items, []);
+    assert.equal(reply.body.live, undefined);
+    const legacy = await h.call(path);
+    assert.equal(legacy.status, 200, legacy.text);
+    assert.equal(legacy.body.projection, undefined);
+    assert.equal(legacy.body.live, undefined);
+    appendFileSync(file, event('two', 'task_started') + event('one', 'task_complete'));
+    assert.equal((await h.call(timeline)).body.live, true);
+    appendFileSync(file, event('two', 'turn_complete'));
+    assert.equal((await h.call(timeline)).body.live, undefined);
+    appendFileSync(file, '{"type":');
+    assert.equal((await h.call(timeline)).body.live, true);
+  } finally { h.close(); }
+});
+
 test('phone Codex Desktop timeline resumes by cursor and displays cross-workspace changes from the selected session', async () => {
   const h = await serve({}, null, 'codex-desktop');
   try {
@@ -577,6 +610,7 @@ test('phone Codex Desktop timeline resumes by cursor and displays cross-workspac
     assert.equal(page.body.projection, 'codex-desktop-timeline/1');
     assert.deepEqual(page.body.items.map(x => x.kind ?? x.text), ['question','I will check','command','image_view','image_view','edit','done']);
     assert.equal(page.body.items.at(-1).final, true);
+    assert.equal(page.body.live, true, 'final text is not a completed turn');
     const edit = page.body.items.find(x => x.kind === 'edit');
     assert.equal(edit.turnId, 'turn-1');
     assert.deepEqual(edit.editPaths, ['report.md']);
@@ -600,6 +634,7 @@ test('phone Codex Desktop timeline resumes by cursor and displays cross-workspac
     await new Promise(resolve => setTimeout(resolve, 150));
     appendFileSync(file(inside), encode([evt('turn-1','task_complete')]));
     const delta = await waiting;
+    assert.equal(delta.body.live, undefined, 'completed turn is idle immediately');
     assert.deepEqual(delta.body.items.map(x => [x.id,x.kind,x.review]), [['8','change_summary',{ files:1, partial:false, added:1, removed:1 }]]);
     const latest = await h.call(timeline(inside)+'&limit=2');
     assert.deepEqual(latest.body.items.filter(x => x.role === 'assistant').map(x => x.text), ['I will check','done']);

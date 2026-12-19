@@ -5,11 +5,8 @@
 // lists exactly once) and runs turns through `codex app-server` — the same
 // engine the app itself uses. Threads started there register
 // source:'vscode', so phone-spawned sessions appear in the app's recents
-// natively. Dispatches never hold the writer themselves: the message is
-// enqueued (thread/queue/add) and the running app is woken via
-// codex://threads/wake/<id> — the DESKTOP consumes the turn in place, in
-// the background, so app-open sessions queue instead of locking. The
-// desktop product is its own agent, not an alias of the codex CLI engine.
+// natively. Shared launches use the desktop's own service. Ordinary
+// launches keep private stdio and the same-settings queue fallback.
 import { hookIntent, sessionHookCommand, settingsHaveOwnHook } from '../hook-command.mjs';
 import { homedir } from 'node:os';
 import { existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync, createReadStream, openSync, readSync, closeSync } from 'node:fs';
@@ -360,7 +357,7 @@ export default {
   // JSON-RPC on stdin, which the host's spawn model (argv in, JSONL out,
   // stdin ignored) cannot drive. Threads register source:'vscode' —
   // visible in the Codex app's recents after its next list refresh —
-  // and each dispatch is queued to the running app via the wake deeplink.
+  // queued fallback uses the wake deeplink only on the private transport.
   spawn: {
     nativeCli: BIN,
     bin: process.execPath,

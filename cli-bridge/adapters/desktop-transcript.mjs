@@ -120,9 +120,12 @@ export function projectDesktopTranscript(raw, cwd, requestedImage) {
   };
   const rows = [], reviews = new Map(), images = new Map(), seen = new Set();
   const calls = new Map();
-  let turn, turnCwd = cwd, cachedBytes = 0;
+  let turn, turnCwd = cwd, cachedBytes = 0, turnFinished = false;
   for (const line of raw.split('\n')) {
     if (!line) continue;
+    // Only the last record can disprove the recent-write hint. A new
+    // turn, partial write or unrecognized event restores the fallback.
+    turnFinished = false;
     let row;
     try { row = JSON.parse(line); } catch { continue; }
     const p = row?.payload;
@@ -211,11 +214,12 @@ export function projectDesktopTranscript(raw, cwd, requestedImage) {
           review.sealed = true;
           rows.push({ role: 'tool', kind: 'change_summary', text: '', turnId: id, review: reviewSummary(review) });
         }
+        turnFinished = !!turn && p.turn_id === turn;
         if (id === turn) calls.clear();
       }
     }
   }
-  return { rows, reviews, images };
+  return { rows, reviews, images, turnFinished };
 }
 
 export function readDesktopTranscript(file, cwd, requestedImage) {
