@@ -1427,8 +1427,21 @@ test('worker-spawned Claude turns defer the globally installed approval hook', a
   }
 });
 
+test('a missing Claude prompt runtime never grants unrestricted permissions', async () => {
+  for (const engine of ['claude', 'claude-desktop']) {
+    const h = await serve({}, null, engine);
+    try {
+      const turn = await h.launch('no tools', { accessMode: 'phone', phoneTools: false });
+      assert.equal(turn.status, 200, turn.text);
+      const argv = await wait(() => h.argvLines()[0]);
+      assert.ok(!argv.includes('--permission-prompt-tool'));
+      assert.ok(!argv.includes('--dangerously-skip-permissions'));
+    } finally { h.close(); }
+  }
+});
+
 test('Claude Desktop follows the shared claude hook record', async () => {
-  const h = await serve({}, null, 'claude-desktop');
+  const h = await serve({ AGENT_LINK_NATIVE_PROMPT: '1' }, null, 'claude-desktop');
   try {
     const turnEnvLog = join(h.state, 'turn-env.log');
     h.setConf({ turnEnvLog });
@@ -1468,6 +1481,10 @@ test('packaged worker ignores another Link install hook record', async () => {
   assert.equal(mod.hookRecordOwned({ command: own }), true);
   assert.equal(mod.settingsHaveOwnHook(JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ command: prod }] }] } })), false);
   assert.equal(mod.settingsHaveOwnHook(JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ command: own }] }] } })), true);
+  const mixed = JSON.stringify({ other: beta, hooks: { PreToolUse: [{ hooks: [{ command: prod }] }] } });
+  assert.equal(mod.settingsHaveOwnHook(mixed), false);
+  assert.equal(mod.settingsHaveOwnHook(JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ command: own }] }] } }), prod), false);
+  assert.equal(mod.settingsHaveOwnHook(own), false);
   const gw = join(home, '.agent-gateway');
   mkdirSync(gw, { recursive: true });
   writeFileSync(join(gw, 'agent-hooks.json'), JSON.stringify({
@@ -1478,27 +1495,46 @@ test('packaged worker ignores another Link install hook record', async () => {
     assert.equal(mod.hookIntent('claude'), null);
     assert.equal(mod.hookIntent('claude-desktop'), null);
     writeFileSync(join(gw, 'agent-hooks.json'), JSON.stringify({
+      'claude-desktop': { enabled: true, channel: 'hook', command: prod },
       claude: { enabled: true, channel: 'hook', command: own } }));
     assert.equal(mod.hookIntent('claude-desktop')?.command, own);
+    assert.equal(mod.hookIntent('claude-desktop')?.channel, 'hook');
+    mkdirSync(join(home, '.claude'));
+    writeFileSync(join(home, '.claude', 'settings.json'), mixed);
+    for (const engine of ['claude', 'claude-desktop']) {
+      assert.equal(mod.hookIntent(engine)?.channel, 'protocol');
+    }
   } finally {
-    process.env.HOME = previous;
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
 test('Claude Desktop phone sessions apply the picked mode to native permission prompts', async () => {
-  const h = await serve({}, null, 'claude-desktop');
+  // Advance only the test bridge's clock after it has posted the last card.
+  // The MCP process must observe EXPIRED through the real input-request API.
+  const clock = `
+    import { existsSync } from 'node:fs';
+    const now = Date.now;
+    Date.now = () => now() + (existsSync(process.env.HOME + '/expire-card') ? 300000 : 0);
+  `;
+  const h = await serve({ NODE_OPTIONS: '--import=data:text/javascript;base64,' + Buffer.from(clock).toString('base64') },
+    null, 'claude-desktop');
   const hold = join(h.state, 'hold');
   writeFileSync(hold, '');
   h.setConf({ hold });
   try {
-    for (const accessMode of ['open', 'phone', 'workspace']) {
+    for (const accessMode of ['open', 'workspace', 'phone']) {
       const index = h.argvLines().length;
       const launch = await h.launch('Check the picked mode', { accessMode });
       assert.equal(launch.status, 200, launch.text);
       const id = launch.body.taskId;
       const argv = await wait(() => h.argvLines()[index]);
       const config = JSON.parse(readFileSync(argv[argv.indexOf('--mcp-config') + 1], 'utf8')).mcpServers.files;
-      assert.equal(config.env.PAC_ACCESS_MODE, accessMode === 'open' ? 'open' : undefined);
+      assert.equal(config.env.PAC_ACCESS_MODE, accessMode);
+      assert.ok(config.env.PAC_WORKSPACE_ROOT);
       const proc = spawn(config.command, [realpathSync(config.args[0])], { env: { ...process.env, HOME: h.home, ...config.env },
         stdio: ['pipe', 'pipe', 'inherit'] });
       const responses = [];
@@ -1518,11 +1554,29 @@ test('Claude Desktop phone sessions apply the picked mode to native permission p
       };
       try {
         send('Bash', { command: 'pwd' });
-        if (accessMode !== 'open') {
+        if (accessMode === 'phone') {
           const card = await pending();
           assert.equal(card.title, '运行 pwd');
           await answer(card, '拒绝');
           assert.equal((await read(0)).behavior, 'deny');
+          send('Bash', { command: 'ls' });
+          await answer(await pending(), '允许');
+          assert.deepEqual(await read(1), { behavior: 'allow', updatedInput: { command: 'ls' } });
+          send('Bash', { command: 'date' });
+          const last = await pending();
+          writeFileSync(join(h.home, 'expire-card'), '');
+          assert.deepEqual(await read(2), { behavior: 'deny', message: 'approval timed out' });
+          const cards = (await h.call(route)).body.items;
+          assert.equal(cards.length, 3);
+          assert.equal(cards.find(row => row.inputRequestId === last.inputRequestId)?.state, 'EXPIRED');
+          assert.ok(cards.every(row => row.state !== 'PENDING'));
+          assert.equal((await h.call(`${route}/${last.inputRequestId}/responses`,
+            { response: { decision: '允许' } })).status, 409);
+        } else if (accessMode === 'workspace') {
+          assert.equal((await read(0)).behavior, 'allow');
+          send('Write', { file_path: join(h.home, '.ssh', 'outside') });
+          assert.equal((await read(1)).behavior, 'deny');
+          assert.deepEqual((await h.call(route)).body.items, []);
         } else {
           assert.equal((await read(0)).behavior, 'allow');
           assert.deepEqual((await h.call(route)).body.items, []);
@@ -2163,6 +2217,22 @@ for (const engine of ['claude','codex']) {
     } finally { db.close();h.close(); }
   });
 }
+
+test('launch revision ignores unrelated CC database writes but rejects a changed active provider', async () => {
+  const h = await serve();
+  const { db, config } = ccFixture(h, 'claude');
+  try {
+    const info = () => h.call('/local/v1/task-preflights', { projectId: 'workspace', engineId: 'claude' });
+    const { optionsRevision } = (await info()).body;
+    assert.ok(optionsRevision);
+    db.exec('CREATE TABLE usage_events(n INTEGER); INSERT INTO usage_events VALUES(1)');
+    assert.equal((await info()).body.optionsRevision, optionsRevision);
+    assert.equal((await h.launch('still valid', { optionsRevision })).status, 200);
+    db.prepare("UPDATE providers SET settings_config=? WHERE id='A'").run(JSON.stringify(config('changed')));
+    assert.notEqual((await info()).body.optionsRevision, optionsRevision);
+    assert.equal((await h.launch('obsolete', { optionsRevision })).body.code, 'PREFLIGHT_CHANGED');
+  } finally { db.close(); h.close(); }
+});
 
 test('CC Switch follow invalidates live models and refuses the previous alias snapshot',async()=>{
   const h=await serve();

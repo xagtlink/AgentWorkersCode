@@ -251,11 +251,8 @@ const agentMode = () => {
 };
 const globalEntryPresent = command => {
   try {
-    const settings = readFileSync(join(homedir(), '.codex', 'hooks.json'), 'utf8');
-    if (!settingsHaveOwnHook(settings)) return false;
-    return command ? settings.includes(command.includes('agent_pre_tool.mjs') ? 'agent_pre_tool.mjs' : 'agent_pre_tool.py') : true;
-  }
-  catch { return false; }
+    return settingsHaveOwnHook(readFileSync(join(homedir(), ".codex/hooks.json"), 'utf8'), command);
+  } catch { return false; }
 };
 /** Approval channel for this engine — the same lanes the host picks: an
  * enabled intent rides 'hook' unless it names a non-hook lane ('off'

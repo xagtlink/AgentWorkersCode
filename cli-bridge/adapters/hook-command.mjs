@@ -14,18 +14,34 @@ const appBundle = (() => {
   return match ? match[1] : null;
 })();
 
-export const hookRecordOwned = (record) => {
-  if (!record || typeof record !== 'object') return false;
-  if (!appBundle) return true;
-  return typeof record.command === 'string' && record.command.includes(appBundle);
-};
+const ownCommand = command => typeof command === 'string'
+  && (!appBundle || command.includes(appBundle + '/Contents/Resources/'));
 
-/** Whether hook JSON text carries a Link hook registered by this app install. */
-export const settingsHaveOwnHook = (text) => {
-  if (typeof text !== 'string' || !/agent_pre_tool\.(?:py|mjs)\b/.test(text)) return false;
-  if (!appBundle) return true;
-  return text.includes(appBundle);
-};
+export const hookRecordOwned = record => !!record && typeof record === 'object'
+  && (!appBundle || ownCommand(record.command));
+
+function preToolCommands(text) {
+  try {
+    const groups = JSON.parse(text)?.hooks?.PreToolUse;
+    if (!Array.isArray(groups)) return [];
+    return groups.flatMap(group => Array.isArray(group?.hooks) ? group.hooks : [])
+      .filter(h => (!h?.type || h.type === 'command') && typeof h?.command === 'string'
+        && /agent_pre_tool\.(?:py|mjs)\b/.test(h.command))
+      .map(h => h.command);
+  } catch { return []; }
+}
+
+// Both the script and the bundle must occur in the same live command.
+export const settingsHaveOwnHook = (text, expected) =>
+  preToolCommands(text).some(command => ownCommand(command) && (!expected || command === expected));
+
+function foreignClaudeHook() {
+  if (!appBundle) return false;
+  try {
+    const text = readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8');
+    return preToolCommands(text).some(command => !ownCommand(command));
+  } catch { return false; }
+}
 
 /** Read our record of hook intent for an engine. Desktop engines share the
  * vendor CLI's global hook surface, so they resolve the CLI record unless
@@ -34,11 +50,15 @@ export const hookIntent = (engine) => {
   try {
     const intents = JSON.parse(readFileSync(
       join(homedir(), '.agent-gateway', 'agent-hooks.json'), 'utf8')) ?? {};
-    const rec = intents[engine]
-      ?? (engine === 'claude-desktop' ? intents.claude
-        : engine === 'codex-desktop' ? intents.codex : null)
-      ?? null;
-    return hookRecordOwned(rec) ? rec : null;
+    const cli = engine === 'claude-desktop' ? 'claude' : engine === 'codex-desktop' ? 'codex' : engine;
+    const rec = [intents[engine], intents[cli]].find(hookRecordOwned);
+    if (!rec) return null;
+    // Claude merges global and injected hooks. If another install is still
+    // present, use the protocol and suppress both copies of the Link hook.
+    if (cli === 'claude' && rec.enabled && rec.channel !== 'off' && foreignClaudeHook()) {
+      return { ...rec, channel: 'protocol' };
+    }
+    return rec;
   } catch { return null; }
 };
 
@@ -63,8 +83,7 @@ export function sessionHookCommand(engine, registered) {
   if (!existsSync(path)) return null;
   // Packaged installs must only trust a registered command from this bundle;
   // another environment's command would post approvals to its gateway.
-  const ownRegistered = typeof registered === 'string' && registered
-    && (!appBundle || registered.includes(appBundle));
+  const ownRegistered = registered && ownCommand(registered);
   if (ownRegistered && (!path.endsWith('.mjs') || registered.includes('agent_pre_tool.mjs'))) return registered;
   return hookCommand(path, engine);
 }

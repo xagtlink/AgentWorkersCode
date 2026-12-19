@@ -423,10 +423,11 @@ const ENGINES = {
       // Protocol channel routes approval + AskUserQuestion through the vendor
       // prompt tool on our files MCP — the permission layer must stay live so
       // no skip flag, and the native AUQ card is ours so nothing is banned. It
-      // only works when the files MCP actually rides this turn; without it the
-      // prompt tool is unreachable and we keep the bypass posture.
+      // only works with the files MCP. Without it, keep vendor permissions
+      // enabled so a missing approval runtime cannot grant full access.
       const mcp = filesMcpArgv(task);
-      const protocol = !executionPolicy(task) && approvalChannel('claude') === 'protocol' && mcp.length > 0;
+      const needsPrompt = !executionPolicy(task) && approvalChannel('claude') === 'protocol';
+      const protocol = needsPrompt && mcp.length > 0;
       const model = task?.model ?? (task?.workbenchProvider || (task?.sharedSession && sessionId) ? undefined : MODEL);
       return [
         '-p', instruction, '--output-format', 'stream-json', '--verbose',
@@ -437,7 +438,7 @@ const ENGINES = {
         ...(executionPolicy(task) ? botClaudePermissions(task, mcp) : protocol
           ? ['--permission-prompt-tool', 'mcp__files__permission_prompt']
           : [
-            ...(SKIP === 'off' ? [] : ['--dangerously-skip-permissions']),
+            ...(SKIP === 'off' || (needsPrompt && task?.accessMode !== 'open') ? [] : ['--dangerously-skip-permissions']),
             // Headless -p cannot answer the vendor card: AskUserQuestion fires
             // into a void and the model never reaches mcp__files__ask_user (log
             // evidence: 10-18 native calls, zero MCP calls). Deny it outright so
@@ -1636,9 +1637,10 @@ const SPAWN_CTX = {
       return {
         ...(executionPolicy(task) ? { PAC_BOT_EXECUTION: '1', PAC_ACCESS_MODE: task.accessMode ?? 'workspace',
           PAC_WORKSPACE_ROOT: spawnCwd(task) } : {}),
-        // Ordinary Claude Desktop turns still use the vendor permission-prompt
-        // tool, which needs the explicit full-access choice from Control.
-        ...(ENGINE === 'claude-desktop' && task?.accessMode === 'open' ? { PAC_ACCESS_MODE: 'open' } : {}),
+        // The Desktop prompt runs in its own MCP process, just like Claude CLI.
+        ...(ENGINE === 'claude-desktop' && task?.accessMode ? {
+          PAC_ACCESS_MODE: task.accessMode, PAC_WORKSPACE_ROOT: spawnCwd(task),
+        } : {}),
         PAC_BRIDGE_PORT: String(PORT), PAC_TASK_ID: taskId,
         PAC_STORE_ID: ledger.storeId, PAC_FILES_KEY_FILE: FILES_KEY_FILE,
       };
@@ -1971,6 +1973,8 @@ const addMessage = (t, role, text, requestKey, status) => {
 // user's normal environment minus worker credentials.
 const CHILD_ENV = { ...process.env };
 for(const k of Object.keys(CHILD_ENV))if(/^(?:WORKER_LOCAL_TOKEN|XAGT_CC_.*|CC_SWITCH_.*)$/i.test(k))delete CHILD_ENV[k];
+delete CHILD_ENV.AGENT_LINK_NATIVE_PROMPT;
+delete CHILD_ENV.AGENT_LINK_MODE;
 delete CHILD_ENV.AGENT_LINK_APPROVAL_REQUEST_KEY;
 delete CHILD_ENV.AGENT_LINK_APPROVAL_STORE_ID;
 delete CHILD_ENV.AGENT_LINK_APPROVAL_SESSION_TITLE;
@@ -1984,11 +1988,6 @@ CHILD_ENV.AGENT_LINK_TASK = '1';
 // confines writes to the project, phone asks the owner, open abstains. The
 // hook reads AGENT_LINK_MODE over its AGENT_LINK_TASK default; codex argv
 // mirrors the same pick into sandbox_mode/approval_policy.
-const effectiveAccessMode = (t) => {
-  const m = t?.accessMode;
-  return m === 'workspace' || m === 'phone' || m === 'open'
-    ? m : SKIP === 'on' ? 'open' : SKIP === 'off' ? 'workspace' : 'phone';
-};
 const childEnv = (t) => {
   const m = t?.accessMode;
   const explicit = m === 'workspace' || m === 'phone' || m === 'open';
@@ -2002,11 +2001,8 @@ const childEnv = (t) => {
   // blocks the tool call for minutes — so the phone's answer to the real
   // card never reaches the agent. Hook-channel turns leave it unset: that
   // hook IS their approval lane.
-  if (['claude', 'claude-desktop'].includes(ENGINE)) {
-    const nativePrompt = executionPolicy(t)
-      ? effectiveAccessMode(t) !== 'open'
-      : approvalChannel(ENGINE) !== 'hook';
-    if (nativePrompt) env.AGENT_LINK_NATIVE_PROMPT = '1';
+  if (isClaudeEngine && (executionPolicy(t) || approvalChannel(ENGINE) !== 'hook')) {
+    env.AGENT_LINK_NATIVE_PROMPT = '1';
   }
   return env;
 };
@@ -2746,7 +2742,7 @@ const MCP_FILES_SOURCE = `#!/usr/bin/env node
 // vendor CLI — offers files_stage(path) so an agent can hand a workspace file
 // to the user's phone and return immediately (delivery is the bridge's job).
 import { readFileSync, realpathSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PORT = Number(process.env.PAC_BRIDGE_PORT ?? 0);
@@ -2901,8 +2897,23 @@ const permTitle = (tool, input) => {
 // writes to the project, anything else falls through to the phone card below.
 const SECRET_DIRS = new Set(['.ssh', '.gnupg', '.aws', '.azure', '.kube']);
 const HOME_DIR = process.env.HOME ?? '';
-const realish = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
+// A new file may not exist yet. Resolve the nearest existing ancestor
+// so symlinked parents and macOS /var aliases still compare consistently.
+const realish = (p) => {
+  let current = resolve(p);
+  const suffix = [];
+  while (true) {
+    try { return join(realpathSync(current), ...suffix); }
+    catch (error) {
+      const parent = dirname(current);
+      if (parent === current || error.code !== 'ENOENT') return null;
+      suffix.unshift(basename(current));
+      current = parent;
+    }
+  }
+};
 const violatesWorkspace = (p, root, home) => {
+  if (!p || !root || !home) return true;
   if (p === root || p.startsWith(root + '/')) return false;
   if (!(p === home || p.startsWith(home + '/'))) return false;
   const top = p.slice(home.length).replace(/^\\/+/, '').split('/')[0] ?? '';
@@ -2911,8 +2922,9 @@ const violatesWorkspace = (p, root, home) => {
 };
 const wsPath = (tok, root) => realish(tok.startsWith('/') ? tok : join(root, tok));
 const workspaceOk = (input) => {
-  if (!WS_ROOT) return true;
+  if (!WS_ROOT) return false;
   const root = realish(WS_ROOT), home = realish(HOME_DIR || '/');
+  if (!root || !home) return false;
   const bad = (v) => typeof v === 'string' && v.trim()
     && violatesWorkspace(wsPath(v.trim().replace(/^~/, HOME_DIR), root), root, home);
   for (const k of ['file_path', 'path', 'old_path', 'new_path', 'notebook_path']) {
@@ -3671,6 +3683,10 @@ const botMcpArgv = (task) => {
   ];
 };
 
+// Checking a submitted revision needs neither a model probe nor a scan of
+// historical workspaces. Explicit model and effort checks run below at launch.
+const launchRevision = cc => digest([PROJECT_ID, ENGINE, engineVersion, ...(cc?.current ? [cc.revision] : [])]);
+
 const preflight = () => {
   const cc = ccCatalog(ENGINE);
   const provider = currentProvider(cc);
@@ -3679,7 +3695,7 @@ const preflight = () => {
     projectId: PROJECT_ID, engineId: ENGINE, engineVersion,
     // Owner scope validation also calls preflight for readable workspaces.
     ...launchAvailability(),
-    optionsRevision: digest([PROJECT_ID, ENGINE, engineVersion, ...(cc?.current ? [cc.revision] : [])]),
+    optionsRevision: launchRevision(cc),
     profileId: 'MANAGED', executionProfile: 'vendor-cli-v1',
     loadsUserExtensions: false, headRevision: null, hasUncommittedChanges: false,
     workingCopyPolicy: 'COMMITTED_BASE_ONLY',
@@ -4784,7 +4800,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     // Read-only store engines (devin) serve history/questions/adopt-source
     // only — there is no CLI to spawn a turn on.
     if (!engine) fail('ENGINE_READ_ONLY', 409);
-    if (body.optionsRevision !== undefined && body.optionsRevision !== preflight().optionsRevision) {
+    if (body.optionsRevision !== undefined && body.optionsRevision !== launchRevision(ccCatalog(ENGINE))) {
       fail('PREFLIGHT_CHANGED', 409);
     }
     if (body.accessMode !== undefined && body.accessMode !== 'workspace'

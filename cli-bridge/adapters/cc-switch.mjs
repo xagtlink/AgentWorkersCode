@@ -41,8 +41,11 @@ export function modelSourceVersion(engine) {
       return revision(toml ? raw.split(/(?=^\[)/m).filter(section=>!/^\[projects\./.test(section)).join('').trim() : raw);
     } catch {return 'unavailable';}
   };
+  // snapshot() already includes the selected provider's settings revision.
+  // Usage accounting and WAL checkpoints must not invalidate a launch or
+  // trigger a synchronous CLI model probe on the next task read.
   return hash([fingerprint(cliSettingsPath(engine),engine==='codex'),fingerprint(cc('settings.json')),
-    fingerprint(cc('live-state.json')),stamp(cc('cc-switch.db')),stamp(cc('cc-switch.db-wal')),
+    fingerprint(cc('live-state.json')),
     engine === 'codex' && fingerprint(join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'auth.json'))]);
 }
 

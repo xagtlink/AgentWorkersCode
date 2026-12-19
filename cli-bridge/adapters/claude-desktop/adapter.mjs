@@ -8,7 +8,7 @@
 //
 // Sessions we spawn write CLI-marked transcripts. Their desktop registration
 // (or the spawning worker's ledger) identifies them as Claude Desktop sessions.
-import { hookIntent, sessionHookCommand } from '../hook-command.mjs';
+import { hookIntent, sessionHookCommand, settingsHaveOwnHook } from '../hook-command.mjs';
 import { homedir } from 'node:os';
 import { existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
@@ -261,8 +261,9 @@ const touchMeta = (cliSessionId) => {
 // ---- phone-permission hook (session injection under this engine's key) ---
 const HOOK_DIR = join(homedir(), '.agent-gateway', 'hooks');
 const globalEntryPresent = command => {
-  try { return readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8').includes(command.includes('agent_pre_tool.mjs') ? 'agent_pre_tool.mjs' : 'agent_pre_tool.py'); }
-  catch { return false; }
+  try {
+    return settingsHaveOwnHook(readFileSync(join(homedir(), ".claude/settings.json"), 'utf8'), command);
+  } catch { return false; }
 };
 /** Approval channel for this engine — the same lanes the host picks for
  * managed claude spawns (this adapter's turns are the same headless -p):
@@ -361,7 +362,8 @@ export default {
       const files = ctx?.files && task?.taskId && task.phoneTools !== false
         ? filesConfig(task, ctx.files) : [];
       if (files.length && task) task.filesMcp = true;
-      const protocol = approvalChannel() === 'protocol' && files.length > 0;
+      const needsPrompt = approvalChannel() === 'protocol';
+      const protocol = needsPrompt && files.length > 0;
       const prompt = files.length && task && !task.mcpToolsAnnounced
         ? (task.mcpToolsAnnounced = true, instruction + ctx.files.note())
         : instruction;
@@ -373,7 +375,7 @@ export default {
         ...(task?.botExecution ? ctx.botClaudePermissions(task, files) : protocol
           ? ['--permission-prompt-tool', 'mcp__files__permission_prompt']
           : [
-            ...(ctx?.skip === 'off' ? [] : ['--dangerously-skip-permissions']),
+            ...(ctx?.skip === 'off' || (needsPrompt && task?.accessMode !== 'open') ? [] : ['--dangerously-skip-permissions']),
             '--disallowedTools', 'AskUserQuestion',
           ]),
         ...(model ? ['--model', model] : []),
