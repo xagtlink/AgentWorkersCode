@@ -11,7 +11,7 @@ import { mkdtempSync, writeFileSync, appendFileSync, mkdirSync, existsSync, rmSy
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { createServer } from 'node:net';
@@ -1400,6 +1400,89 @@ test('claude-desktop rides the managed claude lanes', async () => {
     assert.ok(argv.includes('--settings'), 'hook lane injects the payload file');
     assert.equal(argv[argv.indexOf('--disallowedTools') + 1], 'AskUserQuestion');
   } finally { h.close(); }
+});
+
+test('worker-spawned Claude turns defer the globally installed approval hook', async () => {
+  for (const engine of ['claude', 'claude-desktop']) {
+    const h = await serve({}, null, engine);
+    try {
+      const turnEnvLog = join(h.state, 'turn-env.log');
+      h.setConf({ turnEnvLog });
+      const first = await h.launch('default posture turn');
+      assert.equal(first.status, 200, first.text);
+      await wait(() => h.argvLines().length >= 1);
+      const second = await h.launch('picked phone posture', { accessMode: 'phone' });
+      assert.equal(second.status, 200, second.text);
+      await wait(() => h.argvLines().length >= 2);
+      const envs = readFileSync(turnEnvLog, 'utf8').trim().split('\n').map(JSON.parse);
+      // No explicit pick: still protocol lane (worker owns the card), so a
+      // global Link hook must stand down instead of posting a second card.
+      assert.deepEqual(envs[0], { task: '1', accessMode: null, nativePrompt: '1' });
+      assert.deepEqual(envs[1], { task: '1', accessMode: 'phone', nativePrompt: '1' });
+      assert.equal(h.argvLines()[0][h.argvLines()[0].indexOf('--permission-prompt-tool') + 1],
+        'mcp__files__permission_prompt');
+      assert.equal(h.argvLines()[1][h.argvLines()[1].indexOf('--permission-prompt-tool') + 1],
+        'mcp__files__permission_prompt');
+    } finally { h.close(); }
+  }
+});
+
+test('Claude Desktop follows the shared claude hook record', async () => {
+  const h = await serve({}, null, 'claude-desktop');
+  try {
+    const turnEnvLog = join(h.state, 'turn-env.log');
+    h.setConf({ turnEnvLog });
+    // Link records one global Claude hook under `claude`; the desktop engine
+    // spawns the same CLI and must resolve that record instead of missing it.
+    stageHooks(h.home, 'claude');
+    const hooked = await h.launch('shared hook record');
+    assert.equal(hooked.status, 200, hooked.text);
+    await wait(() => h.argvLines().length >= 1);
+    assert.ok(h.argvLines()[0].includes('--settings'), 'resolved hook record injects the payload');
+    assert.ok(!h.argvLines()[0].includes('--permission-prompt-tool'));
+    stageHooks(h.home, 'claude', { channel: 'protocol' });
+    const proto = await h.launch('protocol record');
+    assert.equal(proto.status, 200, proto.text);
+    await wait(() => h.argvLines().length >= 2);
+    assert.equal(h.argvLines()[1][h.argvLines()[1].indexOf('--permission-prompt-tool') + 1],
+      'mcp__files__permission_prompt');
+    const envs = readFileSync(turnEnvLog, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(envs[0].nativePrompt, null, 'hook lane leaves the global hook in charge');
+    assert.equal(envs[1].nativePrompt, '1', 'protocol lane defers the global hook');
+  } finally { h.close(); }
+});
+
+test('packaged worker ignores another Link install hook record', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'cb-beta-home-'));
+  const root = mkdtempSync(join(tmpdir(), 'cb-beta-app-'));
+  const beta = join(realpathSync(root), 'xagt link Beta.app');
+  const adapters = join(beta, 'Contents', 'Resources', 'adapters');
+  mkdirSync(adapters, { recursive: true });
+  copyFileSync(join(ROOT, '..', 'adapters', 'hook-command.mjs'), join(adapters, 'hook-command.mjs'));
+  const mod = await import(pathToFileURL(join(adapters, 'hook-command.mjs')).href);
+  const prod = "'/Applications/xagt link.app/Contents/Resources/node' " +
+    "'/Users/wuzf/.agent-gateway/hooks/agent_pre_tool.mjs' 'claude'";
+  const own = `'${join(beta, 'Contents', 'Resources', 'node')}' ` +
+    "'/Users/wuzf/.agent-gateway/hooks/agent_pre_tool.mjs' 'claude'";
+  assert.equal(mod.hookRecordOwned({ command: prod }), false);
+  assert.equal(mod.hookRecordOwned({ command: own }), true);
+  assert.equal(mod.settingsHaveOwnHook(JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ command: prod }] }] } })), false);
+  assert.equal(mod.settingsHaveOwnHook(JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ command: own }] }] } })), true);
+  const gw = join(home, '.agent-gateway');
+  mkdirSync(gw, { recursive: true });
+  writeFileSync(join(gw, 'agent-hooks.json'), JSON.stringify({
+    claude: { enabled: true, channel: 'hook', command: prod } }));
+  const previous = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    assert.equal(mod.hookIntent('claude'), null);
+    assert.equal(mod.hookIntent('claude-desktop'), null);
+    writeFileSync(join(gw, 'agent-hooks.json'), JSON.stringify({
+      claude: { enabled: true, channel: 'hook', command: own } }));
+    assert.equal(mod.hookIntent('claude-desktop')?.command, own);
+  } finally {
+    process.env.HOME = previous;
+  }
 });
 
 test('Claude Desktop phone sessions apply the picked mode to native permission prompts', async () => {

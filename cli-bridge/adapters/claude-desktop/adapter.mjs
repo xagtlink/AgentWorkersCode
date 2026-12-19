@@ -8,7 +8,7 @@
 //
 // Sessions we spawn write CLI-marked transcripts. Their desktop registration
 // (or the spawning worker's ledger) identifies them as Claude Desktop sessions.
-import { sessionHookCommand } from '../hook-command.mjs';
+import { hookIntent, sessionHookCommand } from '../hook-command.mjs';
 import { homedir } from 'node:os';
 import { existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
@@ -260,12 +260,6 @@ const touchMeta = (cliSessionId) => {
 
 // ---- phone-permission hook (session injection under this engine's key) ---
 const HOOK_DIR = join(homedir(), '.agent-gateway', 'hooks');
-const hookIntent = () => {
-  try {
-    return JSON.parse(readFileSync(
-      join(homedir(), '.agent-gateway', 'agent-hooks.json'), 'utf8'))?.['claude-desktop'] ?? null;
-  } catch { return null; }
-};
 const globalEntryPresent = command => {
   try { return readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8').includes(command.includes('agent_pre_tool.mjs') ? 'agent_pre_tool.mjs' : 'agent_pre_tool.py'); }
   catch { return false; }
@@ -277,13 +271,13 @@ const globalEntryPresent = command => {
  * 'protocol' — the vendor permission prompt tool on our files MCP cards
  * the phone with zero config writes. */
 const approvalChannel = () => {
-  const rec = hookIntent();
+  const rec = hookIntent('claude-desktop');
   if (rec?.enabled !== true) return 'protocol';
   if (rec.channel === 'off') return null;
   return rec.channel === 'protocol' ? 'protocol' : 'hook';
 };
 const sessionHook = () => {
-  const rec = hookIntent();
+  const rec = hookIntent('claude-desktop');
   if (rec?.enabled !== true) return null;
   // Non-hook channels want no config entry: 'protocol' rides the spawn-time
   // permission surface, 'off' silences managed approval (same lanes the

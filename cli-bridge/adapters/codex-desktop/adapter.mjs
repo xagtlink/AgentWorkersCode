@@ -10,7 +10,7 @@
 // codex://threads/wake/<id> — the DESKTOP consumes the turn in place, in
 // the background, so app-open sessions queue instead of locking. The
 // desktop product is its own agent, not an alias of the codex CLI engine.
-import { sessionHookCommand } from '../hook-command.mjs';
+import { hookIntent, sessionHookCommand, settingsHaveOwnHook } from '../hook-command.mjs';
 import { homedir } from 'node:os';
 import { existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync, createReadStream, openSync, readSync, closeSync } from 'node:fs';
 import { join, basename, dirname, resolve } from 'node:path';
@@ -242,12 +242,6 @@ const transcript = async (id, mine, dated = false) => {
 
 // ---- phone-permission hook (same convention as the host's session
 // injection, keyed under this engine's own posture) ------------------------
-const hookIntent = () => {
-  try {
-    return JSON.parse(readFileSync(
-      join(homedir(), '.agent-gateway', 'agent-hooks.json'), 'utf8'))?.['codex-desktop'] ?? null;
-  } catch { return null; }
-};
 const agentMode = () => {
   try {
     const m = JSON.parse(readFileSync(
@@ -258,8 +252,8 @@ const agentMode = () => {
 const globalEntryPresent = command => {
   try {
     const settings = readFileSync(join(homedir(), '.codex', 'hooks.json'), 'utf8');
-    return command ? settings.includes(command.includes('agent_pre_tool.mjs') ? 'agent_pre_tool.mjs' : 'agent_pre_tool.py')
-      : /agent_pre_tool\.(?:py|mjs)\b/.test(settings);
+    if (!settingsHaveOwnHook(settings)) return false;
+    return command ? settings.includes(command.includes('agent_pre_tool.mjs') ? 'agent_pre_tool.mjs' : 'agent_pre_tool.py') : true;
   }
   catch { return false; }
 };
@@ -269,12 +263,12 @@ const globalEntryPresent = command => {
  * app-server, so like the codex engine it counts as untaken-over). No
  * intent at all stays unmanaged: workspace confinement. */
 const approvalChannel = () => {
-  const rec = hookIntent();
+  const rec = hookIntent('codex-desktop');
   if (rec?.enabled !== true) return null;
   return rec.channel === 'off' || rec.channel === 'protocol' ? null : 'hook';
 };
 const sessionHook = () => {
-  const rec = hookIntent();
+  const rec = hookIntent('codex-desktop');
   if (rec?.enabled !== true) return null;
   // Non-hook channels want no config entry — 'protocol' cannot reach a
   // vendor prompt surface here, 'off' stops cards rather than silently

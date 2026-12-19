@@ -23,7 +23,7 @@ import { sessionContext } from './adapters/context-usage.mjs';
 import { randomUUID, createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, readdirSync, lstatSync, realpathSync, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync, statSync, createReadStream } from 'node:fs';
 import { join, resolve, relative, isAbsolute, sep, dirname, basename } from 'node:path';
-import { hookPath, hookCommand, sessionHookCommand, quoteHookArg } from './adapters/hook-command.mjs';
+import { hookPath, hookCommand, sessionHookCommand, quoteHookArg, hookIntent, settingsHaveOwnHook } from './adapters/hook-command.mjs';
 import { scopeCatalog, ccAccount, ccCatalog, ccSelection, cliSettingsPath, modelSourceVersion } from './adapters/cc-switch.mjs';
 import { inspectAccount } from './adapters/codex/account-info.mjs';
 import { nativeImages } from './adapters/workbench-images.mjs';
@@ -168,16 +168,11 @@ const modelCatalog = () => {
 // OUR record, read-only here. The bridge never writes the engine's global
 // config from the spawn path: registration for spawned sessions rides
 // argv/env per session (injection below), so a wiped ~/.codex/hooks.json or
-// a clean machine is covered without touching user files.
-const hookIntent = (engine) => {
-  try {
-    return JSON.parse(readFileSync(
-      join(homedir(), '.agent-gateway', 'agent-hooks.json'), 'utf8'))?.[engine] ?? null;
-  } catch { return null; }
-};
-
+// a clean machine is covered without touching user files. Desktop engines
+// share the CLI global hook surface and resolve its record through
+// hook-command.mjs (which also ignores another Link install's record).
 const ourEntryPresent = (settingsPath) => {
-  try { return /agent_pre_tool\.(?:mjs|py)\b/.test(readFileSync(settingsPath, 'utf8')); }
+  try { return settingsHaveOwnHook(readFileSync(settingsPath, 'utf8')); }
   catch { return false; }
 };
 
@@ -1989,12 +1984,31 @@ CHILD_ENV.AGENT_LINK_TASK = '1';
 // confines writes to the project, phone asks the owner, open abstains. The
 // hook reads AGENT_LINK_MODE over its AGENT_LINK_TASK default; codex argv
 // mirrors the same pick into sandbox_mode/approval_policy.
-const childEnv = (t) => {
+const effectiveAccessMode = (t) => {
   const m = t?.accessMode;
   return m === 'workspace' || m === 'phone' || m === 'open'
-    ? { ...CHILD_ENV, AGENT_LINK_MODE: m,
-        ...(executionPolicy(t) && m === 'phone' ? SPAWN_CTX.files.env(t.taskId) : {}),
-        ...(executionPolicy(t) && m !== 'open' && ['claude','claude-desktop'].includes(ENGINE) ? { AGENT_LINK_NATIVE_PROMPT: '1' } : {}) } : CHILD_ENV;
+    ? m : SKIP === 'on' ? 'open' : SKIP === 'off' ? 'workspace' : 'phone';
+};
+const childEnv = (t) => {
+  const m = t?.accessMode;
+  const explicit = m === 'workspace' || m === 'phone' || m === 'open';
+  const env = explicit ? { ...CHILD_ENV, AGENT_LINK_MODE: m } : { ...CHILD_ENV };
+  if (executionPolicy(t) && m === 'phone') Object.assign(env, SPAWN_CTX.files.env(t.taskId));
+  // Worker-owned Claude turns ride the protocol permission surface (or run
+  // with approvals off). The Claude CLI still loads any globally registered
+  // Link hook from ~/.claude/settings.json; without this marker that hook
+  // treats AGENT_LINK_TASK as a phone ask, cards whichever gateway its own
+  // hooks.json names (another environment after a Beta/dev install), and
+  // blocks the tool call for minutes — so the phone's answer to the real
+  // card never reaches the agent. Hook-channel turns leave it unset: that
+  // hook IS their approval lane.
+  if (['claude', 'claude-desktop'].includes(ENGINE)) {
+    const nativePrompt = executionPolicy(t)
+      ? effectiveAccessMode(t) !== 'open'
+      : approvalChannel(ENGINE) !== 'hook';
+    if (nativePrompt) env.AGENT_LINK_NATIVE_PROMPT = '1';
+  }
+  return env;
 };
 // A task/adopted session's recorded cwd may have been deleted since — spawn
 // with a missing cwd fails ENOENT and looks like "engine unavailable".

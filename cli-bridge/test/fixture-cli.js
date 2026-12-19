@@ -49,6 +49,11 @@ if (conf.approvalEnvLog) appendFileSync(conf.approvalEnvLog, JSON.stringify({
   backendStoreId: process.env.AGENT_LINK_APPROVAL_STORE_ID,
   sessionTitle: process.env.AGENT_LINK_APPROVAL_SESSION_TITLE,
 }) + '\n');
+if (conf.turnEnvLog) appendFileSync(conf.turnEnvLog, JSON.stringify({
+  task: process.env.AGENT_LINK_TASK ?? null,
+  accessMode: process.env.AGENT_LINK_MODE ?? null,
+  nativePrompt: process.env.AGENT_LINK_NATIVE_PROMPT ?? null,
+}) + '\n');
 if (conf.pipeHoldMs) {
   spawn(process.execPath, ['-e', `setTimeout(() => {}, ${Number(conf.pipeHoldMs)})`],
     { stdio: ['ignore', 1, 2], detached: true, windowsHide: true }).unref();
