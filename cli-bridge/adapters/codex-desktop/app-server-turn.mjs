@@ -19,6 +19,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { sharedEnabled } from './shared/endpoint.mjs';
+import { interruptTurn } from './interrupt.mjs';
 import { receiptReader } from './receipt.mjs';
 
 const args = process.argv.slice(2);
@@ -50,9 +51,19 @@ let cfg = null;
 if (opt.configJson) { try { cfg = JSON.parse(opt.configJson); } catch { cfg = null; } }
 
 const lockish = (msg) => /active writer|live local writer|thread-store conflict/i.test(String(msg ?? ''));
-let active, shared, nativeTurnId, queuedId, submitting, readReceipt, stopping = false;
+let active, shared, server, nativeTurnId, queuedId, submitting, readReceipt, stopping = false;
+// The persisted transcript can lag a live command. Retain identifiers only,
+// keyed by the native turn, even when the start event beats its RPC reply.
+const commands = new Map();
+function observeCommand({ method, params }) {
+  if (!['item/started', 'item/completed'].includes(method) || params?.threadId !== sessionId ||
+      !params?.turnId || params.item?.type !== 'commandExecution' || !params.item.id) return;
+  if (!commands.has(params.turnId)) commands.set(params.turnId, new Set());
+  commands.get(params.turnId).add(params.item.id);
+}
+
 async function stop(sig) {
-  if (!shared) { active?.kill(sig); process.exit(1); }
+  if (!server || (!shared && queuedId)) { active?.kill(sig); process.exit(1); }
   if (stopping) return;
   stopping = true;
   try {
@@ -65,9 +76,9 @@ async function stop(sig) {
         if (turn.status === 'inProgress') nativeTurnId = turn.id;
       }
     }
-    if (nativeTurnId) await shared.call('turn/interrupt', { threadId: sessionId, turnId: nativeTurnId });
+    if (nativeTurnId) await interruptTurn(server.call, sessionId, nativeTurnId, commands.get(nativeTurnId));
   } catch { emit({ type: 'interrupt_unconfirmed' }); }
-  finally { shared.close(); process.exit(1); }
+  finally { shared?.close(); active?.kill(sig); process.exit(1); }
 }
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
   process.on(sig, () => void stop(sig));
@@ -108,6 +119,7 @@ async function openServer() {
         else p.res(msg.result);
         continue;
       }
+      if (msg.id == null) observeCommand(msg);
       if (msg.method && msg.id !== undefined) {
         // Server-initiated requests (approvals etc.): no human channel on this
         // path — answer unsupported so the engine fails it honestly.
@@ -163,7 +175,9 @@ const run = async () => {
     const { connectShared } = await import('./shared/client.mjs');
     shared = await connectShared(sessionId);
   }
-  const { call } = shared ?? await openServer();
+  server = shared ?? await openServer();
+  const { call } = server;
+  shared?.observe(observeCommand, () => {});
 
   const fresh = !sessionId;
   if (fresh) {
@@ -236,6 +250,7 @@ const run = async () => {
     }
     queuedId = reply.queuedSubmission.id;
   }
+  if (stopping) return;
   admission = 'QUEUED';
   emit({ type: 'queued' });
   if (shared) await shared.release();
@@ -272,9 +287,11 @@ const run = async () => {
   let lastAgent = '';
   let terminalAt = 0;
   while (Date.now() < deadline) {
+    if (stopping) return;
     if (shared && !shared.connected()) done('queued', '共享服务连接中断，消息执行结果尚未确认。');
     let turn;
     try { turn = await readReceipt(); } catch { /* retry the read, never the write */ }
+    if (stopping) return;
     if (turn) {
       nativeTurnId = turn.id;
       stopRewakes();

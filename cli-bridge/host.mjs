@@ -2258,6 +2258,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
       const verdict = (executionApproval ? ENGINES.codex : engine).onEvent(row, t,
         (role, text, status) => addMessage(t, role, text, requestKey, status), SPAWN_CTX);
       if (t.desktopDelivery) {
+        if (row.type === 'interrupt_unconfirmed') t.reasonCode = 'NATIVE_TURN_UNCONFIRMED';
         if (row.type === 'queued' || row.type === 'turn_started') t.desktopDelivery = 'QUEUED';
         if (row.type === 'result' && row.subtype === 'success') t.desktopDelivery = 'QUEUED';
         if (row.type === 'result' && row.admission === 'PREPARING') {
@@ -2322,7 +2323,14 @@ function terminateTurnProcess(t, child) {
       if (error.code !== 'ESRCH') console.error('Could not signal turn process:', error.code);
     }
   };
-  signal('SIGTERM');
+  // Let the desktop adapter interrupt its native turn while its private
+  // app-server is still reachable. Keep the group kill deadline below.
+  if (t.desktopDelivery && process.platform !== 'win32') {
+    child.kill('SIGTERM');
+    setTimeout(() => {
+      if (live.get(t.taskId) === child) signal('SIGTERM');
+    }, 2000).unref();
+  } else signal('SIGTERM');
   setTimeout(() => {
     if (live.get(t.taskId) !== child) return;
     signal('SIGKILL');
