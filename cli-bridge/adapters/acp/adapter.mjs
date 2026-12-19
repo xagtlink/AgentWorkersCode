@@ -181,7 +181,10 @@ function adapter(provider) {
     if (!available()) return [];
     const account = currentScope();
     const cached = models.get(cwd);
-    if (cached && Date.now() - cached.at < 30000) return cached.rows;
+    // A catalog probe starts a separate provider process. Reuse successful
+    // account/workspace results across turns. Failed probes retry sooner.
+    // The native session still confirms model and effort before prompting.
+    if (cached && Date.now() - cached.at < cached.ttl) return cached.rows;
     if (pendingModels.has(cwd)) return pendingModels.get(cwd);
     const work = new Promise(resolve => {
       execFile(process.execPath, [WRAPPER, JSON.stringify({ provider: {...provider, scope: account}, mode: 'catalog' })],
@@ -195,10 +198,12 @@ function adapter(provider) {
             diagnostic = result.error ?? null;
           } catch { diagnostic = 'ACP_PROBE_FAILED'; }
           if (error && !diagnostic) diagnostic = 'ACP_PROBE_FAILED';
-          models.set(cwd, { at: Date.now(), rows });
+          models.set(cwd, { at: Date.now(), rows, ttl: !diagnostic && rows.length ? 300_000 : 30_000 });
           resolve(rows);
         });
-    }).finally(() => pendingModels.delete(cwd));
+    }).finally(() => {
+      if (pendingModels.get(cwd) === work) pendingModels.delete(cwd);
+    });
     pendingModels.set(cwd, work);
     return work;
   }

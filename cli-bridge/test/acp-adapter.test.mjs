@@ -57,6 +57,9 @@ test('ACP discovery, native host history, resume, model and reasoning switching 
     const catalog = await f.call('/task-preflights', { projectId: 'workspace', engineId: 'acp-one' });
     assert.deepEqual(catalog.body.models.map(row => row.modelRef), ['model-a', 'model-b']);
     assert.deepEqual(catalog.body.models[1].efforts, ['low', 'high']);
+    const again = await f.call('/task-preflights', { projectId: 'workspace', engineId: 'acp-one' });
+    assert.deepEqual(again.body.models, catalog.body.models);
+    assert.equal(f.calls().filter(row => row.method === 'session/options').length, 1);
     assert.equal(f.calls().filter(row => row.method === 'session/new').length, 0, 'session/options must not create a session');
     const history = await f.call('/history'); assert.deepEqual(history.body.items.map(row => row.id), [ORIGINAL]);
     const transcript = await f.call(`/history/sessions/${ORIGINAL}?engine=acp-one&projectId=workspace&hostSession=1`);
