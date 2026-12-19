@@ -76,10 +76,20 @@ async function fixture() {
       case 'ListModels': return reply({ models: [{ modelId: 'grok-4.7', displayName: 'Grok 4.7' }, { modelId: 'grok-4.6', displayName: 'Grok 4.6' }] });
       case 'ListSessions': return reply({ sessions: [...sessions.values()].filter(row => !row.isArchived).map(row => ({
         sessionId: row.sessionId, title: row.title, updatedAt: row.updatedAt, workspace: { workspacePaths: [row.cwd] },
-        status: 'AGENT_HOST_SESSION_STATUS_IDLE', requestedModel: { modelId: row.model },
+        status: row.status || 'AGENT_HOST_SESSION_STATUS_IDLE', queuedTurnIds: row.queuedTurnIds,
+        queueRevision: row.revision, requestedModel: { modelId: row.model },
       })) });
       case 'CreateSession': create(body.sessionId, body.sessionOptions.workspacePaths[0]); return reply({});
       case 'SetSessionTitle': session.title = body.title; return reply({});
+      case 'SendAction': {
+        session.turnId = randomUUID();
+        session.outcome = session.failCompact ? 'AGENT_HOST_TURN_OUTCOME_FAILED' : 'AGENT_HOST_TURN_OUTCOME_COMPLETED';
+        if (!session.noChange && !session.failCompact) session.summaryState = {
+          summary: 'fixture summary', summaryArchives: [...(session.summaryState?.summaryArchives ?? []), randomUUID()],
+          messageCountAtLastCompaction: session.turns.length,
+        };
+        return reply({ turnId: session.turnId, deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE' });
+      }
       case 'SendMessage': {
         if (!session) return reply({ code: 'not_found', message: 'no session' });
         session.model = body.requestedModel?.modelId || session.model;
@@ -91,8 +101,14 @@ async function fixture() {
       case 'GetSessionBlobs': return reply({ blobs: body.blobIds.filter(id => blobs.has(id)).map(id => ({ blobId: id, data: blobs.get(id).toString('base64') })) });
       case 'AttachSession': {
         stream.respond({ ':status': 200, 'content-type': 'application/connect+json' });
-        stream.write(frame({ eventId: '1', conversationState: { turns: session?.turns ?? [] } }));
+        stream.write(frame({ eventId: '1', conversationState: { turns: session?.turns ?? [], ...session?.summaryState } }));
+        if (session?.changeRevision) session.revision = (session.revision ?? 0) + 1;
         if (body.turnId) {
+          if (session.disconnectOnce || session.foreignOnly) {
+            session.disconnectOnce = false;
+            stream.end(frame({ turnSettled: { turnId: 'older-turn', outcome: 'AGENT_HOST_TURN_OUTCOME_COMPLETED' } }));
+            return;
+          }
           await delay(100);
           if (!stream.destroyed) stream.write(frame({ eventId: '2', turnSettled: { turnId: session.turnId, outcome: session.outcome } }));
         }
@@ -191,5 +207,59 @@ test('Grok failed turns and unknown daemon schema never report success or invoke
     f.incompatible();
     const rejected = await f.launch('must not send'); assert.equal(rejected.status, 200);
     assert.equal((await f.terminal(rejected.body.taskId)).state, 'FAILED'); assert.equal(sendCalls(f).length, count);
+  } finally { await f.close(); }
+});
+
+test('Grok native compaction reattaches to its turn, checks durable evidence and never sends chat text', async () => {
+  const f = await fixture();
+  try {
+    const session = f.sessions.get(existing);
+    const path = '/history/sessions/' + existing;
+    const request = () => 'mobile-' + randomUUID().replaceAll('-', '').repeat(2);
+    const submit = (requestKey, hostSession = true) => f.call(path + '/commands',
+      { requestKey, engine: 'grok', projectId: 'workspace', intent: 'COMPACT', hostSession });
+    const poll = key => wait(async () => {
+      const result = await submit(key);
+      return result.body.state !== 'RUNNING' && result.body;
+    });
+    const actions = () => f.calls.filter(c => c.method === 'SendAction');
+    assert.equal((await f.call(path + '?engine=grok&projectId=workspace&hostSession=1')).body.contextCompaction, true);
+    assert.equal((await submit(request(), false)).status, 404);
+    session.status = 'AGENT_HOST_SESSION_STATUS_RUNNING';
+    assert.equal((await submit(request())).body.code, 'SHARED_SESSION_BUSY');
+    delete session.status;
+    session.queuedTurnIds = ['pending'];
+    assert.equal((await poll(request())).reasonCode, 'SHARED_SESSION_BUSY');
+    delete session.queuedTurnIds;
+    session.changeRevision = true;
+    assert.equal((await poll(request())).reasonCode, 'SHARED_SESSION_BUSY');
+    delete session.changeRevision;
+    assert.equal(actions().length, 0);
+
+    const key = request();
+    session.disconnectOnce = true;
+    assert.equal((await submit(key)).body.state, 'RUNNING');
+    assert.equal((await submit(request())).body.code, 'SHARED_SESSION_BUSY');
+    const success = await poll(key);
+    assert.equal(success.schemaVersion, 'grok-context-compaction/1');
+    assert.equal(success.state, 'SUCCEEDED');
+    assert.equal(success.turnId, session.turnId);
+    assert.deepEqual(actions().map(c => c.body), [{ sessionId: existing, action: { summarizeAction: {} },
+      requestedModel: { modelId: session.model } }]);
+    assert.equal(f.calls.filter(c => c.method === 'AttachSession' && c.body.turnId === success.turnId).length, 2);
+    assert.equal((await poll(request())).state, 'SUCCEEDED');
+    session.noChange = true;
+    assert.equal((await poll(request())).state, 'UNKNOWN');
+    session.noChange = false;
+    session.foreignOnly = true;
+    assert.equal((await poll(request())).state, 'UNKNOWN');
+    session.foreignOnly = false;
+    session.failCompact = true;
+    assert.equal((await poll(request())).reasonCode, 'GROK_COMPACTION_FAILED');
+    f.incompatible();
+    assert.deepEqual(await poll(key), success);
+    assert.equal((await submit(request())).body.code, 'COMPACTION_UNAVAILABLE');
+    assert.equal(actions().length, 5);
+    assert.equal(sendCalls(f).length, 0);
   } finally { await f.close(); }
 });

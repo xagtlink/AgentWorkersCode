@@ -28,3 +28,12 @@ test('Claude counts cache only once and never guesses a window size or uses side
   }
   assert.equal(latestContext(assistant,'other'),undefined);
 });
+
+test('Claude reports only the measured post-compaction size until a newer exchange', () => {
+  const boundary = JSON.stringify({ type: 'system', subtype: 'compact_boundary', compactMetadata: { postTokens: 925 } });
+  for (const engine of ['claude', 'claude-desktop']) {
+    assert.deepEqual(latestContext([assistant, boundary].join('\n'), engine), { usedTokens: 925 });
+    assert.deepEqual(latestContext([boundary, assistant].join('\n'), engine), { usedTokens: 60 });
+    assert.equal(latestContext([assistant, boundary.replace('925', '-1')].join('\n'), engine), undefined);
+  }
+});

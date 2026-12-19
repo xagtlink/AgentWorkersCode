@@ -24,7 +24,10 @@ export function latestContext(data, engine, partialHead = false) {
       if (!count(used) || used === 0) return;
       return { usedTokens: used, ...(count(limit) && limit > 0 ? { windowTokens: limit } : {}) };
     }
-    if (row.type === 'system' && row.subtype === 'compact_boundary') return;
+    if (row.type === 'system' && row.subtype === 'compact_boundary') {
+      const used = row.compactMetadata?.postTokens;
+      return count(used) && used > 0 ? { usedTokens: used } : undefined;
+    }
     if (row.type !== 'assistant') continue;
     const usage = row.message?.usage;
     if (!usage) return;

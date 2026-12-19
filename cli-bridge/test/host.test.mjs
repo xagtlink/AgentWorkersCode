@@ -2600,3 +2600,40 @@ test('Codex probes strip worker bearer and preserve only explicit hidden API mod
     assert.ok(probes.every(line=>line.endsWith(':false')));
   } finally { h.close(); rmSync(dir,{recursive:true,force:true}); }
 });
+
+for (const engine of ['claude', 'claude-desktop']) test(engine + ' manual compaction binds and deduplicates the native receipt', async () => {
+  const h = await serve({}, null, engine);
+  try {
+    const sessionId = randomUUID(), boundary = randomUUID();
+    const dir = join(h.home, '.claude', 'projects', 'fixture');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, sessionId + '.jsonl'), [
+      { type: 'user', cwd: h.project, entrypoint: engine === 'claude-desktop' ? 'claude-desktop-3p' : 'cli' },
+      { type: 'assistant', message: { model: 'original-model' } },
+    ].map(row => JSON.stringify(row)).join('\n'));
+    const command = (key = 'a') => h.call('/local/v1/history/sessions/' + sessionId + '/commands',
+      { intent: 'COMPACT', requestKey: 'mobile-' + key.repeat(64), engine, projectId: 'workspace' });
+    const poll = key => wait(async () => {
+      const res = await command(key);
+      return res.body.state !== 'RUNNING' && res.body;
+    });
+    const hold = join(h.state, 'compacting');
+    writeFileSync(hold, '');
+    h.setConf({ sessionId, boundary, hold });
+    const first = await command();
+    assert.equal(first.body.state, 'RUNNING', first.text);
+    assert.equal((await command('b')).body.code, 'SHARED_SESSION_BUSY');
+    rmSync(hold);
+    const result = await poll('a');
+    assert.equal(result.schemaVersion, 'claude-context-compaction/1');
+    assert.equal(result.state, 'SUCCEEDED');
+    assert.equal(result.turnId, boundary);
+    assert.deepEqual((await command()).body, result);
+    assert.deepEqual(h.argvLines(), [['-p', '/compact', '--resume', sessionId, '--output-format',
+      'stream-json', '--verbose', '--tools', '', '--model', 'original-model']]);
+    h.setConf({ sessionId });
+    assert.equal((await poll('c')).state, 'UNKNOWN');
+    h.setConf({ sessionId: randomUUID(), boundary });
+    assert.equal((await poll('d')).state, 'UNKNOWN');
+  } finally { h.close(); }
+});

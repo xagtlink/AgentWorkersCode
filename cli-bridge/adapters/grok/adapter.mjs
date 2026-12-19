@@ -3,6 +3,7 @@ import { existsSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { join, isAbsolute } from 'node:path';
+import { compactGrok } from './compact.mjs';
 import { available, root, validId, handshake, listSessions, snapshot, blobReader, decodeTurns } from './daemon.mjs';
 
 const WRAPPER = fileURLToPath(new URL('./daemon-turn.mjs', import.meta.url));
@@ -39,7 +40,8 @@ async function sessions({ id, limit, before, acceptCwd } = {}) {
     .map(row => {
       const at = row.updatedAt || row.createdAt || '';
       return { id: row.sessionId, title: row.title || '', cwd: row.workspace?.workspacePaths?.[0] || '', at,
-        rawAt: Date.parse(at) || 0, ...(row.status === 'AGENT_HOST_SESSION_STATUS_RUNNING' ? { runState: 'RUNNING' } : {}),
+        rawAt: Date.parse(at) || 0, ...(id ? { queueRevision: row.queueRevision } : {}),
+        ...(row.status === 'AGENT_HOST_SESSION_STATUS_RUNNING' ? { runState: 'RUNNING' } : {}),
         ...(row.requestedModel?.modelId && row.requestedModel.modelId !== 'default' ? { actualModel: row.requestedModel.modelId } : {}) };
     }).filter(row => workspacePresent(row.cwd) && (!acceptCwd || acceptCwd(row.cwd)) && !row.title.startsWith(mark));
   const ordered = rows.filter(row => !before || row.rawAt < before.at || (row.rawAt === before.at && row.id > before.id))
@@ -66,7 +68,7 @@ export default {
   spawn: {
     bin: process.execPath, nativeTransport: true, available,
     version: () => execFileSync(process.execPath, [WRAPPER, '--version'], { encoding: 'utf8', timeout: 20000 }).trim(),
-    modelCatalog: catalog,
+    modelCatalog: catalog, compact: compactGrok,
     argv: (instruction, sessionId, task, ctx) => [WRAPPER, JSON.stringify({
       prompt: instruction, sessionId, model: task?.model ?? (sessionId ? undefined : ctx?.model), sideQuestion: task?.sideQuestion === true,
     })],

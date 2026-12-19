@@ -190,6 +190,8 @@ if (conf.desktopReply) {
   process.exit(0);
 }
 const done = () => {
+  if (conf.boundary) emit({ type: 'system', subtype: 'compact_boundary', session_id: sid,
+    compact_metadata: { trigger: 'manual' }, uuid: conf.boundary });
   emit({ type: 'assistant', message: { content: [{ type: 'text', text: conf.reply ?? 'fixture reply' }] } });
   emit({ type: 'result', subtype: 'success', is_error: false, session_id: sid, result: 'fixture done' });
   process.exit(0);

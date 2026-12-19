@@ -18,6 +18,7 @@
 import http from 'node:http';
 import { opendir, lstat, realpath } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import { compactClaude } from './adapters/claude-compact.mjs';
 import { compactContext } from './adapters/codex/compact.mjs';
 import { sessionContext } from './adapters/context-usage.mjs';
 import { randomUUID, createHash } from 'node:crypto';
@@ -1343,6 +1344,8 @@ const liveCliProcessesUncached = (includeOneShots = false) => {
     const m = line.trim().match(/^(\d+)\s+(.+)$/);
     if (!m) continue;
     const args = m[2];
+    // The bridge's own --engine claude argument is not a live Claude writer.
+    if (isClaudeEngine && Number(m[1]) === process.pid) continue;
     const proc = LIVE_PROCS.find(e => e.posix.test(args)
       && (includeOneShots || !(e.exclude?.test(args))));
     if (!proc) continue;
@@ -1605,8 +1608,9 @@ const resolvePath = (p) => {
 };
 const resolved = engine?.nativeTransport ? resolveBin(engine.bin)
   : EXECUTABLE ? resolvePath(EXECUTABLE) : engine ? resolveBin(engine.bin) : null;
-const compactionBinary = ENGINE === 'codex' ? resolved
+const compactionBinary = ENGINE === 'codex' || isClaudeEngine ? resolved
   : ENGINE === 'codex-desktop' && engine?.nativeCli ? resolveBin(engine.nativeCli) : null;
+const grokCompaction = ENGINE === 'grok' && engine?.compact;
 const activeCompactions = new Map();
 // Context adapters may consult (model default, dirs, skip posture) without
 // reaching into host internals — argv's optional 4th parameter. `files` hands
@@ -3968,10 +3972,14 @@ async function workspaceFileSearch(project, query) {
 }
 
 async function sessionCompaction(sessionId, body) {
-  if (!compactionBinary) fail('COMPACTION_UNAVAILABLE', 409);
+  if (!compactionBinary && !grokCompaction) fail('COMPACTION_UNAVAILABLE', 409);
   if (!validSessionID(sessionId) || !/^mobile-[a-f0-9]{64}$/.test(body.requestKey ?? '')
       || body.engine !== ENGINE || body.projectId !== PROJECT_ID) fail('LOCAL_BINDING_MISMATCH', 409);
-  const stored = await STORES[ENGINE]?.row(sessionId);
+  // A receipt must remain readable if the Grok daemon disconnects after submission.
+  const stored = grokCompaction
+    ? ledger.sessionCompactions[body.requestKey] ? undefined
+      : await STORES[ENGINE].row(sessionId).catch(() => fail('COMPACTION_UNAVAILABLE', 409))
+    : await STORES[ENGINE]?.row(sessionId);
   if (currentUpdateReservation()) fail('UPDATE_RESERVED', 409);
   const prior = ledger.sessionCompactions[body.requestKey];
   if (prior) {
@@ -3980,21 +3988,28 @@ async function sessionCompaction(sessionId, body) {
       ? { ...prior, state: 'UNKNOWN', reasonCode: 'COMPACTION_UNCONFIRMED' } : prior;
   }
 
-  const file = stored?.transcriptPath ?? vendorFile(ENGINE, sessionId);
+  const file = grokCompaction ? undefined : stored?.transcriptPath ?? vendorFile(ENGINE, sessionId);
   const cwd = stored?.cwd ?? (file && sessionCwd(file));
-  if (!file || !sessionDirectoryAllowed(cwd, body.hostSession === true)) fail('SESSION_NOT_FOUND', 404);
+  if (!(grokCompaction ? stored : file) || !sessionDirectoryAllowed(cwd, body.hostSession === true)) fail('SESSION_NOT_FOUND', 404);
   if (ledger.workbenchHandoffs[sessionId]) fail('SESSION_HANDOFF_LOCKED', 409);
-  if (activeCompactions.has(sessionId) || managedTui(sessionId) || externalSessionOwner(sessionId, cwd)
+  if (activeCompactions.has(sessionId) || (grokCompaction ? stored.runState === 'RUNNING'
+      : managedTui(sessionId) || externalSessionOwner(sessionId, cwd))
       || Object.values(ledger.tasks).some(t => t.nativeSessionId === sessionId
         && (live.has(t.taskId) || t.quiescent !== true))) fail('SHARED_SESSION_BUSY', 409);
-  const row = { schemaVersion: 'codex-context-compaction/1', sessionId, engine: ENGINE,
+  const owner = isClaudeEngine && currentWorkbenchTask(sessionId);
+  const env = isClaudeEngine ? turnEnv(owner, owner ? routeFor(owner) : null) : undefined;
+  const family = grokCompaction ? 'grok' : isClaudeEngine ? 'claude' : 'codex';
+  const row = { schemaVersion: family + '-context-compaction/1', sessionId, engine: ENGINE,
     projectId: PROJECT_ID, state: 'RUNNING', requestKey: body.requestKey };
   ledger.sessionCompactions[body.requestKey] = row;
   save();
   activeCompactions.set(sessionId, body.requestKey);
   const model = recordedSessionModel(file, ENGINE);
-  void compactContext(compactionBinary, { sessionId, cwd, model: model.actualModel,
-    effort: model.actualEffort }).then(turnId => {
+  const operation = grokCompaction ? grokCompaction(sessionId, stored) : isClaudeEngine
+    ? compactClaude(compactionBinary, { sessionId, cwd, env, model: owner?.model || model.actualModel })
+    : compactContext(compactionBinary, { sessionId, cwd, model: model.actualModel,
+      effort: model.actualEffort });
+  void operation.then(turnId => {
     Object.assign(row, { state: 'SUCCEEDED', turnId });
   }, error => {
     Object.assign(row, { state: error.message === 'COMPACTION_UNCONFIRMED' ? 'UNKNOWN' : 'FAILED',
@@ -4250,7 +4265,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       rememberMentionRoot(id, cwd);
     }
     const envelope = { schemaVersion: 'worker-vendor-transcript/1', sessionId: id, engine,
-      ...(projectId !== null ? { projectId, ...(compactionBinary ? { contextCompaction: true } : {}) } : {}),
+      ...(projectId !== null ? { projectId, ...(compactionBinary || grokCompaction ? { contextCompaction: true } : {}) } : {}),
       ...(mobileDesktop ? { projection: desktopProjection } : {}) };
     if (query.has('extensionsOnly')) {
       if (projectId === null || !query.has('engine') || query.get('extensionsOnly') !== '1' ||
