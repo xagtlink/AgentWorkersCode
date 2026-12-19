@@ -24,7 +24,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, readdirSync, lstatSync, realpathSync, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync, statSync, createReadStream } from 'node:fs';
 import { join, resolve, relative, isAbsolute, sep, dirname, basename } from 'node:path';
 import { hookPath, hookCommand, sessionHookCommand, quoteHookArg, hookIntent, settingsHaveOwnHook } from './adapters/hook-command.mjs';
-import { scopeCatalog, ccAccount, ccCatalog, ccSelection, cliSettingsPath, modelSourceVersion } from './adapters/cc-switch.mjs';
+import { scopeCatalog, ccAccount, ccCatalog, ccDesktopCatalog, ccSelection, cliSettingsPath, modelSourceVersion } from './adapters/cc-switch.mjs';
 import { inspectAccount } from './adapters/codex/account-info.mjs';
 import { nativeImages } from './adapters/workbench-images.mjs';
 import { workbenchExtensions, sessionExtensions } from './adapters/workbench-extensions.mjs';
@@ -139,7 +139,8 @@ const liveModels = () => {
 // via CLI_BRIDGE_MODELS (JSON array of names). Entries are names the wrapped
 // CLI accepts verbatim; effort levels map to `-c model_reasoning_effort=` and
 // `--effort` respectively.
-const modelCatalog = () => {
+const modelCatalog = (desktop = ENGINE === 'claude-desktop' ? ccDesktopCatalog() : undefined) => {
+  if (desktop) return desktop.models;
   if (ENGINES[ENGINE]?.modelCatalog) return ENGINES[ENGINE].modelCatalog(PROJECT_DIR);
   const configured = cliConfiguredModel();
   const live = liveModels();
@@ -3685,22 +3686,24 @@ const botMcpArgv = (task) => {
 
 // Checking a submitted revision needs neither a model probe nor a scan of
 // historical workspaces. Explicit model and effort checks run below at launch.
-const launchRevision = cc => digest([PROJECT_ID, ENGINE, engineVersion, ...(cc?.current ? [cc.revision] : [])]);
+const launchRevision = (cc, desktop = ENGINE === 'claude-desktop' ? ccDesktopCatalog() : undefined) =>
+  digest([PROJECT_ID, ENGINE, engineVersion, ...(cc?.current ? [cc.revision] : []), ...(desktop ? [desktop] : [])]);
 
 const preflight = () => {
   const cc = ccCatalog(ENGINE);
-  const provider = currentProvider(cc);
+  const desktop = ENGINE === 'claude-desktop' ? ccDesktopCatalog() : undefined;
+  const provider = desktop?.provider ?? currentProvider(cc);
   return {
     schemaVersion: 'worker-local-preflight/1',
     projectId: PROJECT_ID, engineId: ENGINE, engineVersion,
     // Owner scope validation also calls preflight for readable workspaces.
     ...launchAvailability(),
-    optionsRevision: launchRevision(cc),
+    optionsRevision: launchRevision(cc, desktop),
     profileId: 'MANAGED', executionProfile: 'vendor-cli-v1',
     loadsUserExtensions: false, headRevision: null, hasUncommittedChanges: false,
     workingCopyPolicy: 'COMMITTED_BASE_ONLY',
     executionModes: ['WORKSPACE_TASK'], policyPreset: null,
-    models: modelCatalog(),
+    models: modelCatalog(desktop),
     ...(ENGINE === 'codex' ? { botMcp: true, botWorkspaceApproval: true } : {}),
     botWorkspaces: projects().filter(inRegisteredProject),
     // Workspace dirs the create form offers for the session's cwd pick.

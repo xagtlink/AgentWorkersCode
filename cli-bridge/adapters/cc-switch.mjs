@@ -298,6 +298,50 @@ export function ccCatalog(engine) {
   return snapshot(engine)?.catalog;
 }
 
+// Claude Desktop has its own CC Switch app bucket. In proxy mode the
+// live-state route is authoritative even when every provider has is_current=0.
+// Mobile turns are executed by the Claude CLI, which accepts the upstream
+// model IDs directly. The desktop alias slots are only used by Claude.app.
+export function ccDesktopCatalog() {
+  let db;
+  try {
+    let app;
+    try {
+      app = JSON.parse(readConfig(cc('live-state.json'))).apps?.['claude-desktop'];
+    } catch { /* Older direct-mode installs may only have is_current. */ }
+    if (app?.mode === 'aggregate') return undefined;
+    if (app?.mode === 'proxy' && (!app.attached || !text(app.proxy_route))) return undefined;
+    if (!stamp(cc('cc-switch.db'))) return undefined;
+    db = new DatabaseSync(cc('cc-switch.db'), {readOnly:true});
+    db.exec('PRAGMA busy_timeout=150; PRAGMA query_only=ON');
+    let selected = app?.mode === 'proxy' ? app.proxy_route : undefined;
+    if (!selected) {
+      try { selected = JSON.parse(readConfig(cc('settings.json'))).currentProviderClaudeDesktop; }
+      catch { /* Use the database selection. */ }
+    }
+    const row = selected
+      ? db.prepare("SELECT name,meta FROM providers WHERE app_type='claude-desktop' AND id=? AND length(meta)<=262144").get(selected)
+      : db.prepare("SELECT name,meta FROM providers WHERE app_type='claude-desktop' AND is_current=1 AND length(meta)<=262144").get();
+    const routes = JSON.parse(row?.meta ?? '{}').claudeDesktopModelRoutes;
+    if (!routes || typeof routes !== 'object' || Array.isArray(routes)) return undefined;
+    const order = ['sonnet', 'opus', 'fable', 'haiku'];
+    const priority = alias => {
+      const index = order.findIndex(role => alias.startsWith('claude-' + role + '-'));
+      return index < 0 ? order.length : index;
+    };
+    const models = [];
+    for (const [, route] of Object.entries(routes).sort(([a], [b]) => priority(a) - priority(b))) {
+      const model = text(route?.model);
+      if (!validModel(model) || models.some(entry => entry.modelRef === model)) continue;
+      models.push({ modelRef: model, displayName: model, imageInput: false,
+        efforts: ['low', 'medium', 'high', 'xhigh', 'max'] });
+    }
+    if (!models.length) return undefined;
+    return { provider: text(row.name), models };
+  } catch { return undefined; }
+  finally { db?.close(); }
+}
+
 export function ccSelection(engine, pin, fail) {
   if (!pin || !['claude','codex'].includes(engine) || typeof pin.ref !== 'string' ||
       typeof pin.revision !== 'string' || Object.keys(pin).some(k=>!['ref','revision'].includes(k))) {

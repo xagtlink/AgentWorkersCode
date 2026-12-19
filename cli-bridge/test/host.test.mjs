@@ -2188,6 +2188,48 @@ function ccFixture(h,engine) {
   return {db,caps,launch,config};
 }
 
+test('Claude Desktop preflight reads the attached CC Switch model mappings and refreshes on edit', async () => {
+  const h = await serve({}, null, 'claude-desktop');
+  let db;
+  try {
+    const dir = join(h.home, '.cc-switch');
+    mkdirSync(dir, { recursive: true });
+    db = new DatabaseSync(join(dir, 'cc-switch.db'));
+    db.exec('CREATE TABLE providers(id TEXT,app_type TEXT,name TEXT,is_current INTEGER,settings_config TEXT,meta TEXT)');
+    const meta = model => JSON.stringify({claudeDesktopModelRoutes:{
+      'claude-sonnet-5':{model:'deepseek-v4.1-flash'},
+      'claude-haiku-4-5':{model:'deepseek-v4.1-flash'},
+      'claude-opus-5':{model:'hy4-flash'},
+      'claude-fable-5':{model},
+    }});
+    db.prepare('INSERT INTO providers VALUES(?,?,?,?,?,?)').run('desktop', 'claude-desktop', 'OpenCode Go', 0, '{}', meta('glm-5.3-flash'));
+    db.prepare('INSERT INTO providers VALUES(?,?,?,?,?,?)').run('cli', 'claude', 'CLI', 1, '{}', meta('cli-only'));
+    writeFileSync(join(dir, 'live-state.json'), JSON.stringify({apps:{
+      'claude-desktop':{mode:'proxy',attached:true,proxy_route:'desktop'}
+    }}));
+    mkdirSync(join(h.home, '.claude'), {recursive:true});
+    writeFileSync(join(h.home, '.claude', 'settings.json'), JSON.stringify({model:'cli-only'}));
+    const read = async () => (await h.call('/local/v1/task-preflights', {projectId:'workspace',engineId:'claude-desktop'})).body;
+    const first = await read();
+    assert.equal(first.provider, 'OpenCode Go');
+    assert.deepEqual(first.models.map(row => row.modelRef), ['deepseek-v4.1-flash','hy4-flash','glm-5.3-flash']);
+    const launched = await h.launch('Use the new model', {model:'hy4-flash',optionsRevision:first.optionsRevision});
+    assert.equal(launched.status, 200, launched.text);
+    await h.terminal(launched.body.taskId);
+    const argv = h.argvLines().at(-1);
+    assert.equal(argv[argv.indexOf('--model') + 1], 'hy4-flash');
+    db.prepare('UPDATE providers SET meta=? WHERE id=?').run(meta('glm-5.3'), 'desktop');
+    const updated = await read();
+    assert.notEqual(updated.optionsRevision, first.optionsRevision);
+    assert.deepEqual(updated.models.map(row => row.modelRef), ['deepseek-v4.1-flash','hy4-flash','glm-5.3']);
+    const stale = await h.launch('Stale selection', {model:'glm-5.3-flash',optionsRevision:first.optionsRevision});
+    assert.equal(stale.body.code, 'PREFLIGHT_CHANGED');
+  } finally {
+    db?.close();
+    h.close();
+  }
+});
+
 for (const engine of ['claude','codex']) {
   test('CC Switch '+engine+' pins routes independently without exporting credentials',async()=>{
     const h=await serve({},null,engine);
