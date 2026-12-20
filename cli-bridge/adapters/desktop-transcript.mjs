@@ -120,7 +120,17 @@ export function projectDesktopTranscript(raw, cwd, requestedImage) {
   };
   const rows = [], reviews = new Map(), images = new Map(), seen = new Set();
   const calls = new Map();
-  let turn, turnCwd = cwd, cachedBytes = 0, turnFinished = false;
+  let turn, turnStartedAt, turnCwd = cwd, cachedBytes = 0, turnFinished = false;
+  function rememberImage(ref, data) {
+    // Leave room for the requested image when rebuilding an evicted entry.
+    const budget = requestedImage && requestedImage !== ref ? maxCachedImages - maxImage : maxCachedImages;
+    if (cachedBytes + data.bytes.length <= budget) {
+      images.set(ref, data);
+      cachedBytes += data.bytes.length;
+    } else {
+      images.set(ref, null);
+    }
+  }
   for (const line of raw.split('\n')) {
     if (!line) continue;
     // Only the last record can disprove the recent-write hint. A new
@@ -133,15 +143,34 @@ export function projectDesktopTranscript(raw, cwd, requestedImage) {
     if ((row.type === 'turn_context' || row.type === 'event_msg' && p.type === 'task_started')
         && typeof p.turn_id === 'string' && boundedID.test(p.turn_id) && p.turn_id !== turn) {
       turn = p.turn_id;
+      turnStartedAt = typeof row.timestamp === 'string' ? row.timestamp : undefined;
       turnCwd = cwd;
       calls.clear();
     }
     if (row.type === 'turn_context' && p.turn_id === turn && typeof p.cwd === 'string' && isAbsolute(p.cwd)) turnCwd = p.cwd;
     if (row.type === 'response_item' && p.type === 'message' && ['user', 'assistant'].includes(p.role)) {
-      const text = (Array.isArray(p.content) ? p.content : []).flatMap(c => typeof c?.text === 'string' ? [c.text] : []).join('\n');
+      const content = Array.isArray(p.content) ? p.content : [];
+      const text = content.flatMap(c => typeof c?.text === 'string' ? [c.text] : []).join('\n');
       const clean = text.trim();
-      if (clean && !clean.startsWith('<') && !(p.role === 'user' && clean.startsWith('# AGENTS.md'))) {
-        rows.push({ role: p.role, text, ...(p.phase === 'final_answer' ? { final: true } : {}) });
+      if (clean.startsWith('<') || (p.role === 'user' && clean.startsWith('# AGENTS.md'))) continue;
+      const userImages = [];
+      if (p.role === 'user') {
+        for (const [index, part] of content.entries()) {
+          if (userImages.length >= 8) break;
+          const data = imageBytes(part);
+          if (!data) continue;
+          const ref = createHash('sha256').update(JSON.stringify(['user-input', rows.length, index, data.digest])).digest('hex');
+          rememberImage(ref, data);
+          userImages.push(ref);
+        }
+      }
+      if (clean || userImages.length) {
+        if (turn && p.role === 'user' && typeof row.timestamp === 'string') turnStartedAt = row.timestamp;
+        rows.push({ role: p.role, text,
+          ...(userImages.length ? { userImages } : {}),
+          ...(p.role === 'assistant' && turnStartedAt ? { turnStartedAt } : {}),
+          ...(typeof row.timestamp === 'string' ? { occurredAt: row.timestamp } : {}),
+          ...(p.phase === 'final_answer' ? { final: true } : {}) });
       }
     } else if (row.type === 'response_item' && ['function_call','custom_tool_call'].includes(p.type)
         && typeof p.call_id === 'string' && boundedID.test(p.call_id)) {
@@ -160,15 +189,7 @@ export function projectDesktopTranscript(raw, cwd, requestedImage) {
         if (!data) continue;
         const { ref, imageRow } = pending[index];
         imageRow.imageRef = ref;
-        // Keep the availability index after reaching the cache budget. A
-        // request for a cold image reparses this rollout once for its chunks.
-        const budget = requestedImage && requestedImage !== ref ? maxCachedImages - maxImage : maxCachedImages;
-        if (cachedBytes + data.bytes.length <= budget) {
-          images.set(ref, data);
-          cachedBytes += data.bytes.length;
-        } else {
-          images.set(ref, null);
-        }
+        rememberImage(ref, data);
       }
     } else if (row.type === 'event_msg') {
       const item = p.type === 'item_completed' ? p.item : null;

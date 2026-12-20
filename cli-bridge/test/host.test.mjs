@@ -565,6 +565,32 @@ test('Codex Desktop completion wakes a cursor without new rows and never masks t
   } finally { h.close(); }
 });
 
+test('phone Codex Desktop shows recorded user images on their own message', async () => {
+  const h = await serve({}, null, 'codex-desktop');
+  try {
+    const id = randomUUID(), dir = join(h.home, '.codex', 'sessions');
+    mkdirSync(dir, { recursive: true });
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQMHAAAAEEAJGibWOuAAAAAElFTkSuQmCC';
+    const user = (...content) => ({ type: 'response_item', payload: { type: 'message', role: 'user', content } });
+    writeFileSync(join(dir, `rollout-${id}.jsonl`), [
+      { type: 'session_meta', payload: { id, cwd: h.project, originator: 'Codex Desktop' } },
+      user({ type:'input_text', text:'with image' }, {type:'input_image', image_url:'data:image/png;base64,' + png}),
+      user({ type:'input_image', image_url:'data:image/png;base64,' + png }),
+      user({ type:'input_image', image_url:'https://example.invalid/remote.png' }),
+    ].map(row => JSON.stringify(row)).join('\n'));
+    const endpoint = '/local/v1/history/sessions/' + id + '?engine=codex-desktop&projectId=workspace&display=control';
+    const page = await h.call(endpoint);
+    assert.equal(page.status, 200, page.text);
+    assert.deepEqual(page.body.items.map(row => [row.role, row.text]), [['user', 'with image'], ['user', '']]);
+    const refs = page.body.items.map(row => row.userImages[0]);
+    assert.notEqual(refs[0], refs[1]);
+    assert.ok(!JSON.stringify(page.body.items).includes(png));
+    const image = await h.call(endpoint + '&imageRef=' + refs[1] + '&imageIndex=0');
+    assert.equal(image.status, 200, image.text);
+    assert.equal(image.body.image.data, png);
+  } finally { h.close(); }
+});
+
 test('phone Codex Desktop timeline resumes by cursor and displays cross-workspace changes from the selected session', async () => {
   const h = await serve({}, null, 'codex-desktop');
   try {
@@ -573,7 +599,8 @@ test('phone Codex Desktop timeline resumes by cursor and displays cross-workspac
     mkdirSync(sessions, { recursive: true });
     const file = id => join(sessions, `rollout-${id}.jsonl`);
     const meta = (id, cwd) => ({ type: 'session_meta', payload: { id, cwd, originator: 'Codex Desktop' } });
-    const row = (type, payload) => ({ type, payload });
+    const occurredAt = '2026-12-20T01:00:00.000Z';
+    const row = (type, payload) => ({ type, payload, timestamp: occurredAt });
     const evt = (id, type, item = undefined) => row('event_msg', { turn_id: id, type, item });
     const message = (text, role = 'assistant', phase = 'commentary') => row('response_item', { type: 'message', role, phase, content: [{ text }] });
     const call = id => row('response_item', { type: 'custom_tool_call', call_id: id, name: 'exec' });
@@ -610,6 +637,8 @@ test('phone Codex Desktop timeline resumes by cursor and displays cross-workspac
     assert.equal(page.body.projection, 'codex-desktop-timeline/1');
     assert.deepEqual(page.body.items.map(x => x.kind ?? x.text), ['question','I will check','command','image_view','image_view','edit','done']);
     assert.equal(page.body.items.at(-1).final, true);
+    assert.equal(page.body.items[0].occurredAt, occurredAt);
+    assert.equal(page.body.items.at(-1).occurredAt, occurredAt);
     assert.equal(page.body.live, true, 'final text is not a completed turn');
     const edit = page.body.items.find(x => x.kind === 'edit');
     assert.equal(edit.turnId, 'turn-1');

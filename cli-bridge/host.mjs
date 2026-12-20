@@ -3644,6 +3644,7 @@ const sealArtifacts = (t, closedTurn = false) => {
       row.status = chunked ? 'AVAILABLE_CHUNKED' : 'AVAILABLE';
       if (chunked) { row.transferMode = 'CHUNKS_V1'; row.sizeBytes = s.size; }
       row.size = bytes.length; row.sha256 = hashBytes(bytes); row.mediaType = 'application/octet-stream';
+      row.modifiedAt = s.mtime.toISOString();
       mkdirSync(join(ART_DIR, t.taskId), { recursive: true });
       writeFileSync(join(ART_DIR, t.taskId, row.artifactId), bytes);
     } catch { row.status = 'WITHHELD_UNREADABLE'; }
@@ -4317,7 +4318,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     }
     sweepSessionImages(engine, id);
     const rich = projectId !== null && query.get('display') === 'workbench';
-    let messages = mobile?.rows ?? (file ? transcriptMessages(file, undefined, rich) :
+    let messages = mobile?.rows ?? (file ? transcriptMessages(file, undefined, rich, true) :
       claudeDesktop ? [] : await STORES[engine].transcript(id));
     if (!messages) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
     // A spawned session's delta-grown tail rides outside the numeric file
@@ -4354,7 +4355,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
                 mobile = readMobile();
                 messages = mobile.rows;
               } else {
-                const fresh = transcriptMessages(file, undefined, rich);
+                const fresh = transcriptMessages(file, undefined, rich, true);
                 if (fresh.length > messages.length) messages = fresh;
               }
             }
@@ -4404,6 +4405,9 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       const text = rich || mobileDesktop ? richText(m.text) : m.text.slice(0,cap);
       return { id:String(start + index + 1), role:m.role, text:stripPhoneTools(text), truncated:text.length < m.text.length,
         ...(m.kind ? {kind:m.kind} : {}), ...(m.tool ? {tool:m.tool} : {}), ...(m.error ? {error:true} : {}),
+        ...(typeof m.occurredAt === 'string' ? {occurredAt:m.occurredAt} : {}),
+        ...(mobileDesktop && typeof m.turnStartedAt === 'string' ? {turnStartedAt:m.turnStartedAt} : {}),
+        ...(mobileDesktop && m.userImages ? {userImages:m.userImages} : {}),
         ...(mobileDesktop && m.final ? {final:true} : {}),
         ...(mobileDesktop && m.kind === 'command' ? {action:m.action, status:m.status, exitCode:m.exitCode,
           commandName:m.commandName, commandArguments:m.commandArguments} : {}),
