@@ -2772,3 +2772,22 @@ test('Gemini Bot execution does not silently elevate restricted launches', async
     assert.equal(receipt.body.result.round.summary, 'Execution complete');
   } finally { h.close(); }
 });
+
+for (const engine of ['codex','claude']) {
+  test('additional workspaces reach '+engine+' without changing primary', async () => {
+    const h=await serve({},null,engine);
+    try {
+      const path=realpathSync(h.home);
+      const additionalWorkspaces=[{projectId:'other',backendStoreId:'secondary',engineId:engine,path}];
+      const result=await h.launch('check directories',{additionalWorkspaces});
+      assert.equal(result.status,200,result.text);
+      await h.terminal(result.body.taskId);
+      assert.deepEqual((await h.facts(result.body.taskId)).additionalWorkspaces,additionalWorkspaces);
+      const argv=h.argvLines()[0];
+      assert.ok(JSON.stringify(argv).includes(engine==='codex'?'sandbox_workspace_write.writable_roots':'--add-dir'));
+      assert.ok(JSON.stringify(argv).includes(path));
+      const invalid=await h.launch('duplicate',{additionalWorkspaces:[...additionalWorkspaces,...additionalWorkspaces]});
+      assert.equal(invalid.status,409);
+    } finally { h.close(); }
+  });
+}

@@ -211,9 +211,11 @@ const run = async () => {
           // Restore only the task's files server, leaving the existing
           // desktop thread's hooks and other settings untouched.
           const files = cfg?.mcp_servers?.files;
+          const roots = cfg?.['sandbox_workspace_write.writable_roots'];
           const resumed = (await call('thread/resume', {
             threadId: sessionId, excludeTurns: true,
-            ...(files ? { config: { mcp_servers: { files } } } : {}),
+            ...(files || roots ? { config: { ...(files ? {mcp_servers:{files}} : {}),
+              ...(roots ? {'sandbox_workspace_write.writable_roots':roots} : {}) } } : {}),
           })).thread;
           if (resumed?.id !== sessionId || resumed.status?.type === 'active') {
             throw new Error('无法确认原会话已恢复，消息未发送。');

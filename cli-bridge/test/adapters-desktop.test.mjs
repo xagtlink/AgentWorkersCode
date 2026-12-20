@@ -136,6 +136,16 @@ test('workspace history filters newer unrelated desktop rollouts before limiting
   assert.deepEqual(scoped.map(row => row.id), ['aaaaaaaa-0000-4000-8000-000000000001']);
 });
 
+test('codex-desktop keeps additional roots on start and resume', async () => {
+  const ad = await loadAdapter('codex-desktop', fakeHome());
+  for(const id of [null,'session']) {
+    const args=ad.spawn.argv('check',id,{additionalWorkspaces:[{path:'/work/mobile'}]},{projectDir:'/work/main'});
+    assert.equal(args[args.indexOf('--cwd')+1],'/work/main');
+    const config=JSON.parse(args[args.indexOf('--config-json')+1]);
+    assert.deepEqual(config['sandbox_workspace_write.writable_roots'],['/work/mobile']);
+  }
+});
+
 test('codex-desktop spawn argv: app-server wrapper new + resume', async () => {
   const ad = await loadAdapter('codex-desktop', fakeHome());
   const fresh = ad.spawn.argv('do it', null, { taskId: 't1' }, { projectDir: '/p', model: '', skip: '' });

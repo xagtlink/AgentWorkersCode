@@ -10,7 +10,7 @@ import { readAccount } from './account-info.mjs';
 
 let input = '';
 for await (const data of process.stdin) input += data;
-const { command, argv, prompt, images = [], sessionId, model, effort, modelProvider, workbenchCLI,
+const { command, argv, prompt, images = [], extraPaths = [], sessionId, model, effort, modelProvider, workbenchCLI,
   chatgptPin, inspect, fullAccess, sideQuestion, cwd, hookStates, executionCard } = JSON.parse(input);
 const cliEnv = { ...process.env };
 if (inspect) {
@@ -211,7 +211,7 @@ async function runTurn() {
   const expected = sideQuestion ? 'readOnly' : fullAccess ? 'dangerFullAccess' : 'workspaceWrite';
   const approvalPolicy = sideQuestion || fullAccess ? 'never' : 'on-request';
   const options = { cwd, model, ...(modelProvider ? {modelProvider} : {}), approvalPolicy, approvalsReviewer: 'user', sandbox,
-    config: { bypass_hook_trust: true, 'hooks.state': hookStates } };
+    config: { ...(extraPaths.length && !sideQuestion ? {'sandbox_workspace_write.writable_roots':extraPaths} : {}), bypass_hook_trust: true, 'hooks.state': hookStates } };
   const thread = sessionId ? await call('thread/resume', { ...options, threadId: sessionId })
     : await call('thread/start', options);
   if (modelProvider && thread.modelProvider !== modelProvider) throw new Error('Codex provider changed');

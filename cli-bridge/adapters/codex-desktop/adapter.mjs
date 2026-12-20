@@ -379,7 +379,7 @@ export default {
       const files = ownsFiles && task?.taskId && ctx?.files && task.phoneTools !== false
         ? filesCfg(task, ctx.files) : null;
       if (files && task) task.filesMcp = true;
-      const cfg = { ...(inj ? hooksCfg(inj) : {}), ...(files ?? {}) };
+      const cfg = { ...(task?.additionalWorkspaces ? {'sandbox_workspace_write.writable_roots':task.additionalWorkspaces.map(w=>w.path)} : {}), ...(inj ? hooksCfg(inj) : {}), ...(files ?? {}) };
       const prompt = files && !sessionId && task && !task.mcpToolsAnnounced
         ? (task.mcpToolsAnnounced = true, instruction + ctx.files.note())
         : instruction;

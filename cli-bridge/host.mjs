@@ -442,6 +442,7 @@ const ENGINES = {
         // Token-level deltas: stream_event rows grow one live assistant row
         // in place so the phone sees text arriving between polls.
         '--include-partial-messages',
+        ...(task?.additionalWorkspaces??[]).flatMap(w=>['--add-dir',w.path]),
         ...(injFile ? ['--settings', injFile] : []),
         ...(executionPolicy(task) ? botClaudePermissions(task, mcp) : protocol
           ? ['--permission-prompt-tool', 'mcp__files__permission_prompt']
@@ -545,6 +546,7 @@ const ENGINES = {
              '-c', `sandbox_mode="${sandbox}"`]
           : ['exec', instruction, '--json', '-C', task?.cwd ?? PROJECT_DIR,
              '-s', sandbox, '--skip-git-repo-check']),
+        ...(task?.additionalWorkspaces ? ['-c','sandbox_workspace_write.writable_roots='+JSON.stringify(task.additionalWorkspaces.map(w=>w.path))] : []),
         ...(inj ? ['-c', 'features={hooks=true}', '-c', codexHooksToml(inj)] : []),
         // on-request keeps policy-flagged prompts routable to the
         // PermissionRequest hook (phone decides); bypass-hook-trust because
@@ -1043,7 +1045,10 @@ function latestJsonlModel(data, engine, partialHead) {
     const record = codex ? row.payload : row.message;
     if (!validModelId(record?.model)) continue;
     const effort = codex ? record.effort : row.perTurnEffort ?? row.effort;
-    return { actualModel: record.model,
+    const roots=codex ? record.sandbox_policy?.writable_roots : undefined;
+    const paths=Array.isArray(roots)?[...new Set(roots.filter(p=>typeof p==='string' && isAbsolute(p) &&
+      p!==record.cwd && p.length<=1024))].slice(0,11):[];
+    return { actualModel: record.model, ...(paths.length ? {recordedWorkspacePaths:paths} : {}),
       ...(typeof effort === 'string' && /^[a-z][a-z0-9_-]{0,39}$/i.test(effort) ? { actualEffort: effort } : {}) };
   }
   return {};
@@ -1083,8 +1088,11 @@ function recordedSessionModel(file, engine) {
   } catch { return {}; }
 }
 
-function historyModelFacts(engine, id, file) {
-  if (file) return recordedSessionModel(file, engine);
+function historyModelFacts(engine, id, file, includeDirectories=false) {
+  if (file) {
+    const {recordedWorkspacePaths,...facts}=recordedSessionModel(file,engine);
+    return includeDirectories && recordedWorkspacePaths ? {...facts,recordedWorkspacePaths} : facts;
+  }
   const store = STORES[engine];
   const facts = store?.generationFacts ? store.generationFacts(id) : { model: store?.generationModel?.(id) };
   if (!validModelId(facts?.model)) return {};
@@ -2038,6 +2046,23 @@ function privateDirectory(root, id) {
   catch { fail('WORKSPACE_UNAVAILABLE', 409); }
   return spawnCwd({cwd:path,pinnedCwd:path});
 }
+// Workspace grants are checked by the gateway. Pin every physical directory
+// before admission and repeat the identity check on each subsequent turn.
+function workspacePaths(entries, engine, primary) {
+  if (entries===undefined) return [];
+  if (!['codex','codex-desktop','claude'].includes(engine) || !Array.isArray(entries) ||
+      !entries.length || entries.length>11) fail('WORKSPACE_CHANGED',409);
+  const seen=new Set([realpathSync(primary)]);
+  return entries.map(entry=>{
+    const path=entry?.path;
+    if (typeof path!=='string' || !isAbsolute(path) || seen.has(path) ||
+        !existsSync(path) || realpathSync(path)!==path || !statSync(path).isDirectory())
+      fail('WORKSPACE_CHANGED',409);
+    seen.add(path);
+    return path;
+  });
+}
+
 function questionDirectory(body, previous, id, source) {
   const target = body.questionTarget, scope = body.resolvedQuestionWorkspace;
   const prior = previous?.root;
@@ -2048,6 +2073,11 @@ function questionDirectory(body, previous, id, source) {
   if (prior?.workspaceRoot && prior.workspaceRoot !== root) fail('WORKSPACE_CHANGED',409);
   const cwd = prior?.pinnedCwd ? spawnCwd({cwd:prior.pinnedCwd,pinnedCwd:prior.pinnedCwd})
     : (target ? scope.isolated : isolatedPhoneWorkspace) ? privateDirectory(root,id) : root;
+  const additionalWorkspaces=target?.additionalWorkspaces;
+  if (prior && JSON.stringify(prior.questionTarget?.additionalWorkspaces)!==JSON.stringify(additionalWorkspaces))
+    fail('WORKSPACE_CHANGED',409);
+  if (additionalWorkspaces && scope.isolated) fail('WORKSPACE_CHANGED',409);
+  workspacePaths(additionalWorkspaces,body.engine,cwd);
   return { workspaceRoot:root, pinnedCwd:cwd, ...(target ? {questionTarget:target} : {}) };
 }
 
@@ -2131,6 +2161,8 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
   // External ChatGPT login exists only on app-server, including full-access turns.
   const phoneBot = (ENGINE === 'codex' && t.botMcp && t.accessMode !== 'open') || executionApproval || !!route?.chatgpt;
   const cwd = spawnCwd(t);
+  const extraPaths=workspacePaths(t.additionalWorkspaces,ENGINE,cwd);
+  if (extraPaths.length) prompt='Additional workspace directories (JSON): '+JSON.stringify(extraPaths)+'\n'+prompt;
   const images = ['codex', 'codex-desktop', 'claude', 'claude-desktop'].includes(ENGINE) && materials.length ? nativeImages(ENGINE, materials) : [];
   const claudeInput = isClaudeEngine && images.length > 0;
   if (images.length && materials.length === images.length && displayText !== undefined) {
@@ -2189,7 +2221,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
       ...(route?.modelProvider ? { modelProvider:route.modelProvider } : {}),
       ...(route?.chatgpt ? { chatgptPin:t.workbenchProvider, fullAccess:t.accessMode === 'open' } : {}),
       ...(executionApproval ? { executionCard: { module: mcpFilesEntry(), env: SPAWN_CTX.files.env(t.taskId) } } : {}),
-      cwd, prompt, images, hookStates: botGlobalHookStates(), sessionId: t.nativeSessionId, effort: t.effort, model: t.model ?? (MODEL || cliConfiguredModel() || CODEX_DEFAULT_MODEL) }));
+      cwd, prompt, images, extraPaths, hookStates: botGlobalHookStates(), sessionId: t.nativeSessionId, effort: t.effort, model: t.model ?? (MODEL || cliConfiguredModel() || CODEX_DEFAULT_MODEL) }));
   }
   live.set(t.taskId, child);
   t.state = 'RUNNING';
@@ -2497,7 +2529,10 @@ const runSideQuestion = (t, q, previous, route = null) => {
     ? (q.model || q.effort ? { ...t, ...(q.model ? { model: q.model } : {}), ...(q.effort ? { effort: q.effort } : {}) } : t)
     : { model: q.model ?? '', effort: q.effort };
   const cwd = spawnCwd({cwd:q.pinnedCwd,pinnedCwd:q.pinnedCwd});
-  const argv = eng.argv(instruction, null, {...stub,cwd,pinnedCwd:cwd,phoneTools:false,botMcp:undefined,sideQuestion:true}, {...SPAWN_CTX,projectDir:cwd}, bin);
+  const additionalWorkspaces=q.questionTarget?.additionalWorkspaces;
+  const extraPaths=workspacePaths(additionalWorkspaces,q.engine,cwd);
+  const questionPrompt=extraPaths.length ? 'Additional workspace directories (JSON): '+JSON.stringify(extraPaths)+'\n'+instruction : instruction;
+  const argv = eng.argv(questionPrompt, null, {...stub,additionalWorkspaces,cwd,pinnedCwd:cwd,phoneTools:false,botMcp:undefined,sideQuestion:true}, {...SPAWN_CTX,projectDir:cwd}, bin);
   // Stream-capable engines call growLive/sealLive on the probe — give it a
   // throwaway message list so delta handling works without a real task row.
   // A transcript question cannot respond to interactive shell approvals.
@@ -2520,7 +2555,7 @@ const runSideQuestion = (t, q, previous, route = null) => {
     child.stdin.end(JSON.stringify({command:bin.cmd, argv:[...bin.pre,'app-server','--stdio', ...route.args,
       ...(stub.effort ? ['-c','model_reasoning_effort='+JSON.stringify(stub.effort)] : [])],
       workbenchCLI:true, chatgptPin:t.workbenchProvider, modelProvider:route.modelProvider,
-      sideQuestion:true, cwd, prompt:instruction, model:stub.model}));
+      sideQuestion:true, cwd, prompt:questionPrompt, model:stub.model}));
   }
   q.attemptId = randomUUID();
   let reason, searchTimer, forceKill, verdict;
@@ -2639,6 +2674,7 @@ const facts = (t) => ({
   createdAt: t.createdAt, updatedAt: t.updatedAt,
   // The workspace this session is pinned to (create-time pick or adoption
   // stamp) — the phone needs it to label the session honestly.
+  ...(t.additionalWorkspaces ? {additionalWorkspaces:t.additionalWorkspaces,cwd:t.pinnedCwd} : {}),
   ...(t.cwd ? { cwd: t.cwd } : {}),
   goal: t.instruction, displayName: t.instruction.split(/\r?\n/, 1)[0].slice(0, 128),
   instruction: t.instruction,
@@ -3742,6 +3778,7 @@ const preflight = () => {
     botExecutionModes, botSharedSessions: sharedSessionsSupported,
     botWorkspaces: projects().filter(inRegisteredProject),
     // Workspace dirs the create form offers for the session's cwd pick.
+    ...(!isolatedPhoneWorkspace && ['codex','codex-desktop','claude'].includes(ENGINE) ? {multiWorkspace:true} : {}),
     workspaceRoot: PROJECT_DIR, isolatedPhoneWorkspace,
     workspaces: projects(),
     ...(provider ? { provider } : {}),
@@ -3812,7 +3849,7 @@ const terminals = terminalSessions(PROJECT_DIR, fail);
 if (cmd === 'serve') terminals.start();
 
 const identity = () => ({
-  questionWorkspaceVersion: 1,
+  questionWorkspaceVersion: 1, multiWorkspaceVersion:1,
   schemaVersion: 'worker-host/1', storeId: ledger.storeId, storeGuard: 'HEADER_V1',
   bootId: BOOT_ID, currentAvailability: 'AVAILABLE',
   engine: { id: ENGINE, version: engineVersion },
@@ -4623,7 +4660,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       items.push(...visible.map(({ item, file }) => {
         const managed = item.taskId && ledger.tasks[item.taskId];
         const pin = query.get('providerBindings')==='1' && shared && managed?.workbenchProvider;
-        return { ...item, ...historyModelFacts(engine, item.id, file),
+        return { ...item, ...historyModelFacts(engine, item.id, file, true),
+          ...(managed?.additionalWorkspaces ? {additionalWorkspaces:managed.additionalWorkspaces} : {}),
           ...(pin ? {providerBinding:{ref:pin.ref,revision:pin.revision,model:managed.model,effort:managed.effort}} : {}),
           ...(managed ? { runState: workbenchRequests(managed, true).length ? 'WAITING_INPUT' : managed.state } : {}) };
       }));
@@ -5001,7 +5039,11 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       fail('BOT_APPROVAL_RUNTIME_UNAVAILABLE', 409);
     }
     if (botMcp && body.cwd !== undefined && (!inRegisteredProject(body.cwd) || !projects().includes(body.cwd))) fail('BOT_TARGET_OUT_OF_SCOPE', 403);
-    const launchSelection = { ...(hostSession ? {hostSession: true} : {}), ...(body.workbenchProvider ? {provider:body.workbenchProvider} : {}),
+    if (body.additionalWorkspaces!==undefined) {
+      if (hostSession || isolatedPhoneWorkspace || (body.cwd && resolve(body.cwd)!==PROJECT_DIR)) fail('WORKSPACE_CHANGED',409);
+      workspacePaths(body.additionalWorkspaces,ENGINE,PROJECT_DIR);
+    }
+    const launchSelection = { ...(body.additionalWorkspaces ? {additionalWorkspaces:body.additionalWorkspaces} : {}), ...(hostSession ? {hostSession: true} : {}), ...(body.workbenchProvider ? {provider:body.workbenchProvider} : {}),
       ...(botMcp ? { bot: hashBytes(botMcp.token) } : {}),
       ...(body.botExecution === true ? { botExecution: true } : {}), ...(body.workbenchPolicy === true ? { workbenchPolicy:true } : {}), i: body.instruction, p: body.projectId, e: body.engineId, m: body.model, f: body.effort,
       ...(body.accessMode !== undefined ? { am: body.accessMode } : {}),
@@ -5104,6 +5146,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       // The phone picks the workspace the session belongs to at create
       // time — but an adoption's own cwd wins: --resume only finds the
       // transcript under the project it was born in.
+      ...(body.additionalWorkspaces ? {additionalWorkspaces:body.additionalWorkspaces} : {}),
       ...(body.cwd ? { cwd: resolve(body.cwd) } : {}),
       ...(adoption ? { adoption, ...(resumeId && adoption.cwd ? { cwd: adoption.cwd } : {}) } : {}),
       ...(body.workbenchProvider ? {workbenchProvider:body.workbenchProvider} : {}),
