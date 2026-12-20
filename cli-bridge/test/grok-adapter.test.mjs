@@ -73,7 +73,7 @@ async function fixture() {
     const reply = value => { stream.respond({ ':status': value.code ? 400 : 200, 'content-type': 'application/json' }); stream.end(JSON.stringify(value)); };
     switch (method) {
       case 'GetDaemonInfo': return reply({ apiSchemaRevision: incompatible ? '2' : '1', daemonVersion: 'fixture' });
-      case 'ListModels': return reply({ models: [{ modelId: 'grok-4.7', displayName: 'Grok 4.7' }, { modelId: 'grok-4.6', displayName: 'Grok 4.6' }] });
+      case 'ListModels': return reply({ models: [{ modelId: 'default', displayName: 'Auto' }, { modelId: 'grok-4.7', displayName: 'Grok 4.7' }, { modelId: 'grok-4.6', displayName: 'Grok 4.6' }] });
       case 'ListSessions': return reply({ sessions: [...sessions.values()].filter(row => !row.isArchived).map(row => ({
         sessionId: row.sessionId, title: row.title, updatedAt: row.updatedAt, workspace: { workspacePaths: [row.cwd] },
         status: row.status || 'AGENT_HOST_SESSION_STATUS_IDLE', queuedTurnIds: row.queuedTurnIds,
@@ -151,7 +151,7 @@ test('Grok native host listing, history, adoption and model switching share the 
   try {
     const feed = await f.call('/engines'); assert.equal(feed.body.items[0].capabilities.sharedSessions, true);
     const preflight = await f.call('/task-preflights', { projectId: 'workspace', engineId: 'grok' });
-    assert.deepEqual(preflight.body.models.map(model => model.modelRef), ['grok-4.7', 'grok-4.6']);
+    assert.deepEqual(preflight.body.models.map(model => model.modelRef), ['default', 'grok-4.7', 'grok-4.6']);
     const history = await f.call('/history'); assert.deepEqual(history.body.items.map(row => row.id), [existing]);
     const transcript = await f.call(`/history/sessions/${existing}?engine=grok&projectId=workspace&hostSession=1`);
     assert.equal(transcript.status, 200); assert.deepEqual(transcript.body.items.map(row => row.text), ['Remember ANC-42', 'ANC-42']);
@@ -261,5 +261,32 @@ test('Grok native compaction reattaches to its turn, checks durable evidence and
     assert.equal((await submit(request())).body.code, 'COMPACTION_UNAVAILABLE');
     assert.equal(actions().length, 5);
     assert.equal(sendCalls(f).length, 0);
+  } finally { await f.close(); }
+});
+
+test('Grok Auto sends the native default ID on launch and after switching back', async () => {
+  const f = await fixture();
+  try {
+    const spec = await f.call('/task-preflights', { projectId: 'workspace', engineId: 'grok' });
+    assert.equal(spec.body.models.find(row => row.modelRef === 'default')?.displayName, 'Auto');
+    const launched = await f.launch('automatic', { model: 'default' });
+    assert.equal(launched.status, 200);
+    const id = launched.body.taskId;
+    let facts = await f.terminal(id);
+    assert.equal(facts.state, 'SUCCEEDED');
+    assert.equal(sendCalls(f)[0].body.requestedModel.modelId, 'default');
+    for (const model of ['grok-4.7', 'default']) {
+      const count = sendCalls(f).length;
+      const next = await f.call(`/tasks/${id}/messages`, {
+        requestKey: key(), kind: 'NATIVE_FOLLOW_UP', content: 'continue', model, ...pins(facts),
+      });
+      assert.equal(next.status, 200);
+      facts = await wait(async () => {
+        const current = await f.facts(id);
+        return sendCalls(f).length === count + 1 && current.state === 'SUCCEEDED' ? current : null;
+      });
+      assert.equal(sendCalls(f)[count].body.requestedModel.modelId, model);
+      assert.equal(facts.configuredModel, model);
+    }
   } finally { await f.close(); }
 });
