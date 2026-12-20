@@ -30,6 +30,7 @@ import { inspectAccount } from './adapters/codex/account-info.mjs';
 import { nativeImages } from './adapters/workbench-images.mjs';
 import { workbenchExtensions, sessionExtensions } from './adapters/workbench-extensions.mjs';
 import { readTurnReview } from './adapters/turn-review.mjs';
+import { turnStatus } from './adapters/turn-status.mjs';
 import { desktopProjection, readDesktopTranscript, desktopReview, desktopImage } from './adapters/desktop-transcript.mjs';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
@@ -4450,6 +4451,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     }
     return {
       ...envelope, ...(reset ? { reset: true } : {}),
+      ...(query.get('turnStatus') === '1' && ['codex-desktop','codex'].includes(engine) && before === undefined
+        ? { turnStatus: turnStatus(file ?? stored?.transcriptPath, id) } : {}),
       ...(live ? { live: true } : {}),
       ...(before === undefined ? historyModelFacts(engine, id, file ?? stored?.transcriptPath ?? await STORES[engine]?.sessionFile?.(id)) : {}),
       items: [...visible,
