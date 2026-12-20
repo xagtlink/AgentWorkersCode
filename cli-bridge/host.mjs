@@ -403,7 +403,8 @@ const friendlyCliError = (text) => {
 const executionToolHook = () => ({ command: [process.execPath, mcpFilesEntry(), '--bot-tool-hook'].map(quoteHookArg).join(' '),
   events: ['PreToolUse'], timeout: 300 });
 
-const executionPolicy = task => task?.botExecution === true || task?.workbenchPolicy === true;
+const executionPolicy = task => task?.botExecution === true || task?.workbenchPolicy === true
+  || (ENGINE === 'claude' && !!task?.botMcp);
 const botClaudePermissions = (task, files) => {
   if (task.accessMode === 'open') return ['--dangerously-skip-permissions'];
   if (!files.length) fail('BOT_APPROVAL_RUNTIME_UNAVAILABLE', 409);
@@ -427,7 +428,11 @@ const ENGINES = {
       // no skip flag, and the native AUQ card is ours so nothing is banned. It
       // only works with the files MCP. Without it, keep vendor permissions
       // enabled so a missing approval runtime cannot grant full access.
-      const mcp = filesMcpArgv(task);
+      // Claude does not supply Codex's threadId in MCP metadata. Pin the same
+      // UUID in the CLI and its private MCP config, including resumed turns.
+      const botSession = task?.botMcp ? sessionId || randomUUID() : undefined;
+      const mcp = filesMcpArgv(task, botSession);
+      if (botSession && !mcp.length) fail('BOT_MCP_UNAVAILABLE', 409);
       const needsPrompt = !executionPolicy(task) && approvalChannel('claude') === 'protocol';
       const protocol = needsPrompt && mcp.length > 0;
       const model = task?.model ?? (task?.workbenchProvider || (task?.sharedSession && sessionId) ? undefined : MODEL);
@@ -449,7 +454,7 @@ const ENGINES = {
           ]),
         ...(model ? ['--model', model] : []),
         ...(task?.effort ? ['--effort', task.effort] : []),
-        ...(sessionId ? ['--resume', sessionId] : []),
+        ...(sessionId ? ['--resume', sessionId] : botSession ? ['--session-id', botSession] : []),
         ...mcp,
       ];
     },
@@ -2123,7 +2128,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
   let prompt = t.botMcp && !t.nativeSessionId ? t.botMcp.instructions + '\n\n' + instruction : instruction;
   const executionApproval = executionPolicy(t) && ['codex', 'codex-desktop'].includes(ENGINE) && t.accessMode !== 'open';
   // External ChatGPT login exists only on app-server, including full-access turns.
-  const phoneBot = (t.botMcp && t.accessMode !== 'open') || executionApproval || !!route?.chatgpt;
+  const phoneBot = (ENGINE === 'codex' && t.botMcp && t.accessMode !== 'open') || executionApproval || !!route?.chatgpt;
   const cwd = spawnCwd(t);
   const images = ['codex', 'codex-desktop', 'claude', 'claude-desktop'].includes(ENGINE) && materials.length ? nativeImages(ENGINE, materials) : [];
   const claudeInput = isClaudeEngine && images.length > 0;
@@ -2157,7 +2162,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
         AGENT_LINK_APPROVAL_STORE_ID: ledger.storeId,
         AGENT_LINK_APPROVAL_SESSION_TITLE: sessionTitle,
       } : {}),
-      ...(t.botMcp ? { XAGT_BOT_TOKEN: t.botMcp.token, AGENT_LINK_BOT_GATEWAY: t.botMcp.origin } : {}),
+      ...(ENGINE === 'codex' && t.botMcp ? { XAGT_BOT_TOKEN: t.botMcp.token, AGENT_LINK_BOT_GATEWAY: t.botMcp.origin } : {}),
     },
     stdio: [phoneBot || claudeInput || engine.input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
@@ -3280,7 +3285,7 @@ const mcpFilesEntry = () => {
   } catch { return entry; }
 };
 
-const filesMcpArgv = (t) => {
+const filesMcpArgv = (t, botSession) => {
   if (!t?.taskId || t.phoneTools === false) return [];
   t.filesMcp = true;
   const env = {
@@ -3316,8 +3321,13 @@ const filesMcpArgv = (t) => {
     try {
       mkdirSync(MCP_DIR, { recursive: true });
       writeFileSync(cfg, JSON.stringify({
-        mcpServers: { files: { command: process.execPath, args: [mcpFilesEntry()], env } },
-      }));
+        mcpServers: {
+          files: { command: process.execPath, args: [mcpFilesEntry()], env },
+          ...(botSession ? { link_bot: { command: t.botMcp.node, args: [t.botMcp.script],
+            env: { XAGT_GATEWAY_URL: t.botMcp.origin, XAGT_BOT_TOKEN: t.botMcp.token,
+              XAGT_BOT_CLAUDE_SESSION_ID: botSession } } } : {}),
+        },
+      }), { mode: 0o600 });
     } catch { return []; }
     return ['--mcp-config', cfg];
   }
@@ -3708,6 +3718,10 @@ const botMcpArgv = (task) => {
 const launchRevision = (cc, desktop = ENGINE === 'claude-desktop' ? ccDesktopCatalog() : undefined) =>
   digest([PROJECT_ID, ENGINE, engineVersion, ...(cc?.current ? [cc.revision] : []), ...(desktop ? [desktop] : [])]);
 
+// Only adapters with a policy integration can enforce restricted child modes.
+const botController = ['codex', 'claude'].includes(ENGINE);
+const botExecutionModes = !engine || ENGINE === 'terminal' ? []
+  : filesMcpSupported ? ['workspace', 'phone', 'open'] : ['open'];
 const preflight = () => {
   const cc = ccCatalog(ENGINE);
   const desktop = ENGINE === 'claude-desktop' ? ccDesktopCatalog() : undefined;
@@ -3723,7 +3737,8 @@ const preflight = () => {
     workingCopyPolicy: 'COMMITTED_BASE_ONLY',
     executionModes: ['WORKSPACE_TASK'], policyPreset: null,
     models: modelCatalog(desktop),
-    ...(ENGINE === 'codex' ? { botMcp: true, botWorkspaceApproval: true } : {}),
+    ...(botController ? { botMcp: true, botWorkspaceApproval: true } : {}),
+    botExecutionModes, botSharedSessions: sharedSessionsSupported,
     botWorkspaces: projects().filter(inRegisteredProject),
     // Workspace dirs the create form offers for the session's cwd pick.
     workspaceRoot: PROJECT_DIR, isolatedPhoneWorkspace,
@@ -4971,14 +4986,15 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       }
     }
     const botMcp = body.botMcp;
-    if (botMcp !== undefined && (ENGINE !== 'codex' || sharedSession || body.adoptSessionId !== undefined
+    if (body.botExecution === true && !botExecutionModes.includes(body.accessMode ?? 'workspace')) fail('NATIVE_ACTION_UNSUPPORTED', 409);
+    if (botMcp !== undefined && (!botController || body.phoneTools === false || sharedSession || body.adoptSessionId !== undefined
         || !botMcp || typeof botMcp.instructions !== 'string' || Buffer.byteLength(botMcp.instructions) > 4096
         || typeof botMcp.node !== 'string' || !isAbsolute(botMcp.node) || !existsSync(botMcp.node)
         || typeof botMcp.script !== 'string' || !isAbsolute(botMcp.script) || !['xagt-collab-mcp.mjs', 'xagt-mcp.mjs'].includes(basename(botMcp.script)) || !existsSync(botMcp.script)
         || !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(botMcp.origin) || !/^xbot-[a-zA-Z0-9_-]{43}$/.test(botMcp.token))) {
       fail('BOT_MCP_UNAVAILABLE', 409);
     }
-    if (botMcp && body.accessMode !== 'open' && !existsSync(botHookPath(botMcp))) {
+    if (botMcp && ENGINE === 'codex' && body.accessMode !== 'open' && !existsSync(botHookPath(botMcp))) {
       fail('BOT_APPROVAL_RUNTIME_UNAVAILABLE', 409);
     }
     if (botMcp && body.cwd !== undefined && (!inRegisteredProject(body.cwd) || !projects().includes(body.cwd))) fail('BOT_TARGET_OUT_OF_SCOPE', 403);

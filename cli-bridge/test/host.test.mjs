@@ -2724,3 +2724,51 @@ for (const engine of ['claude', 'claude-desktop']) test(engine + ' manual compac
     assert.equal((await poll('d')).state, 'UNKNOWN');
   } finally { h.close(); }
 });
+
+test('Claude Bot binds its MCP to the launched session and keeps phone approvals', async () => {
+  const h = await serve();
+  try {
+    const spec = await h.call('/local/v1/task-preflights', {projectId:'workspace',engineId:'claude'});
+    assert.equal(spec.body.botMcp, true);
+    const script = join(h.project, 'xagt-collab-mcp.mjs');
+    writeFileSync(script, '');
+    const token = 'xbot-' + 'z'.repeat(43);
+    const botMcp = {node: process.execPath, script, origin:'http://127.0.0.1:1234', token, instructions:'Coordinate'};
+    const launched = await h.launch('Goal', {accessMode:'phone', botMcp});
+    assert.equal(launched.status, 200, launched.text);
+    await h.terminal(launched.body.taskId);
+    const argv = h.argvLines()[0];
+    const arg = key => argv[argv.indexOf(key)+1];
+    assert.match(arg('--session-id'), /^[a-f0-9-]{36}$/);
+    assert.match(arg('-p'), /Coordinate/);
+    assert.equal(arg('--permission-prompt-tool'), 'mcp__files__permission_prompt');
+    assert.ok(!argv.includes('--dangerously-skip-permissions'));
+    assert.ok(!argv.join(' ').includes(token));
+    const servers = JSON.parse(readFileSync(arg('--mcp-config'))).mcpServers;
+    assert.equal(servers.link_bot.env.XAGT_BOT_CLAUDE_SESSION_ID, arg('--session-id'));
+    assert.equal(servers.link_bot.env.XAGT_BOT_TOKEN, token);
+    assert.equal(servers.files.env.PAC_ACCESS_MODE, 'phone');
+    assert.ok(!servers.files.env.XAGT_BOT_TOKEN);
+  } finally { h.close(); }
+});
+
+test('Gemini Bot execution does not silently elevate restricted launches', async () => {
+  const h = await serve({}, null, 'gemini');
+  try {
+    const spec = await h.call('/local/v1/task-preflights', {projectId:'workspace',engineId:'gemini'});
+    assert.deepEqual(spec.body.botExecutionModes, ['open']);
+    assert.ok(!spec.body.botMcp);
+    const rejected = await h.launch('Goal', {accessMode:'workspace',botExecution:true});
+    assert.equal(rejected.status, 409);
+    assert.equal(h.argvLines().length, 0);
+    const sessionId = randomUUID();
+    h.setConf({sessionId, geminiReply:'Execution complete'});
+    const launch = await h.launch('Explicit open task', {accessMode:'open', botExecution:true});
+    assert.equal(launch.status, 200, launch.text);
+    await h.terminal(launch.body.taskId);
+    const receipt = await h.call('/local/v1/task-requests/' + launch.body.requestKey);
+    assert.equal(receipt.body.result.round.nativeSessionId, sessionId);
+    assert.equal(receipt.body.result.round.executionState, 'SUCCEEDED');
+    assert.equal(receipt.body.result.round.summary, 'Execution complete');
+  } finally { h.close(); }
+});

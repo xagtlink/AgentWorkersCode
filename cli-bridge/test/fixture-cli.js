@@ -196,6 +196,12 @@ const done = () => {
   emit({ type: 'result', subtype: 'success', is_error: false, session_id: sid, result: 'fixture done' });
   process.exit(0);
 };
+if (conf.geminiReply) {
+  emit({ type: 'init', session_id: sid });
+  emit({ type: 'message', role: 'assistant', content: conf.geminiReply, delta: false });
+  emit({ type: 'result', status: 'success' });
+  process.exit(0);
+}
 emit({ type: 'system', subtype: 'init', session_id: sid });
 if (conf.search) {
   console.error('[claude-code:unrecognized_model] private diagnostic');
