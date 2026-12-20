@@ -320,9 +320,10 @@ const growLive = (task, delta) => {
     ...(task.nativeTurnId ? { nativeTurnId: task.nativeTurnId } : {}),
   });
 };
-const sealLive = (task) => {
+const sealLive = (task, finalText) => {
   const m = task.publicMessages?.[task.publicMessages.length - 1];
   if (!m || m.role !== 'assistant' || m.textComplete !== false) return false;
+  if (typeof finalText === 'string' && finalText.trim()) m.text = finalText;
   m.textComplete = true; m.status = 'COMPLETED'; m.updatedAt = new Date().toISOString();
   return true;
 };
@@ -420,7 +421,7 @@ export default {
         return null;
       }
       if (row.type === 'result') {
-        const streamed = sealLive(task);
+        const streamed = sealLive(task, row.subtype === 'success' ? row.result : undefined);
         if (typeof row.session_id === 'string') task.nativeSessionId = row.session_id;
         if (typeof row.result === 'string' && row.result.trim()) task.output = row.result;
         if (row.subtype === 'queued') {

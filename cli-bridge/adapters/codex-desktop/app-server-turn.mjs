@@ -20,7 +20,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { sharedEnabled } from './shared/endpoint.mjs';
 import { interruptTurn } from './interrupt.mjs';
-import { receiptReader } from './receipt.mjs';
+import { answerStream, receiptReader } from './receipt.mjs';
 
 const args = process.argv.slice(2);
 const opt = { images: [], prompt: '', session: '', codex: '', cwd: '', model: '', effort: '', sandbox: '', approval: '', configJson: '' };
@@ -55,7 +55,9 @@ let active, shared, server, nativeTurnId, queuedId, submitting, readReceipt, sto
 // The persisted transcript can lag a live command. Retain identifiers only,
 // keyed by the native turn, even when the start event beats its RPC reply.
 const commands = new Map();
+let answer;
 function observeCommand({ method, params }) {
+  answer?.observe({method, params});
   if (!['item/started', 'item/completed'].includes(method) || params?.threadId !== sessionId ||
       !params?.turnId || params.item?.type !== 'commandExecution' || !params.item.id) return;
   if (!commands.has(params.turnId)) commands.set(params.turnId, new Set());
@@ -225,6 +227,7 @@ const run = async () => {
   }
 
   const clientId = randomUUID();
+  answer = answerStream(sessionId, text => emit({ type: 'delta', text }));
   readReceipt = receiptReader(call, sessionId, clientId);
   if (stopping) return;
   admission = 'UNCONFIRMED';
@@ -283,7 +286,6 @@ const run = async () => {
   // Poll shared store until the desktop picks up our queued message and runs
   // it: a turn appears whose userMessage carries our clientId.
   const deadline = Date.now() + QUEUE_TIMEOUT_MS;
-  const streamed = new Map(); // itemId -> chars emitted
   let lastAgent = '';
   let terminalAt = 0;
   while (Date.now() < deadline) {
@@ -296,17 +298,7 @@ const run = async () => {
       nativeTurnId = turn.id;
       stopRewakes();
       if (!turnSeen) { turnSeen = true; emit({ type: 'turn_started' }); }
-      for (const it of turn.items ?? []) {
-        if (it.type === 'agentMessage' && typeof it.text === 'string') {
-          const seen = streamed.get(it.id) ?? 0;
-          if (it.text.length > seen) {
-            const piece = it.text.slice(seen);
-            streamed.set(it.id, it.text.length);
-            lastAgent = it.text;
-            emit({ type: 'delta', text: piece });
-          }
-        }
-      }
+      lastAgent = answer.receipt(turn);
       // A separate app-server projects the desktop's still-open turn as
       // interrupted until it records completedAt. Do not invent a failure.
       if (turn.status === 'interrupted' && turn.completedAt == null && !turn.error) {

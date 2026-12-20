@@ -56,6 +56,10 @@ test('shared desktop admission and receipts', { skip: process.platform !== 'darw
       case 'turn/start':
         if (params.hold) { held = () => result({}); return; }
         clientId = params.clientUserMessageId;
+        if (clientId) {
+          event('item/started', {turnId:'reply', item:{type:'agentMessage', phase:'final_answer', id:'m'}});
+          event('item/agentMessage/delta', {turnId:'reply', itemId:'m', delta:'o'});
+        }
         return result({ turn: { id: 'reply' } });
       case 'thread/turns/list':
         return result({ data: [{ id: 'reply', status: 'completed', items: [
@@ -120,7 +124,9 @@ test('shared desktop admission and receipts', { skip: process.platform !== 'darw
     const { stdout } = await run(process.execPath, [wrapper, '--session', 'A', '--prompt', 'test',
       '--model', 'changed', '--effort', 'high', '--image', '/image.png', '--codex', '/missing'],
       { cwd: root, env: { HOME: root, CODEX_HOME: root }, timeout: 5000 });
-    assert.equal(JSON.parse(stdout.trim().split('\n').at(-1)).subtype, 'success');
+    const rows = stdout.trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(rows.at(-1).subtype, 'success');
+    assert.deepEqual(rows.filter(row => row.type === 'delta').map(row => row.text), ['o', 'k']);
     const writes = calls.filter(c => c.method === 'turn/start' && c.params.clientUserMessageId);
     assert.equal(writes.length, 1);
     const { model, effort, input } = writes[0].params;

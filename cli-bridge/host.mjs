@@ -2245,7 +2245,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
   child.on('error', (e) => { stderr += `${e.message ?? e}\n`; });
   child.stderr.on('data', (d) => { lastActivity = Date.now(); stderr += d; if (stderr.length > 8192) stderr = stderr.slice(-8192); });
   let buf = '';
-  child.stdout.on('data', (d) => {
+  child.stdout.setEncoding('utf8').on('data', (d) => {
     lastActivity = Date.now();
     if (!ownsTurn()) return;
     buf += d.toString();
@@ -2258,6 +2258,8 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
       const verdict = (executionApproval ? ENGINES.codex : engine).onEvent(row, t,
         (role, text, status) => addMessage(t, role, text, requestKey, status), SPAWN_CTX);
       if (t.desktopDelivery) {
+        // The desktop adapter owns its live row; wake incremental history reads too.
+        if (row.type === 'delta' && row.text) t.liveSeq = ++liveSeqCounter;
         if (row.type === 'interrupt_unconfirmed') t.reasonCode = 'NATIVE_TURN_UNCONFIRMED';
         if (row.type === 'queued' || row.type === 'turn_started') t.desktopDelivery = 'QUEUED';
         if (row.type === 'result' && row.subtype === 'success') t.desktopDelivery = 'QUEUED';
@@ -4416,7 +4418,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       if (cursor === undefined) { start += visible.length - count; visible.splice(0,visible.length-count); }
       else visible.length = count;
     }
-    const liveText = tail && (rich ? richText(tail.text) : tail.text.slice(0,4000));
+    const liveText = tail && (rich || mobileDesktop ? richText(tail.text) : tail.text.slice(0,4000));
     // File recency is only a fallback for silent gaps. An explicit
     // completion never overrides a running child or an unfinished tail.
     let live = liveTaskForSession(id) !== null || tail?.done === false;
