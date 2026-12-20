@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { receiptReader } from '../adapters/codex-desktop/receipt.mjs';
+import { receiptReader, keepWaitingForReceipt } from '../adapters/codex-desktop/receipt.mjs';
 
 function fixture() {
   const state = { now: 0, reads: [], compact: [], full: [] };
@@ -108,6 +108,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   } else if (method === 'thread/queue/list') {
     result.data = mode === 'busy' ? [{}] : [];
   } else if (method === 'thread/resume') {
+    if (mode === 'change') fs.writeFileSync('resume-config', JSON.stringify(params.config ?? null));
     if (mode === 'locked' || mode === 'mismatch') error = {code:-32600,message:'active writer'};
     result.thread = {id:params.threadId};
   } else if (method === 'thread/settings/update') {
@@ -128,11 +129,17 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
 `, { mode: 0o700 });
   const wrapper = fileURLToPath(new URL('../adapters/codex-desktop/app-server-turn.mjs', import.meta.url));
   const run = spawnSync(process.execPath, [wrapper, '--codex', codex, ...(scenario === 'fresh' ? ['--image','/fixture.png'] : ['--session', 'test']), '--prompt', 'fixture',
+    ...(scenario === 'change' ? ['--config-json', JSON.stringify({
+      hooks: {}, mcp_servers: { files: { command: '/fixture', env: { PAC_TASK_ID: 't1' } } },
+    })] : []),
     ...(scenario && scenario !== 'wrong' ? ['--model', 'model-one', '--effort', 'high'] : [])], {
     cwd: home, encoding: 'utf8', timeout: 7000,
     env: { PATH: home + ':' + dirname(process.execPath), HOME: home, SCENARIO: scenario, ERROR_CODE: String(errorCode) },
   });
   assert.equal(run.status, 0, run.stderr);
+  if (scenario === 'change') assert.deepEqual(JSON.parse(readFileSync(join(home, 'resume-config'), 'utf8')), {
+    mcp_servers: { files: { command: '/fixture', env: { PAC_TASK_ID: 't1' } } },
+  });
   return {
     calls: readFileSync(join(home, 'trace'), 'utf8').trim().split('\n'),
     events: run.stdout.trim().split('\n').map(line => JSON.parse(line)),
@@ -181,4 +188,19 @@ test('fresh desktop thread starts native first turn with image and effort before
   const { calls, events } = dispatch(t, 0, 'fresh');
   assert.deepEqual(calls, ['initialize', 'thread/start', 'turn/start', 'thread/turns/list', 'thread/turns/list']);
   assert.equal(events.at(-1).subtype, 'success');
+});
+
+test('receipt timeout extends for a running turn or our exact message behind an open turn', async () => {
+  const active = { status: 'inProgress' };
+  const projected = { status: 'interrupted', completedAt: null };
+  for (const turn of [active, projected]) {
+    assert.equal(await keepWaitingForReceipt(turn), true);
+    assert.equal(await keepWaitingForReceipt(null, async () => true, async () => ({data:[turn]})), true);
+  }
+  assert.equal(await keepWaitingForReceipt(null, async () => false, async () => ({data:[active]})), false);
+  for (const turn of [{status:'completed'}, {...projected, error:'failed'}, {...projected, completedAt:1}]) {
+    assert.equal(await keepWaitingForReceipt(turn), false);
+    assert.equal(await keepWaitingForReceipt(null, async () => true, async () => ({data:[turn]})), false);
+  }
+  assert.equal(await keepWaitingForReceipt(null, async () => true, async () => { throw Error(); }), false);
 });

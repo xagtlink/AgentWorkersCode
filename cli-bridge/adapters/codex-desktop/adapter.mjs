@@ -287,9 +287,9 @@ const hooksCfg = (inj) => ({
 
 // The `mcp_servers.files` stanza as structured config — same table the CLI
 // engine passes via `-c`, plus the per-tool approvals that keep headless
-// exec from auto-declining our card tools. Only thread/start accepts config:
-// a resumed thread was created without it, so queue/add on an adopted or
-// continued session gets neither the server nor the tool note.
+// exec from auto-declining our card tools.
+// Rebuild it from the current task on resume. Queue submissions cannot
+// change the active writer's configuration.
 const filesCfg = (task, files) => ({
   mcp_servers: { files: {
     command: files.node(),
@@ -374,14 +374,13 @@ export default {
         : takenOver ? agentMode() : 'workspace');
       const inj = sessionHook();
       const sandbox = mode === 'workspace' ? 'workspace-write' : 'danger-full-access';
-      // Fresh threads carry the files MCP in their start config; attached or
-      // continued threads keep whatever they were born with — never advertise
-      // tools that this turn cannot provide.
-      const files = !sessionId && task?.taskId && ctx?.files && task.phoneTools !== false
+      // A phone-created thread may be resumed under a new task ID.
+      const ownsFiles = !sessionId || task?.filesMcp === true || ctx?.files?.startedWithFiles?.(sessionId);
+      const files = ownsFiles && task?.taskId && ctx?.files && task.phoneTools !== false
         ? filesCfg(task, ctx.files) : null;
       if (files && task) task.filesMcp = true;
       const cfg = { ...(inj ? hooksCfg(inj) : {}), ...(files ?? {}) };
-      const prompt = files && task && !task.mcpToolsAnnounced
+      const prompt = files && !sessionId && task && !task.mcpToolsAnnounced
         ? (task.mcpToolsAnnounced = true, instruction + ctx.files.note())
         : instruction;
       return [

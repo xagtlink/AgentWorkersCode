@@ -1344,6 +1344,29 @@ test('codex-desktop bound session does not imply message delivery on writer conf
   } finally { h.close(); }
 });
 
+test('codex-desktop phone re-adoption binds files to the new task only', async () => {
+  const h = await serve({}, null, 'codex-desktop');
+  try {
+    const id = randomUUID(), dir = join(h.home, '.codex', 'sessions');
+    h.setConf({ sessionId: id });
+    const first = await h.launch('initial turn');
+    await h.terminal(first.body.taskId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `rollout-${id}.jsonl`), [
+      { type: 'session_meta', payload: { id, cwd: h.project, originator: 'agent-link' } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'initial turn' }] } },
+    ].map(row => JSON.stringify(row)).join('\n'));
+    const next = await h.launch('continue', { sharedSession: true, adoptSessionId: id });
+    assert.equal(next.status, 200, next.text);
+    assert.notEqual(next.body.taskId, first.body.taskId);
+    await h.terminal(next.body.taskId);
+    const argv = h.argvLines().at(-1);
+    assert.equal(argv[argv.indexOf('--session') + 1], id);
+    assert.equal(JSON.parse(argv[argv.indexOf('--config-json') + 1]).mcp_servers.files.env.PAC_TASK_ID, next.body.taskId);
+    assert.doesNotMatch(argv[argv.indexOf('--prompt') + 1], /Phone tools/);
+  } finally { h.close(); }
+});
+
 test('codex-desktop follow-up keeps its execution unknown when only queued', async () => {
   const h = await serve({}, null, 'codex-desktop');
   try {

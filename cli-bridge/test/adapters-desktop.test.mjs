@@ -192,7 +192,7 @@ const filesCtx = () => ({
   note: () => '\n\n[Phone tools] use files.ask_user for a phone card',
 });
 
-test('codex-desktop fresh thread injects files MCP; resumed thread does not', async () => {
+test('codex-desktop restores files MCP only for its own phone task', async () => {
   const ad = await loadAdapter('codex-desktop', fakeHome());
   const ctx = { projectDir: '/p', model: '', skip: '', files: filesCtx() };
   const task = { taskId: 't1' };
@@ -204,6 +204,13 @@ test('codex-desktop fresh thread injects files MCP; resumed thread does not', as
   assert.equal(cfg.mcp_servers.files.tools.ask_user.approval_mode, 'approve');
   assert.match(fresh[fresh.indexOf('--prompt') + 1], /files\.ask_user/);
   assert.equal(task.mcpToolsAnnounced, true);
+  const saved = JSON.parse(JSON.stringify(task));
+  const resumed = ad.spawn.argv('more', 'SID-9', saved, ctx);
+  assert.ok(resumed.includes('--config-json'));
+  assert.deepEqual(JSON.parse(resumed[resumed.indexOf('--config-json') + 1]).mcp_servers, cfg.mcp_servers);
+  assert.equal(resumed[resumed.indexOf('--prompt') + 1], 'more');
+  const disabled = ad.spawn.argv('more', 'SID-9', { ...saved, phoneTools: false }, ctx);
+  assert.ok(!disabled.includes('--config-json'));
   const cont = ad.spawn.argv('more', 'SID-9', { taskId: 't1' }, ctx);
   assert.ok(!cont.includes('--config-json'));
   assert.doesNotMatch(cont[cont.indexOf('--prompt') + 1], /files\.ask_user/);

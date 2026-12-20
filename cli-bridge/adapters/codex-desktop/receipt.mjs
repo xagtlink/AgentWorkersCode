@@ -91,3 +91,17 @@ export function answerStream(threadId, emit) {
   }
   return {observe, receipt};
 }
+
+// A private reader can see an open desktop turn as interrupted until
+// completedAt is written. This is evidence of activity, never of success.
+export function desktopTurnOpen(turn) {
+  return turn.status === 'inProgress' ||
+    (turn.status === 'interrupted' && turn.completedAt == null && !turn.error);
+}
+
+export async function keepWaitingForReceipt(turn, queued, readTurns) {
+  if (turn) return desktopTurnOpen(turn);
+  if (!await queued()) return false;
+  try { return (await readTurns()).data?.some(desktopTurnOpen) ?? false; }
+  catch { return false; }
+}

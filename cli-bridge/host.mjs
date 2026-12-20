@@ -1635,6 +1635,10 @@ const SPAWN_CTX = {
   },
   files: {
     dir: () => MCP_DIR,
+    // A phone follow-up may create a new task for the same native thread.
+    // Only inherit eligibility, never another task's credentials or ID.
+    startedWithFiles: (sessionId) => Object.values(ledger.tasks).some(t =>
+      t.nativeSessionId === sessionId && t.engineId === ENGINE && t.filesMcp === true && !t.adoption),
     entry: () => mcpFilesEntry(),
     node: () => process.execPath,
     env: (taskId) => {

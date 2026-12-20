@@ -20,7 +20,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { sharedEnabled } from './shared/endpoint.mjs';
 import { interruptTurn } from './interrupt.mjs';
-import { answerStream, receiptReader } from './receipt.mjs';
+import { answerStream, receiptReader, desktopTurnOpen, keepWaitingForReceipt } from './receipt.mjs';
 
 const args = process.argv.slice(2);
 const opt = { images: [], prompt: '', session: '', codex: '', cwd: '', model: '', effort: '', sandbox: '', approval: '', configJson: '' };
@@ -208,7 +208,13 @@ const run = async () => {
       if (shared && !['active', 'idle', 'notLoaded'].includes(current.status?.type)) throw new Error('SHARED_SESSION_BUSY');
       if (current.status?.type !== 'active' && queue.data.length === 0 && !queue.nextCursor) {
         try {
-          const resumed = (await call('thread/resume', { threadId: sessionId, excludeTurns: true })).thread;
+          // Restore only the task's files server, leaving the existing
+          // desktop thread's hooks and other settings untouched.
+          const files = cfg?.mcp_servers?.files;
+          const resumed = (await call('thread/resume', {
+            threadId: sessionId, excludeTurns: true,
+            ...(files ? { config: { mcp_servers: { files } } } : {}),
+          })).thread;
           if (resumed?.id !== sessionId || resumed.status?.type === 'active') {
             throw new Error('无法确认原会话已恢复，消息未发送。');
           }
@@ -275,7 +281,7 @@ const run = async () => {
       if (turnSeen || !await queueHasOurs()) return;
       try {
         const r = await call('thread/turns/list', { threadId: sessionId });
-        if (turnSeen || (r.data ?? []).some(t => t.status === 'inProgress' || (t.status === 'interrupted' && t.completedAt == null))) return;
+        if (turnSeen || (r.data ?? []).some(desktopTurnOpen)) return;
       } catch { return; }
       wake();
     })();
@@ -285,10 +291,11 @@ const run = async () => {
 
   // Poll shared store until the desktop picks up our queued message and runs
   // it: a turn appears whose userMessage carries our clientId.
-  const deadline = Date.now() + QUEUE_TIMEOUT_MS;
+  let deadline = Date.now() + QUEUE_TIMEOUT_MS;
+  const limit = Date.now() + 60 * 60 * 1000;
   let lastAgent = '';
   let terminalAt = 0;
-  while (Date.now() < deadline) {
+  while (true) {
     if (stopping) return;
     if (shared && !shared.connected()) done('queued', '共享服务连接中断，消息执行结果尚未确认。');
     let turn;
@@ -299,15 +306,8 @@ const run = async () => {
       stopRewakes();
       if (!turnSeen) { turnSeen = true; emit({ type: 'turn_started' }); }
       lastAgent = answer.receipt(turn);
-      // A separate app-server projects the desktop's still-open turn as
-      // interrupted until it records completedAt. Do not invent a failure.
-      if (turn.status === 'interrupted' && turn.completedAt == null && !turn.error) {
-        terminalAt = 0;
-        await new Promise(r => setTimeout(r, POLL_MS));
-        continue;
-      }
       if (turn.status === 'completed') done('success', lastAgent);
-      if (turn.status === 'failed' || turn.status === 'interrupted' || turn.status === 'cancelled') {
+      if (turn.status === 'failed' || (turn.status === 'interrupted' && !desktopTurnOpen(turn)) || turn.status === 'cancelled') {
         // May be transient — the app re-consumes an interrupted queue turn.
         // Give it a grace window before declaring the turn dead.
         if (!terminalAt) terminalAt = Date.now();
@@ -316,6 +316,13 @@ const run = async () => {
             ?? `桌面版回合${turn.status === 'failed' ? '失败' : '被中断'}`);
         }
       } else terminalAt = 0;
+    }
+    if (Date.now() >= deadline) {
+      const waiting = Date.now() < limit && await keepWaitingForReceipt(turn,
+        () => !directTurn && !turnSeen && queueHasOurs(),
+        () => call('thread/turns/list', { threadId: sessionId }));
+      if (!waiting) break;
+      deadline = Date.now() + QUEUE_TIMEOUT_MS;
     }
     await new Promise((r) => setTimeout(r, POLL_MS));
   }
