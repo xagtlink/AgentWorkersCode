@@ -44,3 +44,20 @@ test('a valid image past the session cache budget is still readable on demand', 
   assert.equal(first.sha256, createHash('sha256').update(images[2]).digest('hex'));
   assert.equal(desktopImage(readDesktopTranscript(file, dir, ref), ref, 1).index, 1);
 });
+
+test('Codex input image wrappers stay out of user text without changing image references', () => {
+  const message = content => ({type:'response_item', payload:{type:'message', role:'user', content}});
+  const text = text => ({type:'input_text', text});
+  const wrap = i => [text('<image name=[Image #' + i + '] path="/Agent Link/materials/photo.png">'),
+    {type:'input_image', image_url:uri(header)}, text('</image>')];
+  const pictures = [1,2,3,4].flatMap(wrap);
+  const timeline = projectDesktopTranscript(encode([
+    message([text('正文'), ...pictures]), message(wrap(1)), message([text('示例'), wrap(1)[0], text('</image>')]),
+  ]), '/project');
+  assert.equal(timeline.rows[0].text, '正文');
+  assert.equal(timeline.rows[0].userImages.length, 4);
+  assert.equal(new Set(timeline.rows[0].userImages).size, 4);
+  assert.equal(timeline.rows[1].text, '');
+  assert.equal(timeline.rows[1].userImages.length, 1);
+  assert.match(timeline.rows[2].text, /<image name=/);
+});

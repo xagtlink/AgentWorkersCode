@@ -150,7 +150,21 @@ export function projectDesktopTranscript(raw, cwd, requestedImage) {
     if (row.type === 'turn_context' && p.turn_id === turn && typeof p.cwd === 'string' && isAbsolute(p.cwd)) turnCwd = p.cwd;
     if (row.type === 'response_item' && p.type === 'message' && ['user', 'assistant'].includes(p.role)) {
       const content = Array.isArray(p.content) ? p.content : [];
-      const text = content.flatMap(c => typeof c?.text === 'string' ? [c.text] : []).join('\n');
+      // Codex wraps native pictures in two input_text parts. Keep the original
+      // content indices for image references, but omit the transport markup.
+      const parts = [];
+      for (let i = 0; i < content.length; i++) {
+        const c = content[i];
+        if (p.role === 'user' && c?.type === 'input_text' &&
+            /^<image name=\[Image #\d+\] path="[^"\r\n]+">$/.test(c.text) &&
+            content[i + 1]?.type === 'input_image' && content[i + 2]?.type === 'input_text' &&
+            content[i + 2].text === '</image>') {
+          i += 2;
+          continue;
+        }
+        if (typeof c?.text === 'string') parts.push(c.text);
+      }
+      const text = parts.join('\n');
       const clean = text.trim();
       if (clean.startsWith('<') || (p.role === 'user' && clean.startsWith('# AGENTS.md'))) continue;
       const userImages = [];
