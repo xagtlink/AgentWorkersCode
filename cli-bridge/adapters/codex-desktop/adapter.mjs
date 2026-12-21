@@ -406,13 +406,10 @@ export default {
       }
       // The side-question collector treats assistant messages as answers.
       // Queue acknowledgements belong only in the main task timeline.
-      if (task.sideQuestion && (row.type === 'queued' || row.type === 'turn_started')) return null;
+      // A start event is activity, never answer text.
+      if (row.type === 'turn_started' || (task.sideQuestion && row.type === 'queued')) return null;
       if (row.type === 'queued') {
         addMessage('assistant', '已排入 Codex 桌面会话队列…');
-        return null;
-      }
-      if (row.type === 'turn_started') {
-        addMessage('assistant', '桌面已开始执行，正在生成回答…');
         return null;
       }
       if (row.type === 'delta' && typeof row.text === 'string' && row.text) {

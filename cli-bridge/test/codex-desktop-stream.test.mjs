@@ -2,6 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { answerStream } from '../adapters/codex-desktop/receipt.mjs';
 
+import desktop from '../adapters/codex-desktop/adapter.mjs';
+
+test('turn start emits no answer and queue acknowledgement stays on the main task', () => {
+  const messages = [];
+  const emit = (...args) => messages.push(args);
+  for (const sideQuestion of [true, false]) {
+    for (const type of ['turn_started', 'queued']) {
+      assert.equal(desktop.spawn.onEvent({type}, {sideQuestion}, emit), null);
+    }
+  }
+  assert.deepEqual(messages, [['assistant', '已排入 Codex 桌面会话队列…']]);
+});
+
 function setup() {
   const parts = [];
   const stream = answerStream('thread', s => parts.push(s));
