@@ -92,8 +92,9 @@ async function serve(env = {}, executableOverride = null, engine = 'claude', ini
     .catch((e) => { child.kill('SIGKILL'); throw new Error(`bridge did not start: ${stderr}\n${e}`); });
   const h = {
     port, state, project, home, argvLog, call, get child() { return child; }, setDesktopAppRunning,
-    restart: async () => {
+    restart: async (beforeRestart) => {
       await new Promise(resolve => { child.once('exit', resolve); child.kill('SIGTERM'); });
+      beforeRestart?.();
       child = start();
       child.stderr.on('data', d => { stderr += d; });
       await wait(async () => (await call('/local/v1/identity')).status === 200);
@@ -2791,3 +2792,54 @@ for (const engine of ['codex','claude']) {
     } finally { h.close(); }
   });
 }
+
+test('private session inherits launch mode, preserves changed mode and seals only new files', async () => {
+  const h = await serve({}, null, 'claude', null, ['--phone-default', '1']);
+  try {
+    const sessionId = randomUUID(), hold = join(h.state, 'hold');
+    h.setConf({sessionId});
+    const first = await h.launch('initial', {accessMode:'open'});
+    await h.terminal(first.body.taskId);
+    const cwd = (await h.facts(first.body.taskId)).cwd;
+    writeClaudeSession(h.home, sessionId, cwd);
+    writeFileSync(join(cwd, 'hello.py'), 'first');
+    writeFileSync(hold, '1');
+    h.setConf({sessionId, hold});
+    const resume = () => h.launch('continue', {sharedSession:true, adoptSessionId:sessionId});
+    const next = await resume();
+    assert.equal(next.status, 200, next.text);
+    const id = next.body.taskId;
+    await wait(async () => h.argvLines().length >= 2);
+    assert.equal((await h.facts(id)).accessMode, 'open');
+    writeFileSync(join(cwd, 'hello.js'), 'second');
+    rmSync(hold);
+    await h.terminal(id);
+    const files = await h.call('/local/v1/tasks/' + id + '/artifacts');
+    assert.deepEqual(files.body.items.map(x => x.path), ['hello.js']);
+    // Recreate the pre-fix ledger after a restart. A different file in
+    // the same time window must not be attributed to this reply.
+    await h.restart(() => {
+      const file = join(h.state, 'ledger.json');
+      const ledger = JSON.parse(readFileSync(file));
+      const old = ledger.tasks[id];
+      delete ledger.sessionModes[sessionId];
+      delete old.privateWorkspace;
+      delete old.accessMode;
+      delete old.artifactManifest;
+      old.baseline = [];
+      old.publicMessages.push({nativeTurnId:old.nativeTurnId, role:'tool', toolName:'Write',
+        toolStatus:'COMPLETED', text:'Write ' + join(cwd, 'hello.js')});
+      writeFileSync(file, JSON.stringify(ledger));
+    });
+    assert.equal((await h.facts(id)).accessMode, 'open');
+    const recovered = await h.call('/local/v1/tasks/' + id + '/artifacts');
+    assert.deepEqual(recovered.body.items.map(x => x.path), ['hello.js']);
+    const mode = await h.call('/local/v1/tasks/' + id + '/commands',
+      {requestKey:'change-mode', intent:'ACCESS_MODE', accessMode:'phone'});
+    assert.equal(mode.body.state, 'APPLIED');
+    const last = await resume();
+    assert.equal(last.status, 200, last.text);
+    await h.terminal(last.body.taskId);
+    assert.equal((await h.facts(last.body.taskId)).accessMode, 'phone');
+  } finally { h.close(); }
+});

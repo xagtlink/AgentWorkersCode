@@ -2149,7 +2149,27 @@ const routeFor = t => {
   }
   return route;
 };
+// A fresh launch gets its session ID only after the CLI starts. Older ledgers
+// therefore have the original choice on the task but no sessionModes entry.
+function sessionMode(id) {
+  if (!id) return undefined;
+  if (Object.hasOwn(ledger.sessionModes, id)) return ledger.sessionModes[id];
+  return Object.values(ledger.tasks).find(t => t.engineId === ENGINE &&
+    t.nativeSessionId === id && !t.adoption && !t.botMcp && !executionPolicy(t) && t.accessMode)?.accessMode;
+}
+function resumesPrivateDirectory(t) {
+  if (!isolatedPhoneWorkspace || !t.nativeSessionId || t.adoption?.from !== ENGINE ||
+      t.adoption.sessionId !== t.nativeSessionId || !t.pinnedCwd) return false;
+  return Object.values(ledger.tasks).some(original => original.engineId === ENGINE &&
+    original.nativeSessionId === t.nativeSessionId && original.privateWorkspace &&
+    original.pinnedCwd === t.pinnedCwd && original.pinnedCwd === join(realpathSync(PROJECT_DIR), original.taskId));
+}
+
 const dispatch = (t, instruction, requestKey, displayText, materials = [], route = null) => {
+  if (t.nativeSessionId && !executionPolicy(t) && !t.botMcp) {
+    t.accessMode = sessionMode(t.nativeSessionId) ?? t.accessMode;
+    if (!t.privateWorkspace && resumesPrivateDirectory(t)) t.privateWorkspace = true;
+  }
   // Capture changes during this execution. Keep the prior sealed files
   // readable while a follow-up is running.
   if (!t.cwd || t.cwd === PROJECT_DIR || t.privateWorkspace) {
@@ -2698,7 +2718,7 @@ const facts = (t) => ({
   // Effective 授权模式 for the info sheet: the launch pick when set, else the
   // same derivation the spawn applies (hooks are healed on before exec, so
   // the spawned posture is phone unless SKIP pins otherwise).
-  ...(!engine?.nativeTransport ? { accessMode: t.accessMode ?? (SKIP === 'on' ? 'open' : SKIP === 'off' ? 'workspace' : 'phone') } : {}),
+  ...(!engine?.nativeTransport ? { accessMode: (executionPolicy(t) || t.botMcp ? undefined : sessionMode(t.nativeSessionId)) ?? t.accessMode ?? (SKIP === 'on' ? 'open' : SKIP === 'off' ? 'workspace' : 'phone') } : {}),
   ...(t.effort ? { effort: t.effort } : {}),
 });
 
@@ -3650,11 +3670,22 @@ const sealTurnFiles = (t) => {
 
 const sealArtifacts = (t, closedTurn = false) => {
   if (!closedTurn && t.artifactManifest) return t.artifactManifest;
-  if (!t.quiescent || live.has(t.taskId) || (!t.privateWorkspace && t.cwd && t.cwd !== PROJECT_DIR)) {
+  // Legacy resumed tasks missed the baseline. Recover only this turn's
+  // writes from the original pinned private directory, never project history.
+  const recover = !closedTurn && !t.privateWorkspace && t.state === 'SUCCEEDED' && resumesPrivateDirectory(t);
+  if (!t.quiescent || live.has(t.taskId) || (!recover && !t.privateWorkspace && t.cwd && t.cwd !== PROJECT_DIR)) {
     return { items: [], reasonCode: 'STOP_TO_SEAL_RESULTS' };
   }
   const root = realpathSync(spawnCwd(t));
   const current = inventory(root);
+  if (recover) {
+    const writes = new Set(t.publicMessages.filter(m => m.role === 'tool' && m.toolName === 'Write' &&
+      m.toolStatus === 'COMPLETED' && t.nativeTurnId && m.nativeTurnId === t.nativeTurnId).map(m => m.text));
+    for (const [path, file] of current) {
+      if (!(file.m >= Date.parse(t.createdAt) && file.m <= Date.parse(t.updatedAt) &&
+            writes.has('Write ' + join(root, path)))) current.delete(path);
+    }
+  }
   const before = new Map((t.baseline ?? []).map((r) => [r.p, r]));
   const names = new Map();
   for (const [rel, cur] of current) {
@@ -3682,6 +3713,7 @@ const sealArtifacts = (t, closedTurn = false) => {
       if (chunked ? chunkedTotal + s.size > 20971520 : total + s.size > 4194304) { row.status = 'WITHHELD_SIZE'; continue; }
       const bytes = readFileSync(candidate);
       const after = lstatSync(candidate);
+      if (recover && s.mtimeMs !== current.get(rel)?.m) { row.status = 'WITHHELD_CHANGED'; continue; }
       if (after.mtimeMs !== s.mtimeMs || after.size !== s.size || after.ino !== s.ino) { row.status = 'WITHHELD_CHANGED'; continue; }
       // Secret scan stays bounded for chunked bodies: the first 512KB window
       // carries headers/config where leaks live — no 20MB utf8 decode.
@@ -5122,6 +5154,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         mats.push(u);
       }
     }
+    const mode = (resumeId && !body.workbenchPolicy && !botMcp ? sessionMode(resumeId) : undefined) ?? body.accessMode;
     const t = {
       taskId: 'native-' + randomUUID(), requestKey: body.requestKey,
       projectId: PROJECT_ID, engineId: ENGINE,
@@ -5152,12 +5185,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       ...(body.workbenchProvider ? {workbenchProvider:body.workbenchProvider} : {}),
       ...(chosenModel !== undefined ? { model: chosenModel } : {}),
       ...(chosenEffort !== undefined ? { effort: chosenEffort } : {}),
-      // Posture is a session-level pick: an explicit launch choice wins and is
-      // remembered; a bare follow-up inherits the session's last pick so it
-      // doesn't silently fall back to phone-carding.
-      ...(body.accessMode !== undefined ? { accessMode: body.accessMode }
-        : adoptId && ledger.sessionModes[adoptId]
-          ? { accessMode: ledger.sessionModes[adoptId] } : {}),
+      ...(mode ? { accessMode: mode } : {}),
       ...(body.phoneTools === false ? { phoneTools: false } : {}),
       ...(botMcp ? { botMcp } : {}),
       ...(body.botExecution === true ? { botExecution: true } : {}), ...(body.workbenchPolicy === true ? { workbenchPolicy:true } : {}),
@@ -5172,7 +5200,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     t.pinnedCwd = realpathSync(spawnCwd(t));
     if(body.workbenchProvider)route=routeFor(body);
     ledger.tasks[t.taskId] = t;
-    if (adoptId && body.accessMode) ledger.sessionModes[adoptId] = body.accessMode;
+    if (resumeId && mode && !executionPolicy(t) && !botMcp) ledger.sessionModes[resumeId] = mode;
     ledger.requests[body.requestKey] = {
       requestKey: body.requestKey, taskId: t.taskId, operation: 'LAUNCH',
       state: 'ACCEPTED', result: { taskId: t.taskId, engineId: ENGINE, engineVersion, state: 'ACCEPTED' },
@@ -5594,7 +5622,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       }
       // Recheck the gateway's turn pins at the point of effect. A resume can
       // rotate the turn between its initial read and delivery of this command.
-      if (intent === 'STOP' && ('generation' in body || 'targetCommandId' in body || 'nativeTurnId' in body || 'nativeSessionId' in body)
+      if ((intent === 'STOP' || intent === 'ACCESS_MODE') && ('generation' in body || 'targetCommandId' in body || 'nativeTurnId' in body || 'nativeSessionId' in body)
           && (body.generation !== t.generation || body.targetCommandId !== t.currentCommandId
               || (body.nativeTurnId ?? null) !== (t.nativeTurnId ?? null)
               || (body.nativeSessionId ?? null) !== (t.nativeSessionId ?? null))) fail('NATIVE_TARGET_CHANGED', 409);
