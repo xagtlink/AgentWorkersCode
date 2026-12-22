@@ -4655,8 +4655,14 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       // sheet without guessing which task owns the session. Store-based
       // engines need it too: without taskId the phone can't bind the session
       // to a task ref, so staged deliverables and input cards never surface.
-      const own = new Map(Object.values(ledger.tasks)
-        .filter(t => t.nativeSessionId).map(t => [t.nativeSessionId, t.taskId]));
+      const own = new Map(), created = new Map();
+      for (const task of Object.values(ledger.tasks)) {
+        const id = task.nativeSessionId;
+        if (!id) continue;
+        own.set(id, task.taskId);
+        // A continuation binds a new task but must not replace the origin.
+        if (id !== task.adoption?.sessionId && !created.has(id)) created.set(id, task.taskId);
+      }
       // The current task is a binding for files and input cards. A resume
       // points at an existing session and cannot change where it was created.
       const { phoneIds, desktopPhoneIds } = origins;
@@ -4748,6 +4754,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         const managed = item.taskId && ledger.tasks[item.taskId];
         const pin = query.get('providerBindings')==='1' && shared && managed?.workbenchProvider;
         return { ...item, ...historyModelFacts(engine, item.id, file, true),
+          ...(shared && item.source === 'phone' && created.has(item.id) ? {originTaskId:created.get(item.id)} : {}),
           ...(managed?.additionalWorkspaces ? {additionalWorkspaces:managed.additionalWorkspaces} : {}),
           ...(pin ? {providerBinding:{ref:pin.ref,revision:pin.revision,model:managed.model,effort:managed.effort}} : {}),
           ...(managed ? { runState: workbenchRequests(managed, true).length ? 'WAITING_INPUT' : managed.state } : {}) };

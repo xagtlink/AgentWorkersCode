@@ -725,6 +725,7 @@ test('shared Claude history and continuation use the registered workspace and or
     assert.equal(args[args.indexOf('--resume') + 1], inside);
     const sharedAfter = await h.call('/local/v1/history?' + query);
     assert.equal(sharedAfter.body.items[0].source, 'cli');
+    assert.equal(sharedAfter.body.items[0].originTaskId, undefined);
     assert.equal(sharedAfter.body.items[0].taskId, continuation.body.taskId);
     assert.ok((await h.call('/local/v1/history?engine=claude')).body.items.some(row => row.id === inside));
 
@@ -1390,6 +1391,10 @@ test('codex-desktop phone re-adoption binds files to the new task only', async (
     assert.equal(next.status, 200, next.text);
     assert.notEqual(next.body.taskId, first.body.taskId);
     await h.terminal(next.body.taskId);
+    const page = await h.call('/local/v1/history?engine=codex-desktop&projectId=workspace');
+    const session = page.body.items.find(row => row.id === id);
+    assert.equal(session.originTaskId, first.body.taskId);
+    assert.equal(session.taskId, next.body.taskId);
     const argv = h.argvLines().at(-1);
     assert.equal(argv[argv.indexOf('--session') + 1], id);
     assert.equal(JSON.parse(argv[argv.indexOf('--config-json') + 1]).mcp_servers.files.env.PAC_TASK_ID, next.body.taskId);
