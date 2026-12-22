@@ -60,7 +60,7 @@ export async function handshake() {
     }
   }
 }
-export async function* attach(sessionId, { turnId, signal, timeout = 60000 } = {}) {
+export async function* attach(sessionId, { turnId, signal, timeout = 60000, clientInstanceId = randomUUID() } = {}) {
   if (!validId(sessionId)) throw new Error('Invalid Grok session');
   const client = connect();
   try {
@@ -68,7 +68,7 @@ export async function* attach(sessionId, { turnId, signal, timeout = 60000 } = {
       'content-type': 'application/connect+json', 'connect-protocol-version': '1' }, { signal });
     stream.setTimeout(timeout, () => stream.destroy(new Error('Grok Build event stream timeout')));
     const payload = Buffer.from(JSON.stringify({ sessionId, ...(turnId ? { turnId } : {}),
-      clientInstanceId: randomUUID(), includeSavedConversationState: true }));
+      clientInstanceId, includeSavedConversationState: true }));
     const header = Buffer.alloc(5); header.writeUInt32BE(payload.length, 1);
     stream.end(Buffer.concat([header, payload]));
     let pending = Buffer.alloc(0);
@@ -153,7 +153,40 @@ export function blobReader(sessionId) {
     return ids.map(id => { if (!cache.has(id)) throw new Error('Grok Build transcript blob missing'); return cache.get(id); });
   };
 }
-export async function decodeTurns(state, getBlobs, targetTurnId) {
+// AgentHost v1 ToolCall.shell_tool_call. Only expose command and public
+// result fields. In particular, never follow output_location paths.
+function shellStep(raw) {
+  if (!Buffer.isBuffer(raw)) return;
+  try {
+    const tool = fields(raw);
+    const shell = fields(one(tool, 1));
+    const args = fields(one(shell, 1) ?? Buffer.alloc(0));
+    const result = fields(one(shell, 2) ?? Buffer.alloc(0));
+    const kind = [1, 2, 3, 4, 5, 7].find(k => result.has(k));
+    const detail = fields(one(result, kind) ?? Buffer.alloc(0));
+    const command = string(one(args, 1)) || string(one(detail, 1));
+    const id = string(one(tool, 57)) || string(one(args, 4));
+    const blocked = kind === 7 && string(one(detail, 3)) === 'Command blocked by permissions configuration';
+    if (!command || !id) return { blocked };
+    const call = { id, command: command.slice(0, 8192), blocked };
+    if (!kind) return call;
+    let output;
+    if (kind <= 2) {
+      const text = n => string(one(detail, n));
+      const combined = text(kind === 1 ? 10 : 9) || [text(5), text(6)].filter(Boolean).join('\n')
+        || [text(kind === 1 ? 15 : 13), text(kind === 1 ? 16 : 14)].filter(Boolean).join('\n…\n');
+      const code = one(detail, 3);
+      const status = text(4) ? 'signal ' + text(4) : typeof code === 'bigint' ? 'exit ' + BigInt.asIntN(32, code)
+        : kind === 1 ? 'exit 0' : 'failed';
+      output = [combined.trimEnd(), status].filter(Boolean).join('\n');
+    } else {
+      const label = { 3: 'timeout', 4: 'rejected', 5: 'spawn error', 7: 'permission denied' }[kind];
+      output = [label, string(one(detail, 3))].filter(Boolean).join(': ');
+    }
+    return { ...call, failed: kind !== 1, output: output.length > 4000 ? '…\n' + output.slice(-3998) : output };
+  } catch { return; } // Unknown variants must not break history.
+}
+export async function decodeTurns(state, getBlobs, targetTurnId, includeShell = false) {
   const refs = state.turns ?? [];
   const result = [];
   const turns = await getBlobs(refs);
@@ -171,7 +204,10 @@ export async function decodeTurns(state, getBlobs, targetTurnId) {
     if (!userText && external) userText = string((await getBlobs([external]))[0]);
     if (userText) result.push({ role: 'user', text: userText, at: date(one(user, 25)), turnId });
     for (const step of steps) {
-      const assistant = one(fields(step), 1);
+      const entry = fields(step);
+      const shell = includeShell && shellStep(one(entry, 2));
+      if (shell) result.push({ role: 'tool', shell, turnId });
+      const assistant = one(entry, 1);
       if (!Buffer.isBuffer(assistant)) continue;
       const message = fields(assistant), text = string(one(message, 1));
       if (text) result.push({ role: 'assistant', text, at: date(one(message, 2)), turnId });

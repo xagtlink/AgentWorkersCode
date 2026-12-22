@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http2 from 'node:http2';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -33,12 +33,19 @@ const frame = value => {
   header.writeUInt32BE(bytes.length, 1);
   return Buffer.concat([header, bytes]);
 };
-async function fixture() {
+async function fixture({ desktop = false, accept = true } = {}) {
   // A short socket path also works on macOS (104-byte sockaddr_un limit).
   const home = mkdtempSync(join('/tmp', 'grok-fixture-'));
   const workspace = join(home, 'workspace'), foreign = join(home, 'host-work');
   const daemonDir = join(home, '.grok', 'agent-host-daemon');
   mkdirSync(daemonDir, { recursive: true }); mkdirSync(workspace); mkdirSync(foreign);
+  const clientInstanceId = randomUUID();
+  if (desktop) {
+    const profile = join(home, 'Library/Application Support/Cursor/molten');
+    mkdirSync(profile, { recursive: true });
+    writeFileSync(join(profile, 'client-instance-id'), clientInstanceId);
+    writeFileSync(join(profile, 'run-modes.json'), JSON.stringify({ mode: 'smart_auto_with_sandbox', commandDenylist: [] }));
+  }
   const sessions = new Map(), blobs = new Map(), calls = [];
   let incompatible = false;
   const blob = bytes => {
@@ -47,7 +54,19 @@ async function fixture() {
   const append = (session, prompt, answer, turnId = randomUUID()) => {
     const user = blob(field(1, prompt));
     const assistant = blob(field(1, field(1, answer)));
-    const turn = blob(field(1, Buffer.concat([field(1, user), field(2, assistant), field(3, turnId)])));
+    const steps = prompt === 'blocked fixture'
+      ? [field(2, blob(field(2, field(1, field(2, field(7, field(3, 'Command blocked by permissions configuration')))))))]
+      : [];
+    if (prompt === 'trace fixture') {
+      const args = Buffer.concat([field(1, 'python3 hello.py'), field(4, 'shell-1')]);
+      const detail = Buffer.concat([field(5, 'Hello!'), field(6, 'warning'), field(10, 'warning\nHello!\n')]);
+      const step = field(2, field(1, Buffer.concat([field(1, args), field(2, field(1, detail))])));
+      steps.push(field(2, blob(field(1, field(1, 'before')))), field(2, blob(step)));
+      const errorArgs = Buffer.concat([field(1, 'false'), field(4, 'shell-2')]);
+      const failure = Buffer.concat([Buffer.from([24, 1]), field(6, 'failed')]);
+      steps.push(field(2, blob(field(2, field(1, Buffer.concat([field(1, errorArgs), field(2, field(2, failure))]))))));
+    }
+    const turn = blob(field(1, Buffer.concat([field(1, user), ...steps, field(2, assistant), field(3, turnId)])));
     session.turns.push(turn.toString('base64'));
     session.outcome = 'AGENT_HOST_TURN_OUTCOME_COMPLETED';
     session.turnId = turnId;
@@ -72,7 +91,8 @@ async function fixture() {
     const session = sessions.get(body.sessionId);
     const reply = value => { stream.respond({ ':status': value.code ? 400 : 200, 'content-type': 'application/json' }); stream.end(JSON.stringify(value)); };
     switch (method) {
-      case 'GetDaemonInfo': return reply({ apiSchemaRevision: incompatible ? '2' : '1', daemonVersion: 'fixture' });
+      case 'PushAgentHostSessionPermissions': return reply({ accepted: accept && body.clientInstanceId === clientInstanceId });
+      case 'GetDaemonInfo': return reply({ clientType: 'glass', capabilities: ['agent_host_sandbox_helper.v1'], apiSchemaRevision: incompatible ? '2' : '1', daemonVersion: 'fixture' });
       case 'ListModels': return reply({ models: [{ modelId: 'default', displayName: 'Auto' }, { modelId: 'grok-4.7', displayName: 'Grok 4.7' }, { modelId: 'grok-4.6', displayName: 'Grok 4.6' }] });
       case 'ListSessions': return reply({ sessions: [...sessions.values()].filter(row => !row.isArchived).map(row => ({
         sessionId: row.sessionId, title: row.title, updatedAt: row.updatedAt, workspace: { workspacePaths: [row.cwd] },
@@ -98,10 +118,56 @@ async function fixture() {
         if (body.text === 'fail turn') session.outcome = 'AGENT_HOST_TURN_OUTCOME_FAILED';
         return reply({ turnId: id });
       }
+      case 'RespondToInteraction': {
+        await delay(80);
+        if (session.unavailable) return reply({ code: 'unavailable' });
+        if (session.resolved) return reply({ status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ALREADY_RESOLVED' });
+        session.resolveApproval();
+        return reply({ status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED' });
+      }
       case 'GetSessionBlobs': return reply({ blobs: body.blobIds.filter(id => blobs.has(id)).map(id => ({ blobId: id, data: blobs.get(id).toString('base64') })) });
       case 'AttachSession': {
         stream.respond({ ':status': 200, 'content-type': 'application/connect+json' });
-        stream.write(frame({ eventId: '1', conversationState: { turns: session?.turns ?? [], ...session?.summaryState } }));
+        if (body.turnId && session.title.startsWith('approval fixture')) {
+          const { turnId } = body;
+          const shell = { command: session.title.endsWith('long') ? 'x'.repeat(513) : 'printf hello',
+            workingDirectory: session.cwd, isSandboxEnabled: false };
+          const operation = { type: 'AGENT_HOST_APPROVAL_OPERATION_TYPE_SHELL', shell };
+          const request = { turnId, interactionId: turnId + ':host:1', execApproval: { operation } };
+          if (session.title.includes('question')) {
+            delete request.execApproval;
+            const questions = [{ id: 'plan', prompt: '请选择方案',
+              options: ['一', '二', '三'].map((n, i) => ({ id: 'plan-' + i, label: '方案' + n })) }];
+            request.interactionQuery = { askQuestionInteractionQuery: { args: { questions } } };
+            if (session.title.endsWith('group')) {
+              request.interactionQuery.id = 9;
+              questions[0].allowMultiple = true;
+              questions.push({ id: 'why', prompt: '理由' });
+            }
+          }
+          stream.write(frame({ turnAwaitingInput: { ...request, turnId: 'other', interactionId: 'wrong' } }));
+          stream.write(frame({ turnAwaitingInput: { turnId, interactionId: 'other', interactionQuery: {} } }));
+          stream.write(frame({ turnAwaitingInput: request }));
+          stream.write(frame({ turnAwaitingInput: request }));
+          session.resolveApproval = () => {
+            stream.write(frame({ interactionResolved: { turnId, interactionId: request.interactionId } }));
+            stream.write(frame({ turnAwaitingInput: request }));
+            stream.write(frame({ turnSettled: { turnId, outcome: session.outcome } }));
+          };
+          session.supersede = () => stream.write(frame({ turnInteractionsSuperseded: { turnId } }));
+          return;
+        }
+        if (body.turnId && session.title === 'trace fixture') {
+          const start = { callId: 'shell-1', toolCall: { shellToolCall: { args: { command: 'python3 hello.py' } } } };
+          stream.write(frame({ interactionUpdate: { toolCallStarted: start } }));
+          await delay(550);
+          session.finished = true;
+          stream.write(frame({ conversationState: { turns: session.turns } }));
+        }
+        const lagging = session?.title.startsWith('approval fixture') && !session.readOnce;
+        if (lagging) session.readOnce = true;
+        const pending = !body.turnId && (lagging || session?.title === 'trace fixture' && !session.finished);
+        stream.write(frame({ eventId: '1', conversationState: { turns: pending ? [] : session?.turns ?? [], ...session?.summaryState } }));
         if (session?.changeRevision) session.revision = (session.revision ?? 0) + 1;
         if (body.turnId) {
           if (session.disconnectOnce || session.foreignOnly) {
@@ -133,7 +199,7 @@ async function fixture() {
   const launch = async (instruction, extra = {}) => call('/tasks', { requestKey: key(), projectId: 'workspace', engineId: 'grok', instruction, ...extra });
   const facts = async id => (await call(`/tasks/${id}`)).body;
   const terminal = id => wait(async () => { const value = await facts(id); return ['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(value.state) ? value : null; });
-  return { call, launch, facts, terminal, calls, sessions, foreign, workspace,
+  return { call, launch, facts, terminal, clientInstanceId, calls, sessions, foreign, workspace,
     incompatible: () => { incompatible = true; },
     close: async () => {
       child.kill(); await new Promise(resolve => child.once('exit', resolve));
@@ -177,7 +243,7 @@ test('Grok native host listing, history, adoption and model switching share the 
 });
 
 test('Grok native creation, detached side question and handoff keep independent session identities', async () => {
-  const f = await fixture();
+  const f = await fixture({ desktop: true });
   try {
     const first = await f.launch('new native session', { sharedSession: true }); assert.equal(first.status, 200, JSON.stringify(first.body));
     const native = await f.terminal(first.body.taskId); assert.equal(native.state, 'SUCCEEDED'); assert.notEqual(native.nativeSessionId, existing);
@@ -193,6 +259,9 @@ test('Grok native creation, detached side question and handoff keep independent 
     const handoff = await f.launch('take over', { adoptSessionId: existing, forkHandoff: true });
     assert.equal(handoff.status, 200, JSON.stringify(handoff.body));
     const transferred = await f.terminal(handoff.body.taskId); assert.equal(transferred.state, 'SUCCEEDED'); assert.notEqual(transferred.nativeSessionId, existing);
+    const pushes = f.calls.filter(c => c.method === 'PushAgentHostSessionPermissions');
+    assert.deepEqual(pushes.map(c => c.body.sessionId), [native.nativeSessionId, transferred.nativeSessionId]);
+    assert.equal(side.body.clientInstanceId, undefined);
     assert.match(sendCalls(f).at(-1).body.text, /PRIOR-TRANSCRIPT[\s\S]*ANC-42/);
     assert.equal(f.sessions.get(existing).turns.length, 1);
   } finally { await f.close(); }
@@ -288,5 +357,206 @@ test('Grok Auto sends the native default ID on launch and after switching back',
       assert.equal(sendCalls(f)[count].body.requestedModel.modelId, model);
       assert.equal(facts.configuredModel, model);
     }
+  } finally { await f.close(); }
+});
+
+test('command denial is a turn-local fact independent of successful replies and quoted text', async () => {
+  const f = await fixture();
+  try {
+    const preflight = await f.call('/task-preflights', { projectId: 'workspace', engineId: 'grok' });
+    assert.equal(preflight.body.supportsAccessMode, false);
+    const { body: { taskId } } = await f.launch('blocked fixture');
+    const first = await f.terminal(taskId);
+    assert.equal(first.commandBlocked, true);
+    assert.equal(first.state, 'SUCCEEDED');
+    const next = await f.call(`/tasks/${taskId}/messages`, { requestKey: key(), kind: 'NATIVE_FOLLOW_UP',
+      content: 'Command blocked by permissions configuration', ...pins(first) });
+    assert.equal(next.status, 200);
+    const second = await wait(async () => {
+      const value = await f.facts(taskId);
+      return sendCalls(f).length === 2 && value.state === 'SUCCEEDED' ? value : null;
+    });
+    assert.equal(second.commandBlocked, undefined);
+  } finally { await f.close(); }
+});
+
+test('only Link-created sessions synchronize sandbox permissions before dispatch and resume', async () => {
+  const f = await fixture({ desktop: true });
+  try {
+    const first = await f.launch('write proof', { sharedSession: true });
+    const task = await f.terminal(first.body.taskId);
+    assert.equal(task.accessMode, 'workspace');
+    const id = task.nativeSessionId;
+    const reopened = await f.launch('resume', { sharedSession: true, adoptSessionId: id });
+    assert.equal((await f.terminal(reopened.body.taskId)).state, 'SUCCEEDED');
+    const calls = f.calls.filter(c => c.body.sessionId === id && (['CreateSession','PushAgentHostSessionPermissions','SendMessage'].includes(c.method) || (c.method === 'AttachSession' && c.body.turnId)));
+    assert.deepEqual(calls.map(c => c.method), ['CreateSession', ...Array(2).fill(['PushAgentHostSessionPermissions','SendMessage','AttachSession']).flat()]);
+    for (const c of calls) assert.equal(c.body.clientInstanceId, f.clientInstanceId);
+    assert.deepEqual(calls[1].body.permissions, { approvalMode: 2, readBoundary: 2,
+      userConfiguredPolicy: { type: 2, readBoundary: 2, networkAccess: false }, smartAllowlistEnabled: false });
+    const initial = await f.launch('continue original', { sharedSession: true, hostSession: true, adoptSessionId: existing });
+    assert.equal((await f.terminal(initial.body.taskId)).state, 'SUCCEEDED');
+    assert.ok(!f.calls.some(c => c.method === 'PushAgentHostSessionPermissions' && c.body.sessionId === existing));
+  } finally { await f.close(); }
+});
+
+test('rejected workspace handshake never sends a prompt', async () => {
+  const f = await fixture({ desktop: true, accept: false });
+  try {
+    const launch = await f.launch('must not send');
+    const failed = await f.terminal(launch.body.taskId);
+    assert.equal(failed.state, 'FAILED');
+    assert.equal(failed.accessMode, undefined);
+    assert.equal(sendCalls(f).length, 0);
+  } finally { await f.close(); }
+});
+
+test('Grok shell start, repeated snapshots and history share one result per call', async () => {
+  const f = await fixture();
+  try {
+    const { body: { taskId } } = await f.launch('trace fixture', { sharedSession: true });
+    const feed = async () => (await f.call('/tasks/' + taskId + '/messages')).body.items;
+    const running = await wait(async () => (await feed()).find(m => m.toolStatus === 'RUNNING'));
+    assert.equal(running.toolInputJson.command, 'python3 hello.py');
+    const path = '/history/sessions/' + (await f.facts(taskId)).nativeSessionId + '?engine=grok&projectId=workspace';
+    const live = (await f.call(path)).body.items.at(-1);
+    assert.deepEqual([live.id, live.kind, live.text], ['live', 'tool_use', 'Bash python3 hello.py']);
+    const facts = await f.terminal(taskId);
+    const items = await feed();
+    const tools = items.filter(m => m.role === 'tool');
+    assert.deepEqual(tools.map(m => [m.toolName, m.toolStatus, m.toolOutput]), [
+      ['Bash', 'COMPLETED', 'warning\nHello!\nexit 0'], ['Bash', 'FAILED', 'failed\nexit 1'],
+    ]);
+    assert.equal(tools[0].messageId, running.messageId);
+    assert.deepEqual(items.filter(m => m.role === 'assistant').map(m => m.text), ['before', 'reply:trace fixture']);
+    assert.equal(facts.state, 'SUCCEEDED');
+    const page = await f.call(path);
+    const after = await f.call(path + '&after=3&limit=2');
+    assert.deepEqual(after.body.items, page.body.items.slice(3, 5));
+    assert.equal(page.status, 200);
+    assert.deepEqual(page.body.items.filter(m => m.kind).map(m => [m.kind, m.text, m.error]), [
+      ['tool_use', 'Bash python3 hello.py', undefined], ['tool_result', tools[0].toolOutput, undefined],
+      ['tool_use', 'Bash false', undefined], ['tool_result', tools[1].toolOutput, true],
+    ]);
+  } finally { await f.close(); }
+});
+
+async function approvalFixture(f, suffix = '') {
+  const { body: { taskId } } = await f.launch('approval fixture' + suffix, { sharedSession: true });
+  const path = '/tasks/' + taskId + '/input-requests';
+  const list = async () => (await f.call(path)).body.items;
+  const card = await wait(async () => (await list())[0]);
+  const facts = await f.facts(taskId);
+  const session = f.sessions.get(facts.nativeSessionId);
+  assert.equal((await list()).length, 1);
+  if (!suffix.includes('question')) assert.equal(card.method, 'item/requestApproval');
+  for (const [name, value] of Object.entries(pins(facts))) assert.equal(card[name], value);
+  const respond = (decision, requestKey = key()) => f.call(path + '/' + card.inputRequestId + '/responses',
+    { requestKey, response: { decision } });
+  const sent = () => f.calls.filter(c => c.method === 'RespondToInteraction' && c.body.sessionId === session.sessionId);
+  const stop = () => f.call('/tasks/' + taskId + '/commands', { requestKey: key(), intent: 'STOP' });
+  return { taskId, card, list, session, respond, sent, stop };
+}
+
+test('Grok approvals pin the turn, accept one phone decision and restore a delayed transcript', async () => {
+  const f = await fixture({ desktop: true });
+  try {
+    for (const choice of ['允许', '拒绝']) {
+      const a = await approvalFixture(f);
+      assert.deepEqual(a.card.options, ['允许', '拒绝']);
+      assert.match(a.card.title, /未启用沙箱.*printf hello/);
+      assert.equal((await a.respond('始终允许')).status, 400);
+      const requestKey = key();
+      const first = a.respond(choice, requestKey);
+      await wait(() => a.sent().length);
+      assert.equal((await a.respond(choice === '允许' ? '拒绝' : '允许')).status, 409);
+      assert.equal((await first).body.state, 'ACKNOWLEDGED');
+      assert.equal((await a.respond(choice, requestKey)).status, 200);
+      assert.deepEqual(a.sent().map(c => c.body), [{ sessionId: a.session.sessionId,
+        interactionId: a.session.turnId + ':host:1', execApproval: { approved: choice === '允许', answeredByThePerson: true } }]);
+      assert.equal((await f.terminal(a.taskId)).state, 'SUCCEEDED');
+      assert.deepEqual((await a.list()).map(q => q.state), ['RESPONDED']);
+      assert.equal((await f.call('/tasks/' + a.taskId + '/output')).body.text, 'reply:approval fixture');
+    }
+  } finally { await f.close(); }
+});
+
+test('Grok stop, supersession and oversized commands cannot grant permission', async () => {
+  const f = await fixture();
+  try {
+    for (const suffix of [' long', ' superseded']) {
+      const a = await approvalFixture(f, suffix);
+      if (suffix === ' long') {
+        assert.deepEqual(a.card.options, ['拒绝']);
+        assert.equal((await a.respond('允许')).status, 400);
+      } else {
+        a.session.supersede();
+        await wait(async () => (await a.list())[0].state === 'EXPIRED');
+      }
+      assert.equal((await a.stop()).status, 200);
+      assert.equal((await a.respond('允许')).status, 409);
+      await wait(() => f.calls.some(c => c.method === 'InterruptTurn' && c.body.turnId === a.session.turnId));
+      assert.equal((await a.list())[0].state, 'EXPIRED');
+      assert.equal(a.sent().length, 0);
+    }
+  } finally { await f.close(); }
+});
+
+test('Grok never acknowledges an unavailable or already resolved native prompt', async () => {
+  const f = await fixture();
+  try {
+    const a = await approvalFixture(f);
+    a.session.unavailable = true;
+    assert.equal((await a.respond('拒绝')).status, 503);
+    assert.equal((await a.list())[0].state, 'PENDING');
+    a.session.unavailable = false;
+    a.session.resolved = true;
+    assert.equal((await a.respond('拒绝')).status, 409);
+    assert.equal((await a.list())[0].state, 'EXPIRED');
+    await a.stop();
+  } finally { await f.close(); }
+});
+
+test('Grok AskQuestion uses select and maps the displayed label back to the native option ID', async () => {
+  const f = await fixture();
+  try {
+    const a = await approvalFixture(f, ' question');
+    assert.equal(a.card.method, 'select');
+    assert.deepEqual(a.card.options, ['方案一', '方案二', '方案三']);
+    assert.equal((await a.respond('方案二')).status, 400);
+    const send = value => f.call('/tasks/' + a.taskId + '/input-requests/' + a.card.inputRequestId + '/responses',
+      { requestKey: key(), response: { value } });
+    assert.equal((await send('plan-1')).status, 400);
+    assert.equal((await send('方案二')).body.state, 'ACKNOWLEDGED');
+    assert.equal((await send('方案三')).status, 409);
+    assert.deepEqual(a.sent().map(c => c.body), [{ sessionId: a.session.sessionId,
+      interactionId: a.session.turnId + ':host:1', interactionResponse: { id: 0,
+        askQuestionInteractionResponse: { result: { success: { answers: [
+          { questionId: 'plan', selectedOptionIds: ['plan-1'] },
+        ] } } } } }]);
+    await f.terminal(a.taskId);
+  } finally { await f.close(); }
+});
+
+test('Grok groups collect multiple selections and free text, then reply once with the original query ID', async () => {
+  const f = await fixture();
+  try {
+    const a = await approvalFixture(f, ' question group');
+    const send = (card, text) => f.call('/tasks/' + a.taskId + '/input-requests/' + card.inputRequestId + '/responses',
+      { requestKey: key(), response: { text } });
+    assert.equal(a.card.method, 'input');
+    assert.equal((await send(a.card, '4')).status, 400);
+    assert.equal((await send(a.card, '1，3')).status, 200);
+    assert.equal(a.sent().length, 0);
+    const next = (await a.list()).filter(x => x.state === 'PENDING');
+    assert.equal(next.length, 1);
+    assert.equal(next[0].title, '理由');
+    assert.equal((await send(next[0], '试一下')).status, 200);
+    assert.deepEqual(a.sent().map(c => c.body.interactionResponse), [{ id: 9,
+      askQuestionInteractionResponse: { result: { success: { answers: [
+        { questionId: 'plan', selectedOptionIds: ['plan-0', 'plan-2'] },
+        { questionId: 'why', freeformText: '试一下' },
+      ] } } } }]);
+    await f.terminal(a.taskId);
   } finally { await f.close(); }
 });

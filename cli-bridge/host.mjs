@@ -1190,7 +1190,7 @@ const loadAdapters = async () => {
           const raw = ad.store;
           STORES[id] = {
             sessions: (o) => raw.sessions({ ...o, mine: ownSpawnedIds() }),
-            transcript: (sessionId, dated = false) => raw.transcript(sessionId, ownSpawnedIds(), dated),
+            transcript: (sessionId, dated = false, display = false) => raw.transcript(sessionId, ownSpawnedIds(), dated, display),
             ...(raw.generationFacts ? { generationFacts: (id) => raw.generationFacts(id) } : {}),
             ...(raw.generationModel ? { generationModel: (id) => raw.generationModel(id) } : {}),
             row: (sessionId) => raw.row(sessionId, ownSpawnedIds()),
@@ -1630,10 +1630,32 @@ const activeCompactions = new Map();
 // reaching into host internals — argv's optional 4th parameter. `files` hands
 // adapters the same files-MCP binding the host wires for codex/claude —
 // function-valued so it reads live ledger state when a spawn actually runs.
+// Keep native interaction handles private and tied to this worker lifetime.
+const nativeInputs = new WeakMap();
 const SPAWN_CTX = {
+  nativeInput(t, id, card, respond) {
+    if (t.state !== 'RUNNING' || t.quiescent || !live.has(t.taskId) || !t.nativeSessionId) return;
+    const q = registerInput(t, 'ir-' + randomUUID(), card.method, card.title, card.options ?? []);
+    nativeInputs.set(q, { id, respond });
+    save();
+  },
+  closeNativeInput(t, id) {
+    if (expireInputs(t, q => nativeInputs.get(q)?.id === id)) save();
+  },
   model: MODEL, stateDir: STATE_DIR, projectDir: PROJECT_DIR, skip: SKIP, botClaudePermissions,
   claudeEvent: ENGINES.claude.onEvent,
-  updateLiveText: (task, text) => { growLive(task, '').text = text.slice(0, 8192); },
+  updateLiveText: (task, text, index) => {
+    task.liveSeq = ++liveSeqCounter;
+    keyedRow(task, 'grok-text:' + index, 'assistant', { text });
+  },
+  shellEvent: (task, { id, command, output, failed }) => {
+    const key = 'shell:' + id;
+    task.liveSeq = ++liveSeqCounter;
+    const update = output === undefined ? keyedRow : sealKeyedRow;
+    update(task, key, 'tool', { toolName: 'Bash', toolUseId: id, toolInputJson: { command },
+      toolInput: JSON.stringify({ command }), toolOutput: output,
+      toolStatus: output === undefined ? 'RUNNING' : failed ? 'FAILED' : 'COMPLETED' });
+  },
   sealLiveText: (task, text) => sealLive(task, text),
   protocolText: (task, text, complete = false) => {
     if (!text) return;
@@ -1969,6 +1991,10 @@ const liveTaskForSession = (sessionId) => {
 const liveTail = (sessionId) => {
   const t = liveTaskForSession(sessionId);
   const m = t?.publicMessages[t.publicMessages.length - 1];
+  if (ENGINE === 'grok' && m?.role === 'tool' && m.toolStatus === 'RUNNING') {
+    return { seq: t.liveSeq ?? 0, text: 'Bash ' + m.toolInputJson.command, done: false,
+      kind: 'tool_use', tool: 'Bash', callId: m.toolUseId };
+  }
   if (isClaudeEngine && m?.role === 'thinking' && m.text) {
     return { seq: t.liveSeq ?? 0, text: m.text, done: m.textComplete !== false, kind: 'thinking' };
   }
@@ -2257,6 +2283,8 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
   t.desktopDelivery = ENGINE === 'codex-desktop' && !phoneBot ? 'PREPARING' : undefined;
   t.output = '';
   t.reasonCode = '';
+  delete t.commandBlocked;
+  delete t.grokWorkspaceConfirmed;
   // Per-turn live-row maps reset — keyed thinking/tool rows from a previous
   // turn must never be mutated by a new turn's same-looking ids.
   t._liveRows = {};
@@ -2703,6 +2731,8 @@ const facts = (t) => ({
   ...(t.adoption ? { adoption: { from: t.adoption.from, sessionId: t.adoption.sessionId,
       ...(t.adoption.cwd ? { cwd: t.adoption.cwd } : {}) } } : {}),
   sideQuestionCount: (t.sideQuestions ?? []).length,
+  ...(ENGINE === 'grok' && t.grokWorkspaceConfirmed ? { accessMode: 'workspace' } : {}),
+  ...(t.commandBlocked === true ? { commandBlocked: true } : {}),
   sessionFiles: sessionFiles(t),
   capabilities: { stop: (!TERMINAL.has(t.state) && !t.draft) || (t.state === 'CANCELLED' && !t.quiescent),
                   pause: live.has(t.taskId) && t.state === 'RUNNING',
@@ -3806,6 +3836,7 @@ const preflight = () => {
     workingCopyPolicy: 'COMMITTED_BASE_ONLY',
     executionModes: ['WORKSPACE_TASK'], policyPreset: null,
     models: modelCatalog(desktop),
+    ...(engine?.nativeTransport ? { supportsAccessMode: false } : {}),
     ...(botController ? { botMcp: true, botWorkspaceApproval: true } : {}),
     botExecutionModes, botSharedSessions: sharedSessionsSupported,
     botWorkspaces: projects().filter(inRegisteredProject),
@@ -4133,6 +4164,26 @@ function currentWorkbenchTask(id) {
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
 }
 
+function registerInput(t, inputRequestId, method, title, options, extra = {}) {
+  t.inputRequests ??= {};
+  const rows = Object.values(t.inputRequests);
+  if (rows.length >= 16) {
+    // Evict history only. Dropping a live question strands its native interaction.
+    const done = rows.filter(q => !pendingTurnInput(t, q)).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    for (const q of done.slice(0, rows.length - 15)) delete t.inputRequests[q.inputRequestId];
+  }
+  t.inputRequests[inputRequestId] = {
+    ...extra, inputRequestId, method, title: title.slice(0, 512),
+    ...(options.length ? { options } : {}),
+    // Target pins mirror facts() at raise time — the phone refuses to
+    // answer a card pinned to a command/turn that has since rotated.
+    generation: t.generation ?? null, nativeSessionId: t.nativeSessionId ?? null,
+    nativeTurnId: t.nativeTurnId ?? null, targetCommandId: t.currentCommandId ?? null,
+    state: 'PENDING', createdAt: now(),
+  };
+  return t.inputRequests[inputRequestId];
+}
+
 function expireInputs(t, obsolete = () => true) {
   let changed = false;
   for (const q of Object.values(t.inputRequests ?? {})) {
@@ -4290,7 +4341,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         || (q.method === 'confirm' && !['yes','no'].includes(value))
         || (q.options?.length && !q.options.includes(value))) fail('INVALID_REQUEST', 400);
     const response = q.method === 'confirm' ? { confirmed: value === 'yes' }
-      : q.method === 'item/requestApproval' ? { decision: value } : { text: value };
+      : q.method === 'select' ? { value } : q.method === 'item/requestApproval' ? { decision: value } : { text: value };
     return routes('POST', [...base, 'input-requests', q.inputRequestId, 'responses'], null,
       { requestKey: body.requestKey, response }, query, req, true);
   }
@@ -4404,7 +4455,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     sweepSessionImages(engine, id);
     const rich = projectId !== null && query.get('display') === 'workbench';
     let messages = mobile?.rows ?? (file ? transcriptMessages(file, undefined, rich, true) :
-      claudeDesktop ? [] : await STORES[engine].transcript(id));
+      claudeDesktop ? [] : await STORES[engine].transcript(id, false, true));
     if (!messages) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
     // A spawned session's delta-grown tail rides outside the numeric file
     // ids — the client echoes its `seq` as liveSeq so it polls only for
@@ -4412,6 +4463,10 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     let tail = liveTail(id);
     const dedupeTail = () => {
       const last = messages.at(-1);
+      if (tail?.callId) {
+        if (messages.some(m => m.callId === tail.callId)) tail = null;
+        return;
+      }
       if (tail && last?.text === tail.text && last.kind === (tail.kind === 'live' ? undefined : tail.kind)) tail = null;
     };
     dedupeTail();
@@ -4429,7 +4484,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       let stamp; try { stamp = statSync(file); } catch { stamp = undefined; }
       while (Date.now() < until && !req.destroyed) {
         await new Promise((resolve) => setTimeout(resolve, ENGINES[engine]?.nativeTransport ? 750 : 200));
-        if (ENGINES[engine]?.nativeTransport) messages = await STORES[engine].transcript(id) ?? messages;
+        if (ENGINES[engine]?.nativeTransport) messages = await STORES[engine].transcript(id, false, true) ?? messages;
         if (!file && claudeDesktop) file = await STORES[engine].sessionFile?.(id);
         if (file) {
           try {
@@ -4527,7 +4582,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       items: [...visible,
       ...(tail ? [{ id: 'live', role: tail.kind === 'thinking' ? 'thinking' : 'assistant',
                     text: liveText, truncated: tail.text.length > liveText.length,
-                    kind: tail.kind ?? 'live', seq: tail.seq, done: tail.done }] : [])],
+                    ...(tail.tool ? { tool: tail.tool } : {}), kind: tail.kind ?? 'live', seq: tail.seq, done: tail.done }] : [])],
       ...(start > 0 && cursor === undefined ? { before: String(start + 1) } : {}),
     };
   }
@@ -5198,6 +5253,11 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       t.privateWorkspace = true;
     }
     t.pinnedCwd = realpathSync(spawnCwd(t));
+    // The phone can reopen a shared session through a fresh task. Restore
+    // only our own binding for the same native session and canonical root.
+    if (ENGINE === 'grok' && resumeId && Object.values(ledger.tasks).some(prior =>
+        prior.grokWorkspaceSession === resumeId && prior.nativeSessionId === resumeId &&
+        prior.pinnedCwd === t.pinnedCwd)) t.grokWorkspaceSession = resumeId;
     if(body.workbenchProvider)route=routeFor(body);
     ledger.tasks[t.taskId] = t;
     if (resumeId && mode && !executionPolicy(t) && !botMcp) ledger.sessionModes[resumeId] = mode;
@@ -5674,12 +5734,6 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       if (t.state !== 'RUNNING' || t.quiescent || !live.has(t.taskId)) fail('NATIVE_INPUT_EXPIRED', 409);
       t.inputRequests = t.inputRequests ?? {};
       if (t.inputRequests[body.inputRequestId]) fail('IDEMPOTENCY_CONFLICT', 409);
-      const rows = Object.values(t.inputRequests);
-      if (rows.length >= 16) {
-        const drop = rows.filter(q => !pendingTurnInput(t, q)).sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0]
-          ?? rows.sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
-        delete t.inputRequests[drop.inputRequestId];
-      }
       let toolReview;
       if (executionPolicy(t) && m === 'item/requestApproval' && body.toolRequest
           && options.length === 2 && options[0] === '允许' && options[1] === '拒绝') {
@@ -5699,18 +5753,11 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         toolReview = { tool, target: target.slice(0, 2048), withinWorkspace: withinWorkspace && target.length <= 2048,
           complete: body.toolRequest.complete === true && target.length <= 2048, expiresAt: Date.now() + 280_000 };
       }
-      t.inputRequests[body.inputRequestId] = {
+      if (workbenchRequests(t, true).length >= 16) fail('TOO_MANY_REQUESTS', 429);
+      registerInput(t, body.inputRequestId, m, body.title, options, {
         ...(toolReview ? { toolReview } : {}),
         ...(body.blocking === true ? { expiresAt: Date.now() + BLOCKING_INPUT_TIMEOUT_MS } : {}),
-        inputRequestId: body.inputRequestId, method: m,
-        title: body.title.slice(0, 512),
-        ...(options.length ? { options } : {}),
-        // Target pins mirror facts() at raise time — the phone refuses to
-        // answer a card pinned to a command/turn that has since rotated.
-        generation: t.generation ?? null, nativeSessionId: t.nativeSessionId ?? null,
-        nativeTurnId: t.nativeTurnId ?? null, targetCommandId: t.currentCommandId ?? null,
-        state: 'PENDING', createdAt: now(),
-      };
+      });
       save();
       return { state: 'PENDING', inputRequestId: body.inputRequestId };
     }
@@ -5738,6 +5785,26 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
           || (typeof r.confirmed !== 'boolean' && typeof r.value !== 'string'
               && typeof r.decision !== 'string' && typeof r.text !== 'string')) {
         fail('INVALID_REQUEST', 400);
+      }
+      const native = nativeInputs.get(q);
+      if (native) {
+        const value = q.method === 'select' ? r.value : q.method === 'input' ? r.text : r.decision;
+        if (Object.keys(r).length !== 1 || typeof value !== 'string' || !value.trim()
+            || (q.options && !q.options.includes(value))) fail('INVALID_REQUEST', 400);
+        // Claim before awaiting the daemon. A second phone must never send a
+        // competing answer. Transport errors leave the same interaction retryable.
+        if (native.sending) fail('NATIVE_INPUT_EXPIRED', 409);
+        native.sending = true;
+        let accepted;
+        try { accepted = await native.respond(value); }
+        catch { fail('LOCAL_SOURCE_UNAVAILABLE', 503); }
+        finally { native.sending = false; }
+        if (accepted === null) fail('INVALID_REQUEST', 400);
+        if (!accepted) {
+          q.state = 'EXPIRED';
+          save();
+          fail('NATIVE_INPUT_EXPIRED', 409);
+        }
       }
       if (q.toolReview) {
         if (!q.options.includes(r.decision)) fail('INVALID_REQUEST', 400);

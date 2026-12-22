@@ -1,10 +1,81 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
-import { handshake, listSessions, rpc, attach, blobReader, decodeTurns, modelCatalog, validId } from './daemon.mjs';
+import { readFileSync, existsSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { handshake, listSessions, rpc, attach, snapshot, blobReader, decodeTurns, modelCatalog, validId } from './daemon.mjs';
+
+// The desktop installation UUID routes the turn to its signed-in surface.
+// Never generate a second owner, copy credentials or change global settings.
+function desktopWorkspace(cwd, info) {
+  if (info.clientType !== 'glass' || !info.capabilities?.includes('agent_host_sandbox_helper.v1')) return;
+  const profile = join(homedir(), 'Library/Application Support/Cursor/molten');
+  try {
+    const clientInstanceId = readFileSync(join(profile, 'client-instance-id'), 'utf8').trim();
+    if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(clientInstanceId)) return;
+    const settings = JSON.parse(readFileSync(join(profile, 'run-modes.json'), 'utf8'));
+    // A stricter or custom policy must remain under desktop control.
+    if (!['smart_auto_with_sandbox', 'yolo_with_sandbox'].includes(settings.mode)
+        || settings.simulateNoTerminalSandbox || settings.commandDenylist?.length) return;
+    for (let dir = cwd; ; dir = dirname(dir)) {
+      if (['permissions.json', 'sandbox.json'].some(file => existsSync(join(dir, '.cursor', file)))) return;
+      if (dir === dirname(dir)) break;
+    }
+    if (cwd === homedir() || cwd === dirname(cwd) ||
+        ['.cursor', '.grok'].some(dir => ['permissions.json', 'sandbox.json'].some(file => existsSync(join(homedir(), dir, file))))) return;
+    return { clientInstanceId };
+  } catch { return; }
+}
+
+// AgentHost v1 enum values. Only the selected workspace, never full network
+// or an unrestricted approval mode. Additional permissions still require review.
+const workspacePermissions = {
+  approvalMode: 2, // ALLOWLIST
+  readBoundary: 2, // WORKSPACE
+  userConfiguredPolicy: { type: 2, readBoundary: 2, networkAccess: false }, // WORKSPACE_READWRITE
+  smartAllowlistEnabled: false,
+};
 
 const emit = row => console.log(JSON.stringify(row));
 let sessionId, turnId, stopped = false;
 const controller = new AbortController();
+const pending = new Set(), seen = new Set();
+function interactionEvent(event) {
+  const resolved = event.interactionResolved;
+  if (resolved?.turnId === turnId && pending.delete(resolved.interactionId)) {
+    emit({ type: 'interaction_closed', id: resolved.interactionId });
+  }
+  if (event.turnInteractionsSuperseded?.turnId === turnId) {
+    for (const id of pending) emit({ type: 'interaction_closed', id });
+    pending.clear();
+  }
+  const request = event.turnAwaitingInput;
+  if (stopped || request?.turnId !== turnId) return;
+  const id = request.interactionId;
+  if (typeof id !== 'string' || !id || id.length > 1024 || seen.has(id)) return;
+  const query = request.interactionQuery;
+  const ask = query?.askQuestionInteractionQuery;
+  // Query id zero is omitted by protobuf JSON. Never treat admin approvals,
+  // web requests or an assistant's plain text as an AskQuestion.
+  if (ask && !ask.adminSettingApproval && Array.isArray(ask.args?.questions) && ask.args.questions.length) {
+    seen.add(id);
+    pending.add(id);
+    emit({ type: 'question', id, queryId: query.id ?? 0, questions: ask.args.questions, title: ask.args.title });
+    return;
+  }
+  const operation = request.execApproval?.operation;
+  if (operation?.type !== 'AGENT_HOST_APPROVAL_OPERATION_TYPE_SHELL') return;
+  const shell = operation.shell;
+  if (typeof shell?.command !== 'string' || !shell.command.trim()) return;
+  seen.add(id);
+  pending.add(id);
+  const sandbox = shell.isSandboxEnabled === false ? '（未启用沙箱）' : '';
+  const title = ['运行' + sandbox + ' ' + shell.command, shell.workingDirectory, shell.reason].filter(Boolean).join('\n');
+  // Never offer consent to a command that would be clipped or visually reordered.
+  const complete = title.length <= 512 && !/[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/u.test(title);
+  emit({ type: 'approval', id, complete,
+    title: complete ? title : '命令无法完整显示，请在 Grok Build 查看并批准，或在此拒绝。' });
+}
 async function stop() {
   if (stopped) return;
   stopped = true;
@@ -24,10 +95,15 @@ try {
     const info = await handshake(); console.log(`grok-daemon/${info.apiSchemaRevision} ${info.daemonVersion || ''}`.trim());
   } else {
     const input = JSON.parse(process.argv[2]);
-    await handshake();
+    const info = await handshake();
     sessionId = input.sessionId || randomUUID();
     if (!validId(sessionId)) throw new Error('Invalid Grok Build session');
     const cwd = realpathSync(process.cwd());
+    const managed = !input.sideQuestion && (!input.sessionId || input.workspaceSession === true);
+    const surface = managed ? desktopWorkspace(cwd, info) : undefined;
+    if (managed && input.sessionId && !surface) {
+      throw new Error('Grok Build 的工作区授权条件已变化，未发送指令。');
+    }
     let current;
     if (input.sessionId) {
       current = (await listSessions()).find(row => row.sessionId === sessionId);
@@ -35,29 +111,70 @@ try {
         try { return realpathSync(path) === cwd; } catch { return false; }
       })) throw new Error('Grok Build session or workspace no longer available');
     } else {
-      await rpc('CreateSession', { sessionId, sessionOptions: { workspacePaths: [cwd] } });
+      await rpc('CreateSession', { sessionId, ...surface, sessionOptions: { workspacePaths: [cwd] } });
       await rpc('SetSessionTitle', { sessionId, title: input.prompt.split('\n', 1)[0].slice(0, 160) }).catch(() => {});
     }
     if (stopped) throw new Error('Grok Build request cancelled before sending');
     const model = input.model || current?.requestedModel?.modelId;
     if (input.model && !(await modelCatalog()).some(row => row.modelRef === input.model)) throw new Error('Grok Build model no longer available');
-    emit({ type: 'init', session_id: sessionId, model });
-    const sent = await rpc('SendMessage', { sessionId, messageId: randomUUID(), text: input.prompt,
+    emit({ type: 'init', session_id: sessionId, model, workspaceSession: !!surface });
+    if (surface) {
+      if (current && (current.workspace.workspacePaths.length !== 1 || current.status === 'AGENT_HOST_SESSION_STATUS_RUNNING')) {
+        throw new Error('Grok Build 工作区已变化或会话正在运行，未发送指令。');
+      }
+      const ack = await rpc('PushAgentHostSessionPermissions', { sessionId, ...surface, permissions: workspacePermissions });
+      if (ack.accepted !== true) throw new Error('Grok Build 未确认工作区权限，未发送指令。');
+      emit({ type: 'workspace_confirmed' });
+    }
+    if (stopped) throw new Error('Grok Build request cancelled before sending');
+    const sent = await rpc('SendMessage', { sessionId, ...surface, messageId: randomUUID(), text: input.prompt,
       ...(model ? { requestedModel: input.model ? { modelId: model } : current.requestedModel } : {}),
       ...(input.sideQuestion ? { turnOptions: { excludeWorkspaceContext: true, allowedTools: ['web_search_tool_call', 'web_fetch_tool_call'] } } : {}) });
     if (!validId(sent.turnId)) throw new Error('Grok Build did not acknowledge the turn');
     turnId = sent.turnId;
     if (stopped) { stopped = false; await stop(); throw new Error('Grok Build request cancelled'); }
     const getBlobs = blobReader(sessionId);
-    let reply = '', settled = false;
-    for await (const event of attach(sessionId, { turnId, signal: controller.signal, timeout: 120000 })) {
-      if (event.conversationState) {
-        const rows = await decodeTurns(event.conversationState, getBlobs, turnId);
-        const text = rows.filter(row => row.role === 'assistant').map(row => row.text).join('\n\n');
-        if (text && text !== reply) { reply = text; emit({ type: 'progress', text }); }
+    let reply = '', settled = false, reportedBlock = false;
+    const calls = new Map(), messages = [];
+    function reportShell({ id, command, output, failed, blocked }) {
+      if (blocked && !reportedBlock) { emit({ type: 'command_blocked' }); reportedBlock = true; }
+      if (!id || !command || calls.get(id) || (calls.has(id) && output === undefined)) return;
+      calls.set(id, output !== undefined);
+      emit({ type: 'shell', id, command: command.slice(0, 8192), output, failed });
+    }
+    async function publish(state) {
+      const rows = await decodeTurns(state, getBlobs, turnId, true);
+      let index = 0;
+      for (const row of rows) {
+        if (row.shell) reportShell(row.shell);
+        if (row.role !== 'assistant') continue;
+        if (messages[index] !== row.text) {
+          messages[index] = row.text;
+          emit({ type: 'progress', index, text: row.text });
+        }
+        index++;
       }
+      reply = messages.join('\n\n');
+    }
+    for await (const event of attach(sessionId, { turnId, ...surface, signal: controller.signal, timeout: 120000 })) {
+      if (!input.sideQuestion) interactionEvent(event);
+      const start = event.interactionUpdate?.toolCallStarted;
+      const args = start?.toolCall?.shellToolCall?.args;
+      if (args?.command) reportShell({ id: start.callId || args.toolCallId, command: args.command });
+      const finished = event.interactionUpdate?.toolCallCompleted;
+      const rejected = finished?.toolCall?.shellToolCall?.result?.rejected;
+      if (rejected?.command) reportShell({ id: finished.callId, command: rejected.command,
+        output: ['rejected', rejected.reason].filter(Boolean).join(': ').slice(0, 4000), failed: true });
+      if (event.conversationState) await publish(event.conversationState);
       if (event.turnSettled?.turnId !== turnId) continue;
+      pending.clear();
       settled = true;
+      // AgentHost can settle before publishing its last saved tool result.
+      for (const ms of [100, 350, 900]) {
+        if (stopped || !seen.size || (reply && ![...calls.values()].includes(false))) break;
+        await delay(ms);
+        try { await publish(await snapshot(sessionId)); } catch { break; }
+      }
       if (event.turnSettled.outcome !== 'AGENT_HOST_TURN_OUTCOME_COMPLETED') throw new Error(event.turnSettled.detail || 'Grok Build turn failed');
       emit({ type: 'result', subtype: 'success', result: reply, session_id: sessionId });
       break;
@@ -65,6 +182,9 @@ try {
     if (!settled) throw new Error('Grok Build turn completion was not confirmed');
   }
 } catch (err) {
+  // A lost attachment must not leave a hidden interaction waiting for input.
+  if (stopped) process.exit(1);
+  if (pending.size) await stop();
   emit({ type: 'result', subtype: 'error', result: String(err.message || 'Grok Build execution failed'), ...(sessionId ? { session_id: sessionId } : {}) });
   process.exitCode = 1;
 }

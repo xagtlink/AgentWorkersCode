@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { join, isAbsolute } from 'node:path';
 import { compactGrok } from './compact.mjs';
-import { available, root, validId, handshake, listSessions, snapshot, blobReader, decodeTurns } from './daemon.mjs';
+import { available, root, validId, handshake, rpc, listSessions, snapshot, blobReader, decodeTurns } from './daemon.mjs';
 
 const WRAPPER = fileURLToPath(new URL('./daemon-turn.mjs', import.meta.url));
 const APP = '/Applications/Grok Build.app';
@@ -29,10 +29,17 @@ async function nativeRows() {
   listCache = new Map(rows.map(row => [row.sessionId, row]));
   return rows;
 }
-async function transcript(id) {
+async function transcript(id, _mine, _dated, display = false) {
   if (!validId(id)) return null;
   const state = await snapshot(id);
-  return decodeTurns(state, blobReader(id));
+  const rows = await decodeTurns(state, blobReader(id), undefined, display);
+  return rows.flatMap(row => {
+    if (!row.shell) return [row];
+    const { command, output, failed } = row.shell;
+    if (!command) return [];
+    const call = { role: 'assistant', kind: 'tool_use', callId: row.shell.id, tool: 'Bash', text: 'Bash ' + command };
+    return output === undefined ? [call] : [call, { role: 'tool', kind: 'tool_result', text: output, error: failed }];
+  });
 }
 async function sessions({ id, limit, before, acceptCwd } = {}) {
   if (id !== undefined && !validId(id)) return [];
@@ -55,6 +62,49 @@ async function sessions({ id, limit, before, acceptCwd } = {}) {
   return page.filter(row => !row.title.startsWith(mark));
 }
 
+async function respond(sessionId, interactionId, answer) {
+  const result = await rpc('RespondToInteraction', { sessionId, interactionId, ...answer }, 5000);
+  if (result.status === 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED') return true;
+  if (['AGENT_HOST_INTERACTION_RESPONSE_STATUS_ALREADY_RESOLVED',
+       'AGENT_HOST_INTERACTION_RESPONSE_STATUS_NOT_FOUND'].includes(result.status)) return false;
+  throw new Error('Unconfirmed Grok interaction');
+}
+
+// One phone card at a time. Keep provider IDs private and submit the entire
+// question group in a single native reply after its last answer.
+function askQuestions(task, ctx, row) {
+  const sessionId = task.nativeSessionId;
+  const answers = [];
+  function present(index) {
+    const question = row.questions[index];
+    const options = question.options ?? [];
+    const labels = options.map((o, i) => o.label?.trim() || o.id || String(i + 1));
+    const names = new Set(labels).size === labels.length ? labels : labels.map((v, i) => (i + 1) + '. ' + v);
+    const multi = question.allowMultiple && names.length > 1;
+    const prompt = question.prompt || question.promptMarkdown || row.title || 'Grok Build';
+    const title = multi ? [prompt, ...labels.map((v, i) => (i + 1) + '. ' + v), '请输入选项编号，多个编号用逗号分隔'].join('\n') : prompt;
+    const card = names.length && !multi ? { method: 'select', title, options: names } : { method: 'input', title };
+    ctx.nativeInput(task, row.id, card, value => {
+      const answer = { questionId: question.id };
+      if (multi) {
+        const indices = [...new Set(value.trim().split(/[,，、\s]+/u).map(n => Number(n) - 1))];
+        if (indices.some(i => !Number.isInteger(i) || !options[i])) return null;
+        answer.selectedOptionIds = indices.map(i => options[i].id);
+      } else if (names.length) {
+        answer.selectedOptionIds = [options[names.indexOf(value)].id];
+      } else answer.freeformText = value;
+      answers[index] = answer;
+      if (index + 1 < row.questions.length) {
+        present(index + 1);
+        return true;
+      }
+      return respond(sessionId, row.id, { interactionResponse: { id: row.queryId,
+        askQuestionInteractionResponse: { result: { success: { answers } } } } });
+    });
+  }
+  present(0);
+}
+
 export default {
   manifest: {
     id: 'grok', kind: 'both', displayName: 'Grok Build Desktop',
@@ -70,18 +120,31 @@ export default {
     version: () => execFileSync(process.execPath, [WRAPPER, '--version'], { encoding: 'utf8', timeout: 20000 }).trim(),
     modelCatalog: catalog, compact: compactGrok,
     argv: (instruction, sessionId, task, ctx) => [WRAPPER, JSON.stringify({
+      workspaceSession: !!sessionId && task?.grokWorkspaceSession === sessionId,
       prompt: instruction, sessionId, model: task?.model ?? (sessionId ? undefined : ctx?.model), sideQuestion: task?.sideQuestion === true,
     })],
     onEvent(row, task, addMessage, ctx) {
       if (row.type === 'init' && validId(row.session_id)) {
         task.nativeSessionId = row.session_id;
+        if (row.workspaceSession) task.grokWorkspaceSession = row.session_id;
         if (row.model) task.model = row.model;
       }
-      if (row.type === 'progress' && typeof row.text === 'string' && row.text) ctx.updateLiveText(task, row.text);
+      if (row.type === 'interaction_closed') ctx.closeNativeInput(task, row.id);
+      if (row.type === 'question') askQuestions(task, ctx, row);
+      if (row.type === 'approval') {
+        const sessionId = task.nativeSessionId;
+        ctx.nativeInput(task, row.id, { method: 'item/requestApproval', title: row.title,
+          options: row.complete ? ['允许', '拒绝'] : ['拒绝'] }, decision =>
+          respond(sessionId, row.id, { execApproval: { approved: decision === '允许', answeredByThePerson: true } }));
+      }
+      if (row.type === 'workspace_confirmed') task.grokWorkspaceConfirmed = true;
+      if (row.type === 'command_blocked') task.commandBlocked = true;
+      if (row.type === 'shell') ctx.shellEvent(task, row);
+      if (row.type === 'progress' && typeof row.text === 'string' && row.text) ctx.updateLiveText(task, row.text, row.index);
       if (row.type !== 'result') return null;
       if (row.subtype === 'success') {
         task.output = row.result || '';
-        if (!ctx.sealLiveText(task, task.output) && task.output) addMessage('assistant', task.output);
+        ctx.sealLiveText(task);
         return 'SUCCEEDED';
       }
       ctx.sealLiveText(task);
