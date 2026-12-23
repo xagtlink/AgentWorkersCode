@@ -2153,7 +2153,11 @@ test('side thread follows only its own answers and freezes the source transcript
     assert.equal((await ask('thread-next', 'continue from that answer', foreign.body.result.questionId)).status, 409);
     assert.equal((await ask('stale-thread', 'racing submit', root)).status, 409);
     assert.equal((await ask('wrong-session', 'wrong source', root, randomUUID())).status, 404);
-    assert.ok(!(await h.call(endpoint)).text.includes('threadSource'));
+    const directory = await h.call(endpoint);
+    assert.ok(!directory.text.includes('threadSource'));
+    const sharedTurns = directory.body.items.filter(q => q.threadId === root);
+    assert.equal(sharedTurns.length, 2);
+    assert.ok(sharedTurns.every(q => q.sessionEngine === 'claude' && q.sessionId === source));
     assert.ok(!(await h.call(endpoint + '/' + root)).text.includes('threadSource'));
 
     const launched = await h.launch('source-task');

@@ -4918,7 +4918,12 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       const items = [];
       for (const [sessionId, rows] of Object.entries(ledger.sessionQuestions)) {
         if (filter && filter !== sessionId) continue;
-        for (const q of rows) items.push({ sessionId, ...publicQuestion(q) });
+        const sourceEngines = new Map(rows.filter(q => q.sourceEngine)
+          .map(q => [q.questionId, q.sourceEngine]));
+        for (const q of rows) {
+          const sessionEngine = sourceEngines.get(q.threadId ?? q.questionId);
+          items.push({ sessionId, ...publicQuestion(q), ...(sessionEngine ? { sessionEngine } : {}) });
+        }
       }
       items.sort((a, b) => (b.askedAt ?? '').localeCompare(a.askedAt ?? ''));
       return { schemaVersion: 'worker-local-questions/1', items: filter ? items : items.slice(0, 100) };
