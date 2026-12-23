@@ -66,7 +66,7 @@ async function launchPi() {
     engine: 'pi', port, call: client(port), close: () => host.close(), projectId: 'contract-demo', det: true,
     // 无 child/无模型 env 的第二实例，专跑 UNCONFIGURED 拒绝合同。
     async unconfigured() {
-      const modelKeys = ['MODEL_DEFAULT_MODEL', 'MODEL_BASE_URL', 'MODEL_API_KEY', 'LLM_HEADER_x_opencode_session'];
+      const modelKeys = ['MODEL_NAME', 'MODEL_DEFAULT_MODEL', 'MODEL_BASE_URL', 'MODEL_API_KEY', 'LLM_HEADER_x_opencode_session'];
       const saved = Object.fromEntries(modelKeys.map(k => [k, process.env[k]]));
       for (const k of modelKeys) delete process.env[k];
       try {
@@ -106,6 +106,7 @@ const ENGINES = (process.env.WORKER_CONTRACT_ENGINES ?? 'pi').split(',').map(s =
 
 for (const name of ENGINES) {
   const launcher = LAUNCHERS[name];
+  const engineId = name === 'pi' ? 'sage-pi' : name;
   test(`worker-local/1 contract — ${name}`, async (t) => {
     assert(launcher, `unknown engine ${name}`);
     const ctx = await launcher();
@@ -127,7 +128,7 @@ for (const name of ENGINES) {
         assert.ok(id.storeId && id.bootId);
         manifest = (await call('/worker-host/v1/manifest')).body;
         assert.equal(manifest.schemaVersion, 'worker-host/1');
-        assert.equal(manifest.engine?.id, name);
+        assert.equal(manifest.engine?.id, engineId);
         assert.ok(manifest.contracts.includes('worker-local/1') && manifest.contracts.includes('worker-host/1'));
         assert.ok(Array.isArray(manifest.supportedPaths) && manifest.supportedPaths.length > 0);
         const caps = manifest.capabilities?.items ?? manifest.capabilities;
@@ -164,9 +165,9 @@ for (const name of ENGINES) {
           assert.equal(m.currentAvailability, 'UNCONFIGURED');
         }
         try {
-          const pf = await c.call('/task-preflights', { projectId: ctx.projectId ?? 'contract-demo', engineId: name });
+          const pf = await c.call('/task-preflights', { projectId: ctx.projectId ?? 'contract-demo', engineId });
           assert.ok(pf.status < 500 && pf.body?.optionsRevision);
-          const body = { requestKey: 'contract-refuse-' + name, projectId: ctx.projectId ?? 'contract-demo', engineId: pf.body.engineId ?? name, optionsRevision: pf.body.optionsRevision, instruction: 'must not dispatch' };
+          const body = { requestKey: 'contract-refuse-' + name, projectId: ctx.projectId ?? 'contract-demo', engineId: pf.body.engineId ?? engineId, optionsRevision: pf.body.optionsRevision, instruction: 'must not dispatch' };
           const denied = await c.call('/tasks', body);
           assert.ok(denied.status >= 400 && denied.status < 500, `refusal status ${denied.status}`);
           assert.ok(typeof denied.body?.code === 'string' && denied.body.code.length > 0);
@@ -179,7 +180,7 @@ for (const name of ENGINES) {
       });
 
       await t.test('A6 requestKey must equal Idempotency-Key header', async () => {
-        const r = await call('/tasks', { requestKey: 'contract-mismatch-' + name, projectId: ctx.projectId ?? 'contract-demo', engineId: name },
+        const r = await call('/tasks', { requestKey: 'contract-mismatch-' + name, projectId: ctx.projectId ?? 'contract-demo', engineId },
           { 'Idempotency-Key': 'different-key' });
         assert.equal(r.status, 409);
         assert.equal(r.body?.code, 'KEY_MISMATCH');
@@ -187,9 +188,9 @@ for (const name of ENGINES) {
 
       await t.test('B execution contract (deterministic executor)', async (bt) => {
         if (!ctx.det) { bt.skip('no deterministic executor for this engine'); return; }
-        const pf = (await call('/task-preflights', { projectId: ctx.projectId, engineId: name })).body;
+        const pf = (await call('/task-preflights', { projectId: ctx.projectId, engineId })).body;
         const create = async (instruction, key) => {
-          const r = await call('/tasks', { requestKey: key, projectId: ctx.projectId, engineId: name, optionsRevision: pf.optionsRevision, instruction });
+          const r = await call('/tasks', { requestKey: key, projectId: ctx.projectId, engineId, optionsRevision: pf.optionsRevision, instruction });
           assert.equal(r.status, 202, r.text);
           return r.body;
         };
@@ -221,7 +222,7 @@ for (const name of ENGINES) {
         assert.ok(Array.isArray(arts.body?.items ?? arts.body));
 
         // B2 requestKey idempotent replay returns original receipt, no second task
-        const replay = await call('/tasks', { requestKey: key, projectId: ctx.projectId, engineId: name, optionsRevision: pf.optionsRevision, instruction: 'contract-basic-turn' });
+        const replay = await call('/tasks', { requestKey: key, projectId: ctx.projectId, engineId, optionsRevision: pf.optionsRevision, instruction: 'contract-basic-turn' });
         assert.equal(replay.body?.taskId, receipt.taskId);
         const op = (await call('/task-requests/' + encodeURIComponent(key))).body;
         assert.equal(op?.taskId ?? op?.receipt?.taskId, receipt.taskId);

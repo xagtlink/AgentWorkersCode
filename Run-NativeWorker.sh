@@ -7,7 +7,7 @@ usage() {
 Usage: Run-NativeWorker.sh --engine pi|codex --state DIR [options]
   --initialize --project GIT_ROOT [--project-id ID]
   --port PORT                         Default: an ephemeral loopback port
-  --model MODEL --model-base-url URL   Or inherit MODEL_DEFAULT_MODEL/MODEL_BASE_URL
+  --model MODEL --model-base-url URL   Or inherit MODEL_NAME/MODEL_BASE_URL
   --codex-executable FILE              Pinned app-server, required for Codex init
   --codex-host-executable FILE         Built Rust Worker host
   --codex-tool-profile PROFILE         macos-runner-v1 (default), macos-in-process-v1 or native
@@ -23,6 +23,7 @@ value() { [ "$#" -ge 2 ] && [ -n "$2" ] || fail "OPTION_VALUE_REQUIRED: $1"; }
 
 engine='' state='' project='' project_id='project' port='0' initialize=0
 codex_executable='' codex_host='' codex_tool_profile='macos-runner-v1' pi_execution_profile='macos-runner-v1' command_runner=''
+export MODEL_NAME="${MODEL_NAME-${MODEL_DEFAULT_MODEL:-}}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --engine) value "$@"; engine="$2"; shift 2 ;;
@@ -30,7 +31,7 @@ while [ "$#" -gt 0 ]; do
     --project) value "$@"; project="$2"; shift 2 ;;
     --project-id) value "$@"; project_id="$2"; shift 2 ;;
     --port) value "$@"; port="$2"; shift 2 ;;
-    --model) value "$@"; export MODEL_DEFAULT_MODEL="$2"; shift 2 ;;
+    --model) value "$@"; export MODEL_NAME="$2"; shift 2 ;;
     --model-base-url) value "$@"; export MODEL_BASE_URL="$2"; shift 2 ;;
     --codex-executable) value "$@"; codex_executable="$2"; shift 2 ;;
     --codex-host-executable) value "$@"; codex_host="$2"; shift 2 ;;
@@ -57,7 +58,7 @@ script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
 if [ -z "$command_runner" ]; then command_runner="$script_dir/command-runner/main.mjs"; fi
 if [ "$initialize" -eq 1 ]; then
   [ -n "$project" ] || fail 'INITIALIZE_REQUIRES_PROJECT'
-  [ -n "${MODEL_DEFAULT_MODEL:-}" ] && [ -n "${MODEL_BASE_URL:-}" ] || fail 'EXPLICIT_MODEL_BINDING_REQUIRED'
+  [ -n "${MODEL_NAME:-}" ] && [ -n "${MODEL_BASE_URL:-}" ] || fail 'EXPLICIT_MODEL_BINDING_REQUIRED'
   for marker in registry.json ledger.sqlite worker.sqlite; do
     [ ! -e "$state/$marker" ] || fail 'LOCAL_STATE_ALREADY_INITIALIZED: start without --initialize'
   done
@@ -81,7 +82,7 @@ fi
 [ -n "$codex_host" ] && [ -x "$codex_host" ] || fail 'BUILD_CODEX_HOST_FIRST: or supply --codex-host-executable'
 if [ "$initialize" -eq 1 ]; then
   [ -n "$codex_executable" ] && [ -x "$codex_executable" ] || fail 'PINNED_CODEX_EXECUTABLE_REQUIRED'
-  init_args=(init --state "$state" --executable "$codex_executable" --project "$project" --project-id "$project_id" --model "$MODEL_DEFAULT_MODEL" --base-url "$MODEL_BASE_URL" --tool-profile "$codex_tool_profile")
+  init_args=(init --state "$state" --executable "$codex_executable" --project "$project" --project-id "$project_id" --model "$MODEL_NAME" --base-url "$MODEL_BASE_URL" --tool-profile "$codex_tool_profile")
   if [ "$codex_tool_profile" = 'macos-runner-v1' ]; then
     [ -f "$command_runner" ] || fail 'COMMAND_RUNNER_REQUIRED'
     init_args+=(--command-runner "$command_runner")

@@ -2,3 +2,9 @@ allowBuilds:
   '@google/genai': true
   koffi: true
   protobufjs: true
+overrides:
+  'cross-spawn': '7.1.2'
+  'minimatch': '11.0.22'
+  'semver': '7.8.6'
+  '@earendil-works/pi-coding-agent>undici': '8.14.1'
+  'ws@8': '8.23.4'

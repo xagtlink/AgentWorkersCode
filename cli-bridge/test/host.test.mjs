@@ -1338,6 +1338,19 @@ test('claude protocol lane: permission prompt tool, AskUserQuestion not banned',
 // MCP is absent) headless -p can't answer the vendor card: AskUserQuestion
 // fires into a void and the model never reaches mcp__files__ask_user (rollout
 // evidence: 10-18 native calls, zero MCP calls). Deny it outright and say so.
+for (const setting of [undefined, 'on', 'off']) {
+  test('claude off lane requires explicit approval bypass: ' + (setting ?? 'unset'), async () => {
+    const h = await serve({}, null, 'claude', null, setting ? ['--skip-permissions', setting] : []);
+    try {
+      stageHooks(h.home, 'claude', { channel: 'off' });
+      assert.equal((await h.call('/local/v1/identity')).body.skipPermissions, setting === 'on');
+      assert.equal((await h.launch('check approval mode')).status, 200);
+      await wait(() => h.argvLines().length > 0);
+      assert.equal(h.argvLines()[0].includes('--dangerously-skip-permissions'), setting === 'on');
+    } finally { h.close(); }
+  });
+}
+
 test('claude off lane: spawn denies AskUserQuestion and points at the phone card tool', async () => {
   const h = await serve();
   try {

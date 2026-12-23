@@ -46,8 +46,8 @@ enum Action {
         project: PathBuf,
         #[arg(long)]
         project_id: String,
-        #[arg(long, env = "MODEL_DEFAULT_MODEL")]
-        model: String,
+        #[arg(long, env = "MODEL_NAME")]
+        model: Option<String>,
         #[arg(long, env = "MODEL_BASE_URL")]
         base_url: String,
         /// Explicit macOS in-process apply_patch profile, or the existing native tool profile.
@@ -354,6 +354,9 @@ pub async fn main() -> Result<()> {
             runner_node,
             policy_presets,
         } => {
+            let model = model
+                .or_else(|| std::env::var("MODEL_DEFAULT_MODEL").ok())
+                .unwrap_or_default();
             let _lock = lock(&state)?;
             if state.join("registry.json").exists()
                 || state.join("profile").exists()

@@ -184,6 +184,7 @@ test('claude-desktop lists app metadata + claims marked transcripts', async () =
 test('claude-desktop spawn argv: -p stream-json + --resume', async () => {
   const ad = await loadAdapter('claude-desktop', fakeHome());
   const fresh = ad.spawn.argv('go', null, {}, { model: '', skip: '' });
+  assert.ok(!fresh.includes('--dangerously-skip-permissions'));
   assert.deepEqual(fresh.slice(0, 2), ['-p', 'go']);
   assert.ok(fresh.includes('stream-json'));
   const cont = ad.spawn.argv('go2', 'SID-3', {}, { model: '', skip: '' });

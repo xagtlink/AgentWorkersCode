@@ -19,7 +19,7 @@ jobs:
       - name: Scan
         run: |
           "$RUNNER_TEMP/gitleaks" git . --log-opts=HEAD --config .gitleaks.toml --redact=100
-          if git ls-files | grep -Ei '(^|/)(files\.key|ledger\.json|env\.properties|[^/]+\.(db|sqlite)(-wal|-shm)?)$'; then
+          if git ls-files | grep -Ei '(^|/)(files\.key|ledger\.json|env\.properties|[^/]+\.(db|sqlite3?)(-wal|-shm|-journal)?)$'; then
             echo 'Runtime state must stay outside Git.'
             exit 1
           fi

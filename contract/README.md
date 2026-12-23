@@ -9,14 +9,14 @@
 
 ```sh
 # pi（自启动：进程内 PiHost + fixture-child，确定性，不发模型请求）
-cd ../pi && pnpm build   # 需 dist/
+(cd ../pi && npm run build)   # 需 dist/
 node --test local-contract.test.mjs
 
 # 同时跑 codex（需外部提供已构建 host 二进制 + 初始化 state 模板）
 WORKER_CONTRACT_ENGINES=pi,codex \
 CODEX_HOST_EXE=/path/to/codex-host \
 CODEX_STATE_TEMPLATE=/path/to/initialized-state \
-CODEX_PROJECT_ID=<模板内 projectId> \
+CODEX_PROJECT_ID='my-project' \
 node --test local-contract.test.mjs
 ```
 

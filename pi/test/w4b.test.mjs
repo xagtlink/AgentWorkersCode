@@ -59,7 +59,11 @@ test('mcpServers validation: shape, namespace clash, secret env names, env indir
     assert.equal(s.host.store.tasks().length, 0, 'rejected admissions create no task');
     const ok = await create(s.call, 'hello', { mcpServers: [{ id: 'fixsrv', command: process.execPath, args: [mcpFixture], env: { FIXTURE_FLAG: 'literal' } }] });
     assert.equal(ok.status, 202);
-    assert.deepEqual(s.host.store.task(ok.taskId).mcpServers, [{ id: 'fixsrv', command: process.execPath, args: [mcpFixture], env: { FIXTURE_FLAG: 'literal' } }]);
+    const servers = s.host.store.task(ok.taskId).mcpServers;
+    assert.deepEqual(servers.map(server => server.id), ['fixsrv', 'files']);
+    assert.deepEqual(servers[0], { id: 'fixsrv', command: process.execPath, args: [mcpFixture], env: { FIXTURE_FLAG: 'literal' } });
+    assert.equal(servers[1].env.PAC_TASK_ID, ok.taskId);
+    assert.equal(servers[1].env.PAC_STORE_ID, s.host.store.identity.storeId);
     await wait(async () => (await s.call('/tasks/' + ok.taskId)).body.state === 'SUCCEEDED');
     const declared = (await events(s.call, ok.taskId)).find(e => e.kind === 'mcp.declared');
     assert.equal(declared.server, 'fixsrv'); assert.deepEqual(declared.envKeys, ['FIXTURE_FLAG']);

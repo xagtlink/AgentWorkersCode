@@ -21,3 +21,20 @@ Thumbs.db
 *.zip
 *.tar
 *.tar.gz
+
+# Local credentials, task ledgers and database sidecars
+env.properties
+files.key
+ledger.json
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+.env
+.env.*
+!.env.example
