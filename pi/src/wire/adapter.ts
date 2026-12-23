@@ -1,3 +1,4 @@
+import { ENGINE_ID } from '../engine-id.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { existsSync } from 'node:fs';
@@ -54,7 +55,7 @@ export interface WireAdapterConfig {
   workerId: string;
   deploymentId: string;
   imageDigest?: string;
-  /** engineId sent to the /local/v1 host in preflight/create ('pi' or 'codex'). */
+  /** engineId sent to the /local/v1 host in preflight/create (hosted default: 'sage-pi'). */
   localEngineId?: string;
   /** wire projectId / workspaceId → local Pi project id; '*' is the fallback. */
   projects?: ProjectMap;
@@ -110,7 +111,7 @@ export class EnterpriseWireAdapter {
       recoveryMaxAttempts: cfg.recoveryMaxAttempts ?? 8,
       recoveryGrantTtlMillis: cfg.recoveryGrantTtlMillis ?? 60_000,
       stateDir: cfg.stateDir, controlPlaneUrl: cfg.controlPlaneUrl, workerToken: cfg.workerToken,
-      localUrl: cfg.localUrl, localToken: cfg.localToken, localEngineId: cfg.localEngineId ?? 'pi',
+      localUrl: cfg.localUrl, localToken: cfg.localToken, localEngineId: cfg.localEngineId ?? ENGINE_ID,
       workerId: cfg.workerId, deploymentId: cfg.deploymentId,
       projects: cfg.projects, executionProfiles: cfg.executionProfiles,
       fetchImpl: cfg.fetchImpl, log: cfg.log, imageDigest: cfg.imageDigest,

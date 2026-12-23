@@ -13,15 +13,14 @@ Use Rust with a working native linker and C compiler (SQLite is bundled). `Cargo
 .\codex\scripts\build.ps1 -LlvmMingwHome <portable-llvm-mingw-directory>
 
 # MODEL_* / WORKER_LOCAL_TOKEN come from the environment (or a local loader you dot-source)
-$env:MODEL_DEFAULT_MODEL = 'deepseek-v4.1-flash'
-$env:MODEL_BASE_URL = 'https://opencode.ai/zen/go/v1'
+# Inherit MODEL_NAME, MODEL_BASE_URL and MODEL_API_KEY from the environment.
 .\codex\target\debug\codex-native-worker.exe init `
   --state .local\codex-worker --executable <absolute-pinned-codex.exe> `
   --project <committed-git-root> --project-id my-project
 .\codex\scripts\start.ps1 -State .local\codex-worker -Port 18732
 ```
 
-`init` requires explicit `--model`/`--base-url` or their `MODEL_DEFAULT_MODEL`/`MODEL_BASE_URL` environment values. There is no silent provider fallback. `MODEL_API_KEY` and any configured `LLM_HEADER_*` values stay in the environment; generated TOML stores variable names only. For this endpoint the centrally configured `LLM_HEADER_x_opencode_session` supplies its required session header. The shell environment inherits core operating-system variables and explicitly excludes model keys, model headers and host credentials.
+`init` requires explicit `--model`/`--base-url` or their `MODEL_NAME`/`MODEL_BASE_URL` environment values. There is no silent provider fallback. `MODEL_API_KEY` and any configured `LLM_HEADER_*` values stay in the environment; generated TOML stores variable names only. For this endpoint the centrally configured `LLM_HEADER_x_opencode_session` supplies its required session header. The shell environment inherits core operating-system variables and explicitly excludes model keys, model headers and host credentials.
 
 `serve` requires an owner token of at least 24 characters in `WORKER_LOCAL_TOKEN` (or the name selected by `--token-env`). Store credentials only through the repository's central environment tooling. Never put them in registry/profile/source files. The listener binds `127.0.0.1`; every request requires bearer authentication. `X-Worker-Local-Store` rejects a changed source identity. `Idempotency-Key` must equal a mutating request's `requestKey`.
 
@@ -42,7 +41,7 @@ On macOS **27.0.1 (26A434), arm64**, Rust **1.99.1** built and tested this host 
 ```sh
 workers/codex/scripts/build.sh --release
 workers/codex/scripts/build.sh --test
-# MODEL_DEFAULT_MODEL / MODEL_BASE_URL / MODEL_API_KEY and any LLM_HEADER_*
+# MODEL_NAME / MODEL_BASE_URL / MODEL_API_KEY and any LLM_HEADER_*
 # values are injected through the caller's approved environment loader.
 workers/codex/target/release/codex-native-worker init \
   --state /absolute/owned/codex-state --executable /absolute/pinned/codex \

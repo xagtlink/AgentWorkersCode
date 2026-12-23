@@ -6,6 +6,7 @@
  * sealed artifacts. requestKeys are deterministic per wire identity so
  * an adapter restart replays the SAME local intent idempotently.
  */
+import { ENGINE_ID } from '../engine-id.js';
 export class LocalError extends Error {
   constructor(readonly code: string, readonly status: number, message: string) { super(message); this.name = 'LocalError'; }
 }
@@ -54,7 +55,7 @@ export class LocalHostClient {
   projects() { return this.call('GET', '/local/v1/projects'); }
   engines() { return this.call('GET', '/local/v1/engines'); }
   manifest() { return this.call('GET', '/worker-host/v1/manifest'); }
-  preflight(projectId: string, engineId = 'pi') { return this.call('POST', '/local/v1/task-preflights', { projectId, engineId }); }
+  preflight(projectId: string, engineId: string = ENGINE_ID) { return this.call('POST', '/local/v1/task-preflights', { projectId, engineId }); }
   /** 202 op receipt — {state:'ACCEPTED', taskId, launchState, ...}. */
   createTask(body: LocalRow) { return this.call('POST', '/local/v1/tasks', body); }
   taskDetail(taskId: string) { return this.call('GET', '/local/v1/tasks/' + encodeURIComponent(taskId)); }

@@ -39,7 +39,6 @@ Steering targets the running turn. A queued prompt runs as a separate turn in th
 For an explicitly managed host, load the machine's central environment in each PowerShell terminal by dot-sourcing your local environment script, for example `. "C:\path\to\env.ps1"`. The host needs the configured model endpoint, model key and a local owner token. The CLI and desktop authenticate with the same `WORKER_LOCAL_TOKEN`. After building the Worker with `npm run build`, start it from the Worker package directory with a registered Git repository:
 
 ```powershell
-$env:MODEL_DEFAULT_MODEL = $env:MODEL_NAME
 node dist/host/main.js init --state .local/pi-direct --project D:\your\git-project --project-id project
 node dist/host/main.js serve --state .local/pi-direct --port 18731 --discovery standalone
 ```
@@ -66,7 +65,7 @@ Each boundary builds a Git tree in the owned clone using a private index and pub
 cd pi
 npm ci
 npm test
-# MODEL_API_KEY, MODEL_DEFAULT_MODEL, MODEL_BASE_URL and WORKER_LOCAL_TOKEN
+# MODEL_API_KEY, MODEL_NAME, MODEL_BASE_URL and WORKER_LOCAL_TOKEN
 # must already be set in the environment. No secret files are created here.
 node dist/host/main.js init --state .local/pi-host --project D:\your\git-project --project-id project
 node dist/host/main.js serve --state .local/pi-host --port 18731
@@ -154,6 +153,8 @@ Endpoints implemented: `registrations`, `heartbeats`, `commands` long-poll (≤2
 
 Artifact blobs are delivered through `upload-intents`: intent → PUT bytes → `complete` with the sha256 digest; rows already `UPLOADED` resume at the complete step. R11 credential hygiene holds: cross-origin upload targets receive **no** worker `Authorization` and no `recoverySessionId`/`recoveryTicket` parameters, while same-origin control-plane requests carry the worker bearer. JSON field names, path shapes, `sha256:` digest format and canonical-JSON hashing mirror the Java `agent-worker-protocol`/daemon contract, and project mapping is an explicit config table — no implicit project binding.
 
+The embedded host uses local engine ID `sage-pi` and enterprise provider `pi`. For a stock external Pi use `localEngineId: "pi"`.
+
 The daemon can also front an **external** `/local/v1` host process — the adapter is engine-agnostic and speaks only `/local/v1`; `localEngineId` selects the engine id sent in preflight/create. `host.external = {command, args?, readyPattern?, tokenEnv?, env?, state?, readyTimeoutMillis?}` spawns the child with a generated ≥24-char bearer exported under `tokenEnv` (default `WORKER_LOCAL_TOKEN`), scrapes the first stdout line matching `readyPattern` (default `/LOCAL_TASK_READY (http:\/\/127\.0\.0\.1:\d+)/`) for the bound URL, and runs the adapter unchanged. `host.codex = {hostExecutable, state, executable?, init?, port?, tokenEnv?, env?, readyTimeoutMillis?}` is sugar mapping to `codex-native-worker serve --state <dir> --port <0> --token-env <name>`; `state` must be an initialized state dir (template copy or `init` run — `executable` + `init:{project,projectId,model,baseUrl}` perform a one-time `init` when `registry.json` is absent), and codex mode defaults `localEngineId='codex'`, `capabilities.providers=['codex']`, `executionProfiles=['codex.standard']`. Teardown is honest: `stop()` drains the adapter, then kills the spawned host and awaits its exit; a host dying while the daemon is up resolves `hostExit` and the standalone process exits non-zero — no silent zombie.
 
 External-mode coverage: `test/fixture-local-stub.mjs` (a trivial spawned `/local/v1` responder, not a real engine) proves the spawn/ready-parse/generated-token plumbing through register→startTask→events→artifacts→finish, and that a child crash surfaces on `hostExit` rather than being absorbed. The **real** `codex-native-worker.exe` debug build was booted under the daemon against a copied `.local/codex-w4b-template` state: registration advertised `providers:['codex']`/`['codex.standard']`, the generated token was enforced by the Rust host (401 without it), `drain` receipted STARTED, and — with `MODEL_API_KEY`/`LLM_HEADER_*` present — a real `startTask` ran the pinned engine end-to-end: `deepseek-v4.1-flash` wrote `out.txt`, its command approvals were answered through the host's local `input-requests` surface as an operator lane (the wire declares `approval:false`; **no** approval bridging through the wire protocol exists), the sealed artifact plus manifest uploaded, and the finish reached `DELIVERY_ACCEPTED`. NOT RUN: a live enterprise control plane, `approvalDecision`→input-request bridging, and codex execution beyond the happy-path write task.
@@ -170,8 +171,7 @@ To repeat the selected model test:
 
 ```powershell
 $env:MODEL_API_KEY='<your-model-api-key>'
-$env:MODEL_DEFAULT_MODEL='deepseek-v4.1-flash'
-$env:MODEL_BASE_URL='https://opencode.ai/zen/go/v1'
+# Inherit MODEL_NAME, MODEL_BASE_URL and MODEL_API_KEY from the environment.
 npm run test:model
 ```
 

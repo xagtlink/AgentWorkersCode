@@ -23,11 +23,12 @@ import { executionProfile, IN_PROCESS_PROFILE, RUNNER_PROFILE, isNoForkProfile, 
 import { engineBinding } from './provenance.js';
 import { CommandRunner, RunnerRequestRejected } from './runner.js';
 import { MacTaskTools } from './mac-tools.js';
+import { ENGINE_ID } from '../engine-id.js';
 import { TaskSurfaces } from './task-surfaces.js';
 
 export const PI_VERSION = '1.4.0';
-// Our hosted variant reports sage-pi; a customer's stock pi install reports pi.
-export const ENGINE_ID = 'sage-pi';
+export { ENGINE_ID };
+const configuredModel = () => (process.env.MODEL_NAME ?? process.env.MODEL_DEFAULT_MODEL)?.trim();
 type Live = { freshCheckout?: boolean; preview?: { commandId: string; text: string; seq: number; truncated: boolean }; child: ChildProcess; stopping: boolean; ready: boolean; pending: Map<string, string>; stopped?: boolean; job?: WindowsJob; mac?: MacOwnership; pauseWaiters: Map<string, (reply: any) => void>; resumeWaiters: Map<string, (reply: any) => void>; runners?: Map<string, Promise<CommandRunner>>; runnerAdmissionClosed?: boolean; runnerProof?: Row };
 const quiescenceMethod = process.platform === 'win32' ? 'WINDOWS_JOB_ACTIVE_ZERO' : process.platform === 'darwin' ? MAC_QUIESCENCE_METHOD : 'OWNED_PROCESS_GROUP';
 /** A host-owned pipe session bound to a task workspace. Never a PTY: no ConPTY exists
@@ -214,7 +215,7 @@ export class PiHost {
   private executionAvailability() {
     if (this.config.childModule) return { available: true, availability: 'AVAILABLE', reasonCode: null };
     const entry = this.models()[0];
-    if (!process.env.MODEL_DEFAULT_MODEL || !process.env.MODEL_BASE_URL) return { available: false, availability: 'UNCONFIGURED', reasonCode: 'MODEL_BINDING_UNCONFIGURED' };
+    if (!configuredModel() || !process.env.MODEL_BASE_URL) return { available: false, availability: 'UNCONFIGURED', reasonCode: 'MODEL_BINDING_UNCONFIGURED' };
     if (!process.env[entry.apiKeyEnv ?? 'MODEL_API_KEY']) return { available: false, availability: 'UNCONFIGURED', reasonCode: 'MODEL_AUTH_UNAVAILABLE' };
     let base: URL; try { base = new URL(entry.baseUrl); if (!['http:', 'https:'].includes(base.protocol)) throw new Error(); } catch { return { available: false, availability: 'UNCONFIGURED', reasonCode: 'MODEL_BASE_URL_INVALID' }; }
     if (base.hostname === 'opencode.ai' && !process.env.LLM_HEADER_x_opencode_session) return { available: false, availability: 'UNCONFIGURED', reasonCode: 'MODEL_HEADER_UNCONFIGURED' };
@@ -236,8 +237,8 @@ export class PiHost {
    *  the common case. */
   private models(): Row[] {
     const fallback: Row = {
-      name: process.env.MODEL_DEFAULT_MODEL ?? 'fixture-model',
-      displayName: process.env.MODEL_DEFAULT_MODEL ?? 'fixture-model',
+      name: configuredModel() ?? 'fixture-model',
+      displayName: configuredModel() ?? 'fixture-model',
       baseUrl: process.env.MODEL_BASE_URL ?? 'http://127.0.0.1:1',
       apiKeyEnv: 'MODEL_API_KEY',
       headerEnvKeys: Object.keys(process.env).filter(k => k.startsWith('LLM_HEADER_')),
@@ -3103,13 +3104,17 @@ export class PiHost {
   private commandReceipt(o: Row) { return { requestKey: o.requestKey, kind: o.kind ?? 'TASK_CREATE', state: o.state, acceptedAt: o.acceptedAt, dispatchStartedAt: o.dispatchStartedAt, consumedAt: o.consumedAt, detail: o.detail, resumeVia: o.resumeVia, sourceSegmentId: o.sourceSegmentId }; }
   audit(task: Row) {
     const ops = this.taskOperations(task.taskId);
-    const items = this.taskEvents(task.taskId).map(e => { const item: Row = { seq: e.seq, kind: e.kind, occurredAt: e.occurredAt, segmentId: e.segmentId, nativeSessionId: e.nativeSessionId, nativeTurnId: e.nativeTurnId, targetCommandId: e.targetCommandId }; for (const [k, v] of Object.entries(e)) if (!['seq', 'cursor', 'sequence', 'kind', 'occurredAt', 'taskId', 'generation', 'segmentId', 'nativeSessionId', 'nativeTurnId', 'targetCommandId', 'text', 'delta'].includes(k)) item[k] = v; return item; });
+    const items = this.taskEvents(task.taskId).map(e => { const item: Row = { seq: e.seq, kind: e.kind, occurredAt: e.occurredAt, segmentId: e.segmentId, nativeSessionId: e.nativeSessionId, nativeTurnId: e.nativeTurnId, targetCommandId: e.targetCommandId }; for (const [k, v] of Object.entries(e)) if (!['seq', 'cursor', 'sequence', 'kind', 'occurredAt', 'taskId', 'generation', 'segmentId', 'nativeSessionId', 'nativeTurnId', 'targetCommandId', 'text', 'delta', 'detail', 'result', 'resultPreview', 'command'].includes(k)) item[k] = v; return item; });
     const manifests = [...(task.artifactManifest ? [task.artifactManifest] : []), ...(task.artifactHistory ?? [])];
     return { schemaVersion: 'worker-audit/1', taskId: task.taskId,
       runnerCommands: Object.values(task.runnerCommands ?? {}).map((r: any) => ({ requestKey: r.requestKey, contextId: r.contextId, toolCallId: r.toolCallId, toolName: r.toolName, binding: r.binding, bodyDigest: r.bodyDigest, status: r.status, acceptedAt: r.acceptedAt, settledAt: r.settledAt, reasonCode: r.reasonCode, receipt: r.receipt ? { commandId: r.receipt.commandId, status: r.receipt.status, exitCode: r.receipt.exitCode, signal: r.receipt.signal, stdout: this.bodyRef(r.receipt.stdout ?? '', 'runner/' + r.requestKey + '/stdout'), stderr: this.bodyRef(r.receipt.stderr ?? '', 'runner/' + r.requestKey + '/stderr'), buildSucceeded: r.receipt.buildSucceeded, tests: r.receipt.tests, stopProof: r.receipt.stopProof } : undefined })),
       subject: { requestKey: ops.find(o => !o.kind)?.requestKey ?? null, client: 'worker-local/1', projectId: task.projectId, engineId: ENGINE_ID },
       commands: ops.map(o => this.commandReceipt(o)), items,
-      effects: [...Object.entries(task.effects ?? {}).map(([toolCallId, e]: any) => ({ toolCallId, segmentId: task.segmentId, ...e })), ...(task.effectSegments ?? []).flatMap((s: any) => Object.entries(s.effects).map(([toolCallId, e]: any) => ({ toolCallId, segmentId: s.segmentId, ...e })))],
+      effects: [{ segmentId: task.segmentId, effects: task.effects }, ...(task.effectSegments ?? [])]
+        .flatMap(segment => Object.entries(segment.effects ?? {}).map(([toolCallId, effect]: any) => ({
+          toolCallId, segmentId: segment.segmentId, toolName: effect.toolName, status: effect.status,
+          startedAt: effect.startedAt, settledAt: effect.settledAt, isError: effect.isError,
+        }))),
       artifacts: manifests.flatMap((m: any) => m.items.map((i: any) => ({ artifactId: i.artifactId, path: i.path, sha256: i.sha256, size: i.size, status: i.status, segmentId: m.segmentId }))),
       stateTransitions: Object.entries(task.turns ?? {}).map(([commandId, t]: any) => ({ commandId, state: t.state, nativeTurnId: t.nativeTurnId })),
       usage: { ...task.usage, source: 'ENGINE_REPORTED' }, budget: task.budget ?? null, coverage: 'DURABLE_FACTS_NO_BODIES' };

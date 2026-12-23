@@ -1,3 +1,4 @@
+import { ENGINE_ID } from '../engine-id.js';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -262,7 +263,7 @@ export async function startDaemon(cfg: WireDaemonConfig, opts: { workerToken?: s
     deploymentId: cfg.deploymentId,
     imageDigest: cfg.imageDigest,
     projects: cfg.projects,
-    localEngineId: cfg.localEngineId ?? (codex ? 'codex' : 'pi'),
+    localEngineId: cfg.localEngineId ?? (codex ? 'codex' : external ? 'pi' : ENGINE_ID),
     executionProfiles: cfg.executionProfiles ?? (codex ? ['codex.standard'] : undefined),
     capabilities: (codex ? { providers: ['codex'], ...(cfg.capabilities ?? {}) } : cfg.capabilities) as any,
     heartbeatMillis: cfg.heartbeatMillis,

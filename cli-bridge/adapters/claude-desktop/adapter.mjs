@@ -222,6 +222,9 @@ const writeMeta = (file, meta) => {
   } catch {}
 };
 
+// Record only the permissions actually granted to this turn. A desktop
+// transcript must not turn into blanket approval when reopened in the app.
+const openTurns = new WeakSet();
 const registerMeta = (task, cliSessionId, cwd) => {
   const dir = localMetaDir();
   if (!dir || !cliSessionId || !cwd || metaFileFor(cliSessionId)) return;
@@ -240,9 +243,9 @@ const registerMeta = (task, cliSessionId, cwd) => {
     effort: task?.effort ?? 'medium',
     isArchived: false,
     title, titleSource: 'auto',
-    permissionMode: 'bypassPermissions',
+    permissionMode: openTurns.has(task) ? 'bypassPermissions' : 'default',
     enabledMcpTools: {}, remoteMcpServersConfig: [],
-    chromePermissionMode: 'skip_all_permission_checks',
+    ...(openTurns.has(task) ? { chromePermissionMode: 'skip_all_permission_checks' } : {}),
     completedTurns: 0,
   });
 };
@@ -368,16 +371,20 @@ export default {
         ? (task.mcpToolsAnnounced = true, instruction + ctx.files.note())
         : instruction;
       const model = task?.model ?? (task?.sharedSession && sessionId ? undefined : ctx?.model);
+      const permissions = task?.botExecution ? ctx.botClaudePermissions(task, files) : protocol
+        ? ['--permission-prompt-tool', 'mcp__files__permission_prompt']
+        : [
+          ...((ctx?.skip === 'on' || (!ctx?.skip && task?.accessMode === 'open')) &&
+            (!needsPrompt || task?.accessMode === 'open') ? ['--dangerously-skip-permissions'] : []),
+          '--disallowedTools', 'AskUserQuestion',
+        ];
+      if (task && permissions.includes('--dangerously-skip-permissions')) openTurns.add(task);
+      else if (task) openTurns.delete(task);
       return [
         '-p', prompt, '--output-format', 'stream-json', '--verbose',
         '--include-partial-messages',
         ...(injFile ? ['--settings', injFile] : []),
-        ...(task?.botExecution ? ctx.botClaudePermissions(task, files) : protocol
-          ? ['--permission-prompt-tool', 'mcp__files__permission_prompt']
-          : [
-            ...(ctx?.skip === 'off' || (needsPrompt && task?.accessMode !== 'open') ? [] : ['--dangerously-skip-permissions']),
-            '--disallowedTools', 'AskUserQuestion',
-          ]),
+        ...permissions,
         ...(model ? ['--model', model] : []),
         ...(task?.effort ? ['--effort', task.effort] : []),
         ...(sessionId ? ['--resume', sessionId] : []),

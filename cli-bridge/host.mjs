@@ -1,4 +1,27 @@
 #!/usr/bin/env node
+/*!
+MIT License
+
+Copyright (c) 2026 wuzhangf@gmail.com
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
 /**
  * cli-bridge — thin worker-local/1 host driving a stock vendor CLI.
  *
@@ -65,8 +88,7 @@ const MODEL = opt.model ?? process.env.CLI_BRIDGE_MODEL ?? '';
 // unreliable; when set it replaces resolveBin() detection entirely.
 const EXECUTABLE = opt.executable ?? '';
 // --skip-permissions on|off: whether spawned turns bypass vendor tool
-// approval. Unset keeps per-engine defaults — claude skips (headless -p turns
-// cannot answer prompts), codex stays workspace-scoped.
+// approval. Missing settings never imply consent to bypass tool approval.
 const SKIP = opt['skip-permissions'] ?? '';
 // Last-resort codex model when ~/.codex/config.toml cannot be read; normally
 // the configured model itself is advertised (see cliConfiguredModel below).
@@ -450,7 +472,8 @@ const ENGINES = {
         ...(executionPolicy(task) ? botClaudePermissions(task, mcp) : protocol
           ? ['--permission-prompt-tool', 'mcp__files__permission_prompt']
           : [
-            ...(SKIP === 'off' || (needsPrompt && task?.accessMode !== 'open') ? [] : ['--dangerously-skip-permissions']),
+            ...((SKIP === 'on' || (!SKIP && task?.accessMode === 'open')) &&
+                (!needsPrompt || task?.accessMode === 'open') ? ['--dangerously-skip-permissions'] : []),
             // Headless -p cannot answer the vendor card: AskUserQuestion fires
             // into a void and the model never reaches mcp__files__ask_user (log
             // evidence: 10-18 native calls, zero MCP calls). Deny it outright so
@@ -3970,7 +3993,7 @@ const identity = () => ({
   schemaVersion: 'worker-host/1', storeId: ledger.storeId, storeGuard: 'HEADER_V1',
   bootId: BOOT_ID, currentAvailability: 'AVAILABLE',
   engine: { id: ENGINE, version: engineVersion },
-  skipPermissions: ENGINE === 'codex' ? SKIP === 'on' : SKIP !== 'off',
+  skipPermissions: SKIP === 'on',
   ...(adapterProblems.length ? { adapterProblems } : {}),
   contracts: ['worker-host/1', 'worker-local/1', 'mac-native-input/1'],
   supportedPaths: ['/local/v1', '/worker-host/v1/manifest'],
