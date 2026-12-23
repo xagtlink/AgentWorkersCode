@@ -137,8 +137,17 @@ test('ACP history serves tool activity and partial replies while awaiting approv
     assert.equal(waiting.body.live, true);
     assert.deepEqual(waiting.body.items.map(row => [row.kind ?? row.role, row.text]),
       [['user', 'ask permission'], ['tool_use', 'Read test file']]);
+    const taskMessages = async () => (await f.call(`/tasks/${taskId}/messages`)).body.items;
+    const pendingTool = (await taskMessages()).find(row => row.role === 'tool');
+    assert.equal(pendingTool.toolStatus, 'RUNNING');
     assert.equal((await respond(card)).status, 200);
     const next = await wait(pending);
+    const activeMessages = await taskMessages();
+    const completedTool = activeMessages.find(row => row.messageId === pendingTool.messageId);
+    assert.equal(completedTool.toolStatus, 'COMPLETED');
+    assert.ok(Number(completedTool.revision) > Number(pendingTool.revision));
+    const partialReply = activeMessages.find(row => row.role === 'assistant');
+    assert.equal(partialReply.text, 'answer:');
     assert.notEqual(next.inputRequestId, card.inputRequestId);
     const streaming = await f.call(path);
     assert.equal(streaming.body.live, true);
@@ -147,6 +156,10 @@ test('ACP history serves tool activity and partial replies while awaiting approv
     assert.ok(!f.calls().slice(before).some(row => ['session/list', 'session/load'].includes(row.method)));
     assert.equal((await respond(next)).status, 200);
     assert.equal((await f.terminal(taskId)).state, 'SUCCEEDED');
+    const completedReply = (await taskMessages()).find(row => row.messageId === partialReply.messageId);
+    assert.equal(completedReply.text, 'answer:ask permission');
+    assert.equal(completedReply.status, 'COMPLETED');
+    assert.ok(Number(completedReply.revision) > Number(partialReply.revision));
     const final = await f.call(path);
     assert.equal(final.body.live, undefined);
     assert.deepEqual(final.body.items.map(row => [row.id, row.text]),

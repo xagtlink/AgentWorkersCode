@@ -1791,6 +1791,11 @@ let liveSeqCounter = 0; // bumped on every live-tail mutation; transcript polls 
 const now = () => new Date().toISOString();
 const msgId = () => 'msg-' + randomUUID();
 
+const revisePublicRow = row => {
+  row.revision = String(Number(row.revision ?? 0) + 1);
+  row.updatedAt = now();
+};
+
 const task = (id) => ledger.tasks[id] ?? fail('REQUEST_NOT_FOUND', 404);
 
 /** One still-open transcript row (text deltas grow it in place; thinking
@@ -1819,7 +1824,7 @@ const growLive = (t, delta, role = 'assistant') => {
   const m = openRow(t, role);
   if (m) {
     if (m.text.length < 8192) m.text += delta;
-    m.updatedAt = now();
+    revisePublicRow(m);
     return m;
   }
   return pushRow(t, { role, text: delta });
@@ -1839,7 +1844,7 @@ const keyedRow = (t, key, role, fields = {}) => {
   for (const [k, v] of Object.entries(fields)) if (v !== undefined) row[k] = v;
   if (typeof row.text === 'string' && row.text.length > 8192) row.text = row.text.slice(0, 8192);
   if (typeof row.toolInput === 'string' && row.toolInput.length > 8192) row.toolInput = row.toolInput.slice(0, 8192);
-  row.updatedAt = now();
+  revisePublicRow(row);
   return row;
 };
 
@@ -1890,7 +1895,7 @@ const sealClaudeBlock = (task, row) => {
     if (row.toolStatus === 'RUNNING') row.toolStatus = 'COMPLETED';
     row.text = toolLine(row);
   }
-  row.updatedAt = now();
+  revisePublicRow(row);
   task.liveSeq = ++liveSeqCounter;
 };
 
@@ -1926,7 +1931,7 @@ const applyClaudeDelta = (task, event) => {
       delete row.toolInputJson;
       row.text = toolLine(row);
     } else return;
-    row.updatedAt = now();
+    revisePublicRow(row);
     task.liveSeq = ++liveSeqCounter;
   }
 };
@@ -1960,7 +1965,7 @@ const sealLive = (t, finalText) => {
   if (typeof finalText === 'string' && finalText.trim()) m.text = finalText;
   m.textComplete = true;
   m.status = 'COMPLETED';
-  m.updatedAt = now();
+  revisePublicRow(m);
   return true;
 };
 
@@ -1974,7 +1979,7 @@ const sealOpenRows = (t) => {
     m.textComplete = true;
     m.status = 'COMPLETED';
     if (m.toolStatus === 'RUNNING') m.toolStatus = 'INTERRUPTED';
-    m.updatedAt = now();
+    revisePublicRow(m);
   }
 };
 
@@ -5423,7 +5428,10 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         const all = t.publicMessages.map((m, i) => ({
           messageId: m.messageId,
           sequence: String(m.sequence ?? i + 1),
-          revision: String(m.revision ?? '0'),
+          // A phone may still hold revision 0 for a streamed row sealed by
+          // an older Worker. Republish its completed form at revision 1.
+          revision: m.textComplete === true && ['assistant', 'tool', 'thinking'].includes(m.role)
+            ? String(Math.max(1, Number(m.revision ?? 0))) : String(m.revision ?? '0'),
           role: m.role,
           ...(m.text !== undefined ? { text: m.text } : {}),
           textTruncated: m.textTruncated === true,
