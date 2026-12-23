@@ -116,6 +116,8 @@ async function fixture({ desktop = false, accept = true } = {}) {
         const id = randomUUID();
         append(session, body.text, `reply:${body.text.includes('Side question') ? 'side answer ANC-42' : body.text.includes('PRIOR-TRANSCRIPT') ? 'handoff ANC-42' : body.text}`, id);
         if (body.text === 'fail turn') session.outcome = 'AGENT_HOST_TURN_OUTCOME_FAILED';
+        if (body.text.endsWith('Search fixture')) session.search = true;
+        if (body.text.endsWith('What marker?')) session.streamSide = true;
         return reply({ turnId: id });
       }
       case 'RespondToInteraction': {
@@ -128,6 +130,13 @@ async function fixture({ desktop = false, accept = true } = {}) {
       case 'GetSessionBlobs': return reply({ blobs: body.blobIds.filter(id => blobs.has(id)).map(id => ({ blobId: id, data: blobs.get(id).toString('base64') })) });
       case 'AttachSession': {
         stream.respond({ ':status': 200, 'content-type': 'application/connect+json' });
+        if (body.turnId && session.search) {
+          for (const turnId of ['other', body.turnId]) {
+            stream.write(frame({ turnAwaitingInput: { turnId, interactionId: 'web-' + turnId,
+              interactionQuery: { webSearchRequestQuery: {} } } }));
+          }
+          return;
+        }
         if (body.turnId && session.title.startsWith('approval fixture')) {
           const { turnId } = body;
           const shell = { command: session.title.endsWith('long') ? 'x'.repeat(513) : 'printf hello',
@@ -175,7 +184,7 @@ async function fixture({ desktop = false, accept = true } = {}) {
             stream.end(frame({ turnSettled: { turnId: 'older-turn', outcome: 'AGENT_HOST_TURN_OUTCOME_COMPLETED' } }));
             return;
           }
-          await delay(100);
+          await delay(session.streamSide ? 600 : 100);
           if (!stream.destroyed) stream.write(frame({ eventId: '2', turnSettled: { turnId: session.turnId, outcome: session.outcome } }));
         }
         return;
@@ -249,6 +258,11 @@ test('Grok native creation, detached side question and handoff keep independent 
     const native = await f.terminal(first.body.taskId); assert.equal(native.state, 'SUCCEEDED'); assert.notEqual(native.nativeSessionId, existing);
     const q = await f.call('/history/questions', { requestKey: key(), sessionId: existing, question: 'What marker?', engine: 'grok', model: 'grok-4.6' });
     assert.equal(q.status, 200, JSON.stringify(q.body));
+    const running = await wait(async () => {
+      const page = await f.call(`/history/questions?sessionId=${existing}`);
+      return page.body.items.find(row => row.state === 'RUNNING' && row.progress);
+    });
+    assert.match(running.progress, /ANC-42/);
     const answer = await wait(async () => { const page = await f.call(`/history/questions?sessionId=${existing}`); return page.body.items.find(row => row.state === 'SUCCEEDED' || row.state === 'FAILED'); });
     assert.equal(answer.state, 'SUCCEEDED'); assert.match(answer.answer, /ANC-42/);
     const side = sendCalls(f).find(call => call.body.text.includes('Side question'));
@@ -263,6 +277,24 @@ test('Grok native creation, detached side question and handoff keep independent 
     assert.deepEqual(pushes.map(c => c.body.sessionId), [native.nativeSessionId, transferred.nativeSessionId]);
     assert.equal(side.body.clientInstanceId, undefined);
     assert.match(sendCalls(f).at(-1).body.text, /PRIOR-TRANSCRIPT[\s\S]*ANC-42/);
+    assert.equal(f.sessions.get(existing).turns.length, 1);
+  } finally { await f.close(); }
+});
+
+test('Grok side question closes its own turn when desktop web search waits for a client', async () => {
+  const f = await fixture();
+  try {
+    const q = await f.call('/history/questions', { requestKey: key(), sessionId: existing, question: 'Search fixture', engine: 'grok' });
+    assert.equal(q.status, 200);
+    const done = await wait(async () => {
+      const page = await f.call(`/history/questions?sessionId=${existing}`);
+      return page.body.items.find(row => row.state !== 'RUNNING');
+    });
+    assert.equal(done.state, 'FAILED');
+    assert.equal(done.failureCode, 'SEARCH_UNAVAILABLE');
+    const side = sendCalls(f)[0].body.sessionId;
+    const interrupts = f.calls.filter(call => call.method === 'InterruptTurn');
+    assert.deepEqual(interrupts.map(call => call.body), [{ sessionId: side, turnId: f.sessions.get(side).turnId }]);
     assert.equal(f.sessions.get(existing).turns.length, 1);
   } finally { await f.close(); }
 });

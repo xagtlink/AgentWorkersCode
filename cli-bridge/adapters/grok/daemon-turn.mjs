@@ -158,6 +158,18 @@ try {
     }
     for await (const event of attach(sessionId, { turnId, ...surface, signal: controller.signal, timeout: 120000 })) {
       if (!input.sideQuestion) interactionEvent(event);
+      const waiting = event.turnAwaitingInput;
+      const query = waiting?.interactionQuery;
+      if (input.sideQuestion && waiting?.turnId === turnId &&
+          (query?.webSearchRequestQuery || query?.webFetchRequestQuery)) {
+        // The detached turn has no desktop client to service the web request.
+        // Close only this turn instead of leaving it waiting on heartbeats.
+        await stop();
+        emit({ type: 'result', subtype: 'error', failureCode: 'SEARCH_UNAVAILABLE' });
+        process.exitCode = 1;
+        settled = true;
+        break;
+      }
       const start = event.interactionUpdate?.toolCallStarted;
       const args = start?.toolCall?.shellToolCall?.args;
       if (args?.command) reportShell({ id: start.callId || args.toolCallId, command: args.command });

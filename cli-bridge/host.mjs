@@ -2678,6 +2678,8 @@ const runSideQuestion = (t, q, previous, route = null) => {
       if (!line.trim()) continue;
       let row; try { row = JSON.parse(line); } catch { continue; }
       if (q.engine === 'claude' || q.engine === 'claude-desktop') observeClaude(row);
+      if (q.engine === 'grok' && row.type === 'result' && row.subtype === 'error' &&
+          row.failureCode === 'SEARCH_UNAVAILABLE') reason ??= 'SEARCH_UNAVAILABLE';
       verdict = eng.onEvent(row, probe, collect, SPAWN_CTX) ?? verdict;
       flushProgress();
     }
