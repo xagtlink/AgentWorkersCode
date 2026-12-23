@@ -67,6 +67,7 @@ function providers() {
 }
 function adapter(provider) {
   const models = new Map(), modelFacts = new Map(), pendingModels = new Map();
+  const liveTurns = new WeakMap();
   const defaultCwd = provider.workspace ?? process.cwd();
   let scope = accountScope(provider);
   let capability = null, diagnostic = null;
@@ -215,6 +216,10 @@ function adapter(provider) {
       unavailableReason: 'CLI_NOT_INSTALLED', modelCatalog, refreshModels,
       nativeCapabilities() { currentScope(); return capability; },
       nativeDiagnostic() { currentScope(); return diagnostic; },
+      liveHistory(task) {
+        const turn = liveTurns.get(task);
+        if (turn && turn.id === task.nativeTurnId && turn.account === currentScope()) return turn;
+      },
       argv() { return [WRAPPER]; },
       input(prompt, sessionId, task, ctx) {
         const sideQuestion = task?.sideQuestion === true;
@@ -228,6 +233,16 @@ function adapter(provider) {
           task.nativeSessionId = event.session_id;
           if (event.model) task.model = event.model;
           if (event.effort) task.effort = event.effort;
+          // The prompt process has already replayed the prior turns. Another
+          // session/load can wait behind its running prompt or approval.
+          const account = currentScope();
+          const saved = readSession({ ...provider, scope: account }, event.session_id);
+          const row = saved && normalize(null, saved);
+          const user = task.publicMessages.at(-1);
+          if (row && user?.role === 'user' && user.nativeTurnId === task.nativeTurnId) {
+            liveTurns.set(task, { id: task.nativeTurnId, account, row,
+              messages: [...saved.messages, { role: 'user', text: user.text, occurredAt: user.occurredAt }] });
+          }
         }
         if (event.type === 'text' && typeof event.text === 'string') ctx.protocolText(task, event.text);
         if (event.type === 'tool') ctx.protocolTool(task, event);

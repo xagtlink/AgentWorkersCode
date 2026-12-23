@@ -15,15 +15,24 @@ const config = session => [{ id: 'model', category: 'model', type: 'select', cur
 ] }, { id: 'effort', category: 'thought_level', type: 'select', currentValue: session.effort ?? 'low', options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }] }];
 const approvals = new Map(), running = new Map();
 let serial = 0;
+function permission(sessionId, toolCall, options) {
+  const id = 'permission-' + ++serial;
+  return new Promise(resolve => {
+    approvals.set(id, resolve);
+    send({ id, method: 'session/request_permission', params: { sessionId, toolCall, options } });
+  });
+}
 async function prompt(id, p, session) {
   const text = p.prompt[0].text;
   chunk(p.sessionId, 'user', text);
   if (text === 'ask permission') {
-    const requestId = 'permission-' + ++serial;
-    send({ id: requestId, method: 'session/request_permission', params: { sessionId: p.sessionId, toolCall: { toolCallId: 'tool1', title: 'Read test file' }, options: [
+    const tool = { toolCallId: 'tool1', title: 'Read test file' };
+    if (behavior === 'live-transcript') {
+      update(p.sessionId, { sessionUpdate: 'tool_call', ...tool, status: 'pending' });
+    }
+    const outcome = await permission(p.sessionId, tool, [
       { optionId: 'once', name: 'Allow once', kind: 'allow_once' }, { optionId: 'reject', name: 'Reject once', kind: 'reject_once' },
-    ] } });
-    const outcome = await new Promise(resolve => approvals.set(requestId, resolve));
+    ]);
     if (outcome?.outcome !== 'selected' || outcome.optionId !== 'once') { reply(id, { stopReason: 'refusal' }); return; }
   }
   if (text === 'wait for cancel') { running.set(p.sessionId, id); return; }
@@ -32,6 +41,14 @@ async function prompt(id, p, session) {
   update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'tool1', status: 'completed' });
   const answer = text.includes('Side question') ? 'side answer TOKEN-42' : text.includes('PRIOR-TRANSCRIPT') ? 'handoff TOKEN-42' : `answer:${text}`;
   chunk(p.sessionId, 'agent', answer.slice(0, 7));
+  if (behavior === 'live-transcript') {
+    const outcome = await permission(p.sessionId, { toolCallId: 'tool2', title: 'Check another file' }, [
+      { optionId: 'remember-file-scope', name: 'Always allow this scope', kind: 'allow_always' },
+    ]);
+    if (outcome?.outcome !== 'selected' || outcome.optionId !== 'remember-file-scope') {
+      reply(id, { stopReason: 'refusal' }); return;
+    }
+  }
   chunk(p.sessionId, 'agent', answer.slice(7));
   session.messages.push({ role: 'user', text }, { role: 'agent', text: answer });
   session.updatedAt = new Date().toISOString(); save(); reply(id, { stopReason: 'end_turn' });

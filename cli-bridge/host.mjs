@@ -1661,13 +1661,13 @@ const SPAWN_CTX = {
     if (!text) return;
     task.liveSeq = ++liveSeqCounter;
     const update = complete ? sealKeyedRow : keyedRow;
-    update(task, 'acp-answer', 'assistant', { text });
+    acpActivity.set(task, update(task, 'acp-answer', 'assistant', { text }));
   },
   protocolTool: (task, event) => {
     task.liveSeq = ++liveSeqCounter;
     const status = event.status === 'completed' ? 'COMPLETED' : event.status === 'failed' ? 'FAILED' : 'RUNNING';
     const update = status === 'RUNNING' ? keyedRow : sealKeyedRow;
-    update(task, 'acp-tool:' + event.id, 'tool', { toolName: event.title, toolStatus: status });
+    acpActivity.set(task, update(task, 'acp-tool:' + event.id, 'tool', { toolName: event.title, toolStatus: status }));
   },
   files: {
     dir: () => MCP_DIR,
@@ -1783,6 +1783,7 @@ for (const rows of Object.values(ledger.sessionQuestions)) {
 save();
 
 const live = new Map(); // taskId -> ChildProcess
+const acpActivity = new WeakMap(); // task -> row most recently updated by ACP
 let liveSeqCounter = 0; // bumped on every live-tail mutation; transcript polls echo it
 const now = () => new Date().toISOString();
 const msgId = () => 'msg-' + randomUUID();
@@ -1990,10 +1991,16 @@ const liveTaskForSession = (sessionId) => {
  * paging gets token-level freshness for sessions this bridge launched. */
 const liveTail = (sessionId) => {
   const t = liveTaskForSession(sessionId);
-  const m = t?.publicMessages[t.publicMessages.length - 1];
+  const acp = ENGINE.startsWith('acp-');
+  const m = acp ? acpActivity.get(t) : t?.publicMessages[t.publicMessages.length - 1];
+  if (acp && (!m || m.nativeTurnId !== t.nativeTurnId)) return null;
   if (ENGINE === 'grok' && m?.role === 'tool' && m.toolStatus === 'RUNNING') {
     return { seq: t.liveSeq ?? 0, text: 'Bash ' + m.toolInputJson.command, done: false,
       kind: 'tool_use', tool: 'Bash', callId: m.toolUseId };
+  }
+  if (acp && m.role === 'tool' && m.toolName) {
+    return { seq: t.liveSeq ?? 0, text: m.toolName, done: m.textComplete === true,
+      kind: m.textComplete === true ? 'tool_result' : 'tool_use', error: m.toolStatus === 'FAILED' };
   }
   if (isClaudeEngine && m?.role === 'thinking' && m.text) {
     return { seq: t.liveSeq ?? 0, text: m.text, done: m.textComplete !== false, kind: 'thinking' };
@@ -4402,7 +4409,11 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       fail('INVALID_REQUEST', 400);
     }
     if (engine === 'grok' && !ENGINES[engine]?.available?.()) fail('DESKTOP_APP_NOT_RUNNING', 503);
-    const stored = await STORES[engine]?.row(id);
+    const activeHistory = () => {
+      const task = engine === ENGINE && ENGINES[engine]?.liveHistory && liveTaskForSession(id);
+      return task ? ENGINES[engine].liveHistory(task) : undefined;
+    };
+    const stored = activeHistory()?.row ?? await STORES[engine]?.row(id);
     const claudeDesktop = engine === 'claude-desktop';
     let file = !STORES[engine] ? vendorFile(engine, id) :
       mobileDesktop || claudeDesktop ? stored?.transcriptPath : undefined;
@@ -4454,8 +4465,9 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     }
     sweepSessionImages(engine, id);
     const rich = projectId !== null && query.get('display') === 'workbench';
+    const storeMessages = () => activeHistory()?.messages ?? STORES[engine].transcript(id, false, true);
     let messages = mobile?.rows ?? (file ? transcriptMessages(file, undefined, rich, true) :
-      claudeDesktop ? [] : await STORES[engine].transcript(id, false, true));
+      claudeDesktop ? [] : await storeMessages());
     if (!messages) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
     // A spawned session's delta-grown tail rides outside the numeric file
     // ids — the client echoes its `seq` as liveSeq so it polls only for
@@ -4479,12 +4491,12 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     if (wait !== undefined && (file || ENGINES[engine]?.nativeTransport || claudeDesktop && liveTaskForSession(id))
         && messages.length <= after && (!mobileDesktop || messages.length === after) && tailStale()) {
       const until = Date.now() + wait * 1000;
-      const wasRunning = mobileDesktop && liveTaskForSession(id) !== null;
+      const wasRunning = (mobileDesktop || !!activeHistory()) && liveTaskForSession(id) !== null;
       const wasFinished = mobile?.turnFinished;
       let stamp; try { stamp = statSync(file); } catch { stamp = undefined; }
       while (Date.now() < until && !req.destroyed) {
         await new Promise((resolve) => setTimeout(resolve, ENGINES[engine]?.nativeTransport ? 750 : 200));
-        if (ENGINES[engine]?.nativeTransport) messages = await STORES[engine].transcript(id, false, true) ?? messages;
+        if (ENGINES[engine]?.nativeTransport) messages = await storeMessages() ?? messages;
         if (!file && claudeDesktop) file = await STORES[engine].sessionFile?.(id);
         if (file) {
           try {
@@ -4582,7 +4594,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       items: [...visible,
       ...(tail ? [{ id: 'live', role: tail.kind === 'thinking' ? 'thinking' : 'assistant',
                     text: liveText, truncated: tail.text.length > liveText.length,
-                    ...(tail.tool ? { tool: tail.tool } : {}), kind: tail.kind ?? 'live', seq: tail.seq, done: tail.done }] : [])],
+                    ...(tail.tool ? { tool: tail.tool } : {}), ...(tail.error ? { error: true } : {}),
+                    kind: tail.kind ?? 'live', seq: tail.seq, done: tail.done }] : [])],
       ...(start > 0 && cursor === undefined ? { before: String(start + 1) } : {}),
     };
   }

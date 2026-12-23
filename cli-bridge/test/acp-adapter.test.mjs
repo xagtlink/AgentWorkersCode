@@ -118,6 +118,42 @@ test('ACP permission choices use a real task card; cancelling targets the active
   } finally { await f.close(); }
 });
 
+test('ACP history serves tool activity and partial replies while awaiting approval', async () => {
+  const f = await fixture('live-transcript');
+  try {
+    const launch = await f.launch('ask permission', { sharedSession: true });
+    assert.equal(launch.status, 200);
+    const taskId = launch.body.taskId;
+    const pending = async () => (await f.call(`/tasks/${taskId}/input-requests`)).body.items.find(row => row.state === 'PENDING');
+    const respond = card => f.call(`/tasks/${taskId}/input-requests/${card.inputRequestId}/responses`, {
+      requestKey: key(), response: { decision: card.options[0] },
+    });
+    const card = await wait(pending);
+    const sessionId = (await f.facts(taskId)).nativeSessionId;
+    const path = `/history/sessions/${sessionId}?engine=acp-one&projectId=workspace`;
+    const before = f.calls().length;
+    const waiting = await f.call(path);
+    assert.equal(waiting.status, 200);
+    assert.equal(waiting.body.live, true);
+    assert.deepEqual(waiting.body.items.map(row => [row.kind ?? row.role, row.text]),
+      [['user', 'ask permission'], ['tool_use', 'Read test file']]);
+    assert.equal((await respond(card)).status, 200);
+    const next = await wait(pending);
+    assert.notEqual(next.inputRequestId, card.inputRequestId);
+    const streaming = await f.call(path);
+    assert.equal(streaming.body.live, true);
+    assert.deepEqual(streaming.body.items.map(row => [row.id, row.text]),
+      [['1', 'ask permission'], ['live', 'answer:']]);
+    assert.ok(!f.calls().slice(before).some(row => ['session/list', 'session/load'].includes(row.method)));
+    assert.equal((await respond(next)).status, 200);
+    assert.equal((await f.terminal(taskId)).state, 'SUCCEEDED');
+    const final = await f.call(path);
+    assert.equal(final.body.live, undefined);
+    assert.deepEqual(final.body.items.map(row => [row.id, row.text]),
+      [['1', 'ask permission'], ['2', 'answer:ask permission']]);
+  } finally { await f.close(); }
+});
+
 test('ACP rejects unconfirmed models instead of sending and rejects incompatible protocol', async () => {
   for (const behavior of ['reject-model', 'incompatible', 'no-resume']) {
     const f = await fixture(behavior);
