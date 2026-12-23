@@ -1,6 +1,15 @@
-# Exact historical fingerprints for tree imports with different commit IDs.
-# Each finding matches a previously reviewed baseline line byte for byte.
-# The workflow still scans new commits with the regular rules and baseline.
+# Reviewed historical findings only. Never exempt a directory or rule.
+# Internal paths, repository names, synthetic fixtures and contract hashes.
+25b03b2e3e393002e70cf299dd82bbc38dcfbd79:pi/test/policy-boundary.test.mjs:generic-api-key:45
+703c4d3ef795e5ef5fc2fa21f961294d2ec0ff3d:pi/test/policy-boundary.test.mjs:generic-api-key:45
+7d2699af45561c25c15eba99513c241b601d3462:pi/test/policy-boundary.test.mjs:generic-api-key:45
+911519efc8b84378ada15144ea222074ebfa4913:cli-bridge/test/host.test.mjs:curl-auth-header:362
+a1a48bed7f9cbd660e89b12918ae59e6606fb076:pi/test/policy-boundary.test.mjs:generic-api-key:45
+b3e4d57f127b5d707c905b603271709dba28a1e9:Run-NativeWorker.ps1:internal-paths:16
+b3e4d57f127b5d707c905b603271709dba28a1e9:codex/scripts/start.ps1:internal-paths:9
+b3e4d57f127b5d707c905b603271709dba28a1e9:pi/test/policy-boundary.test.mjs:generic-api-key:45
+d546722af8a5ff630f50e5cd9eb772482625e9d6:cli-bridge/test/host.test.mjs:local-usernames:1464
+d546722af8a5ff630f50e5cd9eb772482625e9d6:cli-bridge/test/host.test.mjs:local-usernames:1466
 703c4d3ef795e5ef5fc2fa21f961294d2ec0ff3d:Run-NativeWorker.ps1:internal-paths:16
 703c4d3ef795e5ef5fc2fa21f961294d2ec0ff3d:codex/scripts/start.ps1:internal-paths:9
 7d2699af45561c25c15eba99513c241b601d3462:Run-NativeWorker.ps1:internal-paths:16
@@ -8,12 +17,8 @@
 a1a48bed7f9cbd660e89b12918ae59e6606fb076:Run-NativeWorker.ps1:internal-paths:16
 a1a48bed7f9cbd660e89b12918ae59e6606fb076:codex/scripts/start.ps1:internal-paths:9
 
-# Reviewed Windows environment loader examples in the Pi README.
 41ad2d692f8633c97b2f62007144854700b35154:pi/README.md:internal-paths:13
 a0b3b9367bbe743778c13ef1463244ce2b62c3fa:pi/README.md:internal-paths:27
 
-# Generated filesKey values from the two disposable bridge smoke runs.
-# Their ledgers and key files were removed from the branch tip. Do not
-# reuse those state directories. New ledgers are still scanned.
 56979cdcc02e4564e9ddf538916ccdac296f895a:cli-bridge/smoke/state-claude/ledger.json:generic-api-key:1
 56979cdcc02e4564e9ddf538916ccdac296f895a:cli-bridge/smoke/state-codex/ledger.json:generic-api-key:1
