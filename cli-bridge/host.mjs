@@ -50,10 +50,13 @@ const PORT = Number(opt.port ?? 0);
 const PROJECT_DIR = opt.project ? resolve(opt.project) : '';
 const PROJECT_ID = opt['project-id'] ?? 'workspace';
 const TOKEN = process.env.WORKER_LOCAL_TOKEN ?? '';
+const MAIL_SESSION = process.env.PAC_MEMBER_SESSION_FILE;
+const MEMBER_API = (process.env.PAC_MEMBER_API ?? '').replace(/\/+$/, '');
+const MEMBER_TOKEN = process.env.PAC_MEMBER_TOKEN ?? '';
 // Capture once for loopback authentication. Even early discovery probes and
 // adapters spawning with the default environment must not inherit this bearer.
 for (const key of Object.keys(process.env)) {
-  if (key.toUpperCase() === 'WORKER_LOCAL_TOKEN') delete process.env[key];
+  if (['WORKER_LOCAL_TOKEN', 'PAC_MEMBER_SESSION_FILE', 'PAC_MEMBER_TOKEN'].includes(key.toUpperCase())) delete process.env[key];
 }
 // Stock CLIs carry account-bound defaults that may not exist on the signed-in
 // plan — an explicit --model overrides the vendor config for spawned turns.
@@ -2715,6 +2718,7 @@ const facts = (t) => ({
   taskId: t.taskId, projectId: t.projectId, engineId: t.engineId, engineVersion,
   profileId: 'MANAGED', storeId: ledger.storeId,
   state: t.state, launchState: t.launchState ?? t.state, reasonCode: t.reasonCode ?? '',
+  ...(t.phoneMessages?.length ? { phoneMessages: t.phoneMessages } : {}),
   ...(t.desktopDelivery ? { desktopDelivery: t.desktopDelivery } : {}),
   quiescent: t.quiescent === true, draft: t.draft === true,
   generation: t.generation, segmentId: t.segmentId,
@@ -2782,7 +2786,7 @@ const digest = (v) => createHash('sha256').update(JSON.stringify(v)).digest('hex
 const ART_DIR = join(STATE_DIR, 'artifacts');
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.idea', '.vscode', 'target', 'dist', 'build', '__pycache__', '.next', '.cache', '.Trash']);
 const SECRET_RE = /(?:sk-[A-Za-z0-9_-]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|(?:api[_-]?key|password|access[_-]?token)\s*[:=]\s*["']?[^\s"']{8,})/i;
-const knownSecrets = Object.entries({...process.env, WORKER_LOCAL_TOKEN:TOKEN}).filter(([k, v]) => /(?:KEY|PASSWORD|TOKEN|SECRET)$/.test(k) && v && v.length >= 8).map(([, v]) => v);
+const knownSecrets = Object.entries({...process.env, WORKER_LOCAL_TOKEN:TOKEN, PAC_MEMBER_TOKEN:MEMBER_TOKEN}).filter(([k, v]) => /(?:KEY|PASSWORD|TOKEN|SECRET)$/.test(k) && v && v.length >= 8).map(([, v]) => v);
 
 const inventory = (cwd=PROJECT_DIR) => {
   const root = realpathSync(cwd);
@@ -2835,17 +2839,30 @@ const postFileCard = (t, row) => {
 // and claude in a per-task --mcp-config file. The actual credential stays in
 // files.key, readable only by this user account like the ledger itself.
 const MCP_DIR = join(STATE_DIR, 'mcp');
-// Agent-mail upstream: the member center's /member/mail surface. Both stay
-// in host env — the spawned CLI only ever holds the files.key credential
-// (MAIL_CHANNEL_OFF keeps the lane honest when the member link is absent).
-const MEMBER_API = (process.env.PAC_MEMBER_API ?? '').replace(/\/+$/, '');
-const MEMBER_TOKEN = process.env.PAC_MEMBER_TOKEN ?? '';
-const memberMail = async (http, path, body, query) => {
-  if (!MEMBER_API || !MEMBER_TOKEN) fail('MAIL_CHANNEL_OFF', 503);
-  const res = await fetch(MEMBER_API + '/api/daily/v1/member/mail' + path
+// Link owns refresh. Pin the principal on the first turn and never let an
+// old conversation adopt a different account when the Link login changes.
+function mailSession() {
+  if (!MAIL_SESSION) return;
+  try {
+    const session = JSON.parse(readFileSync(MAIL_SESSION, 'utf8'));
+    const {origin, memberId, workspaceId, instanceId, bearer, expiresAt} = session;
+    if (!['https://dev-api.steercrew.com','https://stg-api.steercrew.com','https://api.steercrew.com'].includes(origin)
+        || ![memberId, workspaceId, instanceId, bearer].every(v => typeof v === 'string' && v)
+        || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) return;
+    return {origin, bearer, principal: digest([origin,memberId,workspaceId,instanceId])};
+  } catch { return; }
+}
+const memberMail = async (t, http, path, body, query) => {
+  const session = mailSession();
+  if (MAIL_SESSION && (!session || session.principal !== t.mailPrincipal ||
+      !t.filesMcp || !live.has(t.taskId) || t.state !== 'RUNNING' || t.quiescent)) fail('MAIL_CHANNEL_OFF', 503);
+  const api = session?.origin ?? MEMBER_API;
+  const token = session?.bearer ?? MEMBER_TOKEN;
+  if (!api || !token) fail('MAIL_CHANNEL_OFF', 503);
+  const res = await fetch(api + '/api/daily/v1/member/mail' + path
     + (query ? '?' + query : ''), {
-    method: http,
-    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + MEMBER_TOKEN },
+    method: http, redirect: 'error', signal: AbortSignal.timeout(20000),
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   const data = await res.json().catch(() => ({}));
@@ -2952,7 +2969,7 @@ const waitCode = async (args) => {
   const qs = 'after=' + encodeURIComponent(after)
     + (args?.address ? '&address=' + encodeURIComponent(String(args.address)) : '');
   while (Date.now() < deadline) {
-    const out = await mail('GET', '/code?' + qs).catch(() => null);
+    const out = await mail('GET', '/code?' + qs);
     if (out?.code?.code) return out.code;
     await new Promise((r) => setTimeout(r, ASK_POLL_MS));
   }
@@ -3113,7 +3130,16 @@ const permissionPrompt = async (args) => {
   return { behavior: 'deny', message: answer === null ? 'approval timed out' : 'rejected on the phone' };
 };
 
-const TOOLS = [{
+const TOOLS = [...['notify_user', 'send_message'].map(name => ({
+  name,
+  description: name === 'notify_user'
+    ? 'Post a short update to the current phone conversation and inbox without waiting for a reply. Do not include secrets.'
+    : 'Message the current phone conversation. Set requestReply to ask for a text reply on the active turn.',
+  inputSchema: { type: 'object', properties: {
+    message: { type: 'string', minLength: 1, maxLength: 512 },
+    ...(name === 'send_message' ? { requestReply: { type: 'boolean' } } : {}),
+  }, required: ['message'], additionalProperties: false },
+})), {
   name: 'files_stage',
   description: 'Stage a file from this workspace for delivery to the user phone. ' +
     'Returns a fileId immediately and posts a download card into this task - ' +
@@ -3250,6 +3276,7 @@ const handle = async (msg) => {
       instructions: 'To ask the user anything — a choice, a confirmation, a value — '
         + 'call the ask_user tool: it raises a card on their phone and the answer '
         + 'comes back as the tool result. To hand the user a file, call files_stage. '
+        + 'Use notify_user for a phone update or send_message with requestReply for a reply. '
         + 'You have an email mailbox on the member domain — send_mail, list_inbox, '
         + 'read_thread, wait_for_code, mail_address.',
     });
@@ -3259,6 +3286,19 @@ const handle = async (msg) => {
   if (method === 'tools/call') {
     const name = String(msg.params?.name ?? '');
     try {
+      if (name === 'notify_user' || name === 'send_message') {
+        const args = msg.params?.arguments;
+        const text = typeof args?.message === 'string' ? args.message.trim() : '';
+        if (!text || text.length > 512) throw new Error('Expected a message of 1–512 characters');
+        if (name === 'send_message' && args.requestReply === true) {
+          const out = await askUser({question: text, kind: 'text'});
+          return toolText(id, out.answered === null
+            ? 'Pending reply. Use ask_user_check with requestId ' + out.requestId
+            : 'Phone reply: ' + out.answered);
+        }
+        const result = await bridge('POST', '/phone-messages', {text});
+        return toolText(id, 'Saved to the task. Phone delivery unconfirmed. Message ID ' + result.id);
+      }
       if (name === 'files_stage') {
         const out = await stage(msg.params?.arguments ?? {});
         return toolText(id, 'Staged for the user phone: ' + out.name + ' (' + out.size +
@@ -3294,7 +3334,7 @@ const handle = async (msg) => {
       if (name === 'list_inbox') {
         const args = msg.params?.arguments ?? {};
         const qs = [args.peer && 'peer=' + encodeURIComponent(args.peer),
-          args.direction && 'direction=' + encodeURIComponent(args.direction),
+          args.direction && 'direction=' + encodeURIComponent(args.direction === 'in' ? 'inbound' : args.direction === 'out' ? 'outbound' : args.direction),
           args.limit && 'limit=' + encodeURIComponent(String(args.limit))]
           .filter(Boolean).join('&');
         const out = await mail('GET', '/messages' + (qs ? '?' + qs : ''));
@@ -5279,6 +5319,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         prior.grokWorkspaceSession === resumeId && prior.nativeSessionId === resumeId &&
         prior.pinnedCwd === t.pinnedCwd)) t.grokWorkspaceSession = resumeId;
     if(body.workbenchProvider)route=routeFor(body);
+    if (MAIL_SESSION && t.phoneTools !== false) t.mailPrincipal = mailSession()?.principal;
     ledger.tasks[t.taskId] = t;
     if (resumeId && mode && !executionPolicy(t) && !botMcp) ledger.sessionModes[resumeId] = mode;
     ledger.requests[body.requestKey] = {
@@ -5327,18 +5368,36 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
   if (rest[0] === 'tasks' && rest.length >= 2) {
     const t = task(rest[1]);
     const sub = rest[2];
+    if (sub === 'phone-messages' && method === 'POST' && rest.length === 3) {
+      const text = typeof body?.text === 'string' ? body.text.trim() : '';
+      if (!text || text.length > 512) fail('INVALID_REQUEST', 400);
+      if (t.phoneTools === false || t.state !== 'RUNNING' || t.quiescent || !live.has(t.taskId)) {
+        fail('NATIVE_INPUT_EXPIRED', 409);
+      }
+      const messages = t.phoneMessages ??= [];
+      const last = messages.at(-1);
+      if (last && Date.now() - last.at < 5000) {
+        if (last.text === text && last.turn === t.nativeTurnId) return {id: last.id};
+        fail('PHONE_MESSAGE_RATE_LIMIT', 429);
+      }
+      const row = pushRow(t, {role: 'assistant', text, textComplete: true, status: 'COMPLETED'});
+      messages.push({id: row.messageId, text, at: Date.now(), turn: t.nativeTurnId});
+      if (messages.length > 8) messages.shift();
+      save();
+      return {id: row.messageId};
+    }
     if (sub === 'mail') {
       // Agent-mail passthrough — the files MCP inside the spawned CLI calls
       // these with files.key; the member credential never leaves host env.
       const leaf = rest.slice(3).join('/');
-      if (method === 'POST' && leaf === 'send') return memberMail('POST', '/send', body);
-      if (method === 'GET' && leaf === 'addresses') return memberMail('GET', '/addresses');
-      if (method === 'GET' && leaf === 'messages') return memberMail('GET', '/messages', undefined, query);
+      if (method === 'POST' && leaf === 'send') return memberMail(t, 'POST', '/send', body);
+      if (method === 'GET' && leaf === 'addresses') return memberMail(t, 'GET', '/addresses');
+      if (method === 'GET' && leaf === 'messages') return memberMail(t, 'GET', '/messages', undefined, query);
       if (method === 'GET' && rest[3] === 'messages' && rest.length === 5) {
-        return memberMail('GET', '/messages/' + encodeURIComponent(rest[4]));
+        return memberMail(t, 'GET', '/messages/' + encodeURIComponent(rest[4]));
       }
-      if (method === 'GET' && leaf === 'code') return memberMail('GET', '/code', undefined, query);
-      if (method === 'GET' && leaf === 'thread') return memberMail('GET', '/thread', undefined, query);
+      if (method === 'GET' && leaf === 'code') return memberMail(t, 'GET', '/code', undefined, query);
+      if (method === 'GET' && leaf === 'thread') return memberMail(t, 'GET', '/thread', undefined, query);
       fail('NOT_FOUND', 404);
     }
     if (method === 'GET' && rest.length === 2) {
@@ -5878,7 +5937,7 @@ http.createServer((req, res) => {
     // needs (GET to poll, POST to raise a card — the 5-segment shape excludes
     // the /responses sub-route so only the full token may answer a card).
     const filesStageOnly = req.method === 'POST' && seg.length === 5
-      && seg[0] === 'local' && seg[1] === 'v1' && seg[2] === 'tasks' && seg[4] === 'files';
+      && seg[0] === 'local' && seg[1] === 'v1' && seg[2] === 'tasks' && ['files', 'phone-messages'].includes(seg[4]);
     const inputRequestScoped = seg.length === 5 && seg[0] === 'local' && seg[1] === 'v1'
       && seg[2] === 'tasks' && seg[4] === 'input-requests'
       && (req.method === 'GET' || req.method === 'POST');

@@ -284,6 +284,56 @@ test('desktop attention, native review and pinned decision share the original Cl
   } finally { h.close(); }
 });
 
+test('phone MCP reads inbound mail, posts a digest and receives a reply', async () => {
+  const seen = [];
+  const upstream = createHttpServer((req, res) => {
+    seen.push(req.url);
+    res.end(JSON.stringify({ messages: [{ direction: 'inbound', peer: 'a@example.test',
+      subject: 'Meeting', body: 'Monday', messageId: 'm1' }] }));
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  const h = await serve({ PAC_MEMBER_API: 'http://127.0.0.1:' + upstream.address().port,
+    PAC_MEMBER_TOKEN: 'fixture' }, null, 'claude-desktop');
+  const hold = join(h.state, 'hold');
+  writeFileSync(hold, '');
+  h.setConf({ hold });
+  let proc;
+  try {
+    const launch = await h.launch('Mail summary', { accessMode: 'phone' });
+    const id = launch.body.taskId;
+    const argv = await wait(() => h.argvLines()[0]);
+    const config = JSON.parse(readFileSync(argv[argv.indexOf('--mcp-config') + 1], 'utf8')).mcpServers.files;
+    proc = spawn(config.command, [realpathSync(config.args[0])], {
+      env: { ...process.env, HOME: h.home, ...config.env }, stdio: ['pipe', 'pipe', 'inherit'] });
+    const replies = new Map();
+    createInterface({ input: proc.stdout }).on('line', line => {
+      const msg = JSON.parse(line);
+      replies.set(msg.id, msg.result);
+    });
+    const call = async (id, name, args) => {
+      proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call',
+        params: { name, arguments: args } }) + '\n');
+      const result = await wait(() => replies.get(id));
+      assert.ok(!result.isError, result.content[0].text);
+      return result.content[0].text;
+    };
+    assert.match(await call(1, 'list_inbox', { direction: 'in', limit: 10 }), /Monday/);
+    assert.deepEqual(seen, ['/api/daily/v1/member/mail/messages?direction=inbound&limit=10']);
+    await call(2, 'notify_user', { message: 'Meeting Monday' });
+    assert.equal((await h.facts(id)).phoneMessages[0].text, 'Meeting Monday');
+    const route = '/local/v1/tasks/' + id + '/input-requests';
+    const reply = call(3, 'send_message', { message: 'When?', requestReply: true });
+    const row = await wait(async () => (await h.call(route)).body.items[0]);
+    assert.equal((await h.call(route + '/' + row.inputRequestId + '/responses',
+      { response: { text: 'Noon' } })).status, 200);
+    assert.match(await reply, /Noon/);
+  } finally {
+    proc?.kill();
+    upstream.close();
+    await h.close();
+  }
+});
+
 test('phone input stays actionable only on its running turn', async () => {
   const h = await serve({}, null, 'claude-desktop');
   const hold = join(h.state, 'hold');
@@ -296,6 +346,11 @@ test('phone input stays actionable only on its running turn', async () => {
     const task = `/local/v1/tasks/${id}`;
     const inputs = `${task}/input-requests`;
     await wait(async () => (await h.facts(id)).nativeSessionId);
+    const posted = await h.call(task + '/phone-messages', {text: 'Build complete'});
+    assert.equal(posted.status, 200, posted.text);
+    assert.equal((await h.call(task + '/phone-messages', {text: 'Build complete'})).body.id, posted.body.id);
+    assert.equal((await h.facts(id)).phoneMessages.length, 1);
+    assert.equal((await h.call(task + '/phone-messages', {text: ' '})).status, 400);
     const raise = inputRequestId => h.call(inputs, { inputRequestId, method: 'confirm', title: 'Continue?', blocking: true });
     const list = async () => Object.fromEntries((await h.call(inputs)).body.items.map(row => [row.inputRequestId, row]));
     const respond = (inputId, requestKey) => h.call(`${inputs}/${inputId}/responses`, { requestKey, response: { confirmed: true } });
@@ -1910,6 +1965,46 @@ test('mail proxy: files.key scoped passthrough, member token stays in env', asyn
       { headers: { authorization: 'Bearer nope' } });
     assert.equal(denied.status, 401);
   } finally { h.close(); upstream.close(); }
+});
+
+test('mail uses refreshed Link credentials only for the same active principal', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'link-mail-'));
+  const file = join(dir, 'session.json');
+  const save = overrides => writeFileSync(file, JSON.stringify({
+    origin: 'https://dev-api.steercrew.com', memberId: 'member', workspaceId: 'workspace',
+    instanceId: 'instance', bearer: 'fixture', expiresAt: Date.now() + 60000, ...overrides,
+  }));
+  save({});
+  const stub = `
+    globalThis.fetch = async (url, options) => {
+      if (url !== 'https://dev-api.steercrew.com/api/daily/v1/member/mail/addresses')
+        throw Error('unexpected destination');
+      return Response.json({ refreshed: options.headers.authorization === 'Bearer fixture2' });
+    };
+  `;
+  const h = await serve({ PAC_MEMBER_SESSION_FILE: file,
+    NODE_OPTIONS: '--import=data:text/javascript;base64,' + Buffer.from(stub).toString('base64')
+  }, null, 'claude-desktop');
+  const hold = join(h.state, 'hold');
+  writeFileSync(hold, '');
+  h.setConf({ hold });
+  try {
+    const launch = await h.launch('Read mailbox', { accessMode: 'phone' });
+    const id = launch.body.taskId;
+    await wait(async () => (await h.facts(id)).nativeSessionId);
+    const read = () => h.call('/local/v1/tasks/' + id + '/mail/addresses');
+    assert.equal((await read()).body.refreshed, false);
+    save({ bearer: 'fixture2' });
+    assert.equal((await read()).body.refreshed, true);
+    for (const change of [{ memberId: 'other' }, { workspaceId: 'other' }, { instanceId: 'other' },
+      { origin: 'https://api.steercrew.com' }, { expiresAt: 1 }]) {
+      save(change);
+      assert.equal((await read()).body.code, 'MAIL_CHANNEL_OFF');
+    }
+  } finally {
+    h.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('mail proxy: no member link answers MAIL_CHANNEL_OFF', async () => {
