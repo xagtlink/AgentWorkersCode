@@ -1,6 +1,6 @@
-# Codex native Worker (W2+W3+W4a+W4b+W5a+W5b)
+# Codex native Worker
 
-Rust loopback host with a SQLite ledger and one managed, isolated Codex app-server per task. It runs without a JVM and preserves the existing `/local/v1` producer/consumer shapes. This covers the W2 closed loop, the W3 durable-recovery prerequisites and stopped-session follow-up, the W4a capability-gated slice (soft budgets, bounded write scope, environment binding, audit/diagnostics and concurrency slots), the W4b slice (task-scoped native terminals, task-bound stdio MCP servers, staged skills/hooks/extensions), the W5a slice (durable frozen context packages, isolated auxiliary research sessions, and same-engine assignment transitions), and the W5b slice: writable collaboration DAGs with guarded explicit adoption. The full NWF P01-P32 fleet is not qualified by this slice.
+Rust loopback host with a SQLite ledger and one managed, isolated Codex app-server per task. It runs without a JVM and preserves the existing `/local/v1` producer/consumer shapes.
 
 The tested native dependency is **codex-cli 0.163.0-alpha.11.2 on Windows x86_64 and macOS arm64**. `protocol/codex.lock.json` pins the binary, generated protocol schema and adapter revision. `init` checks the installed executable and its generated schema; each launch rechecks executable/configuration digests. The binary is supplied separately and the user's global Codex installation/home is never changed. Other platforms remain unqualified. macOS qualification uses the explicit `macos-in-process-v1` and `macos-runner-v1` profiles described below; the unrestricted native tool profile cannot prove escaped descendants have stopped.
 
@@ -20,9 +20,9 @@ Use Rust with a working native linker and C compiler (SQLite is bundled). `Cargo
 .\codex\scripts\start.ps1 -State .local\codex-worker -Port 18732
 ```
 
-`init` requires explicit `--model`/`--base-url` or their `MODEL_NAME`/`MODEL_BASE_URL` environment values. There is no silent provider fallback. `MODEL_API_KEY` and any configured `LLM_HEADER_*` values stay in the environment; generated TOML stores variable names only. For this endpoint the centrally configured `LLM_HEADER_x_opencode_session` supplies its required session header. The shell environment inherits core operating-system variables and explicitly excludes model keys, model headers and host credentials.
+`init` requires explicit `--model`/`--base-url` or their `MODEL_NAME`/`MODEL_BASE_URL` environment values. There is no silent provider fallback. `MODEL_API_KEY` and any configured `LLM_HEADER_*` values stay in the environment; generated TOML stores variable names only. For OpenCode Go, `LLM_HEADER_x_opencode_session` supplies its required session header. The shell environment inherits core operating-system variables and explicitly excludes model keys, model headers and host credentials.
 
-`serve` requires an owner token of at least 24 characters in `WORKER_LOCAL_TOKEN` (or the name selected by `--token-env`). Store credentials only through the repository's central environment tooling. Never put them in registry/profile/source files. The listener binds `127.0.0.1`; every request requires bearer authentication. `X-Worker-Local-Store` rejects a changed source identity. `Idempotency-Key` must equal a mutating request's `requestKey`.
+`serve` requires an owner token of at least 24 characters in `WORKER_LOCAL_TOKEN` (or the name selected by `--token-env`). Supply credentials through the host environment. Never put them in registry/profile/source files. The listener binds `127.0.0.1`; every request requires bearer authentication. `X-Worker-Local-Store` rejects a changed source identity. `Idempotency-Key` must equal a mutating request's `requestKey`.
 
 An initialized state is immutable: `init` refuses an existing registry, profile or SQLite marker, so another project/model cannot silently replace bindings under the same source identity. A new installation uses a new state directory. Required model keys and all header-variable names declared in the generated profile must be configured before model dispatch; missing values produce `UNCONFIGURED` capability records and `MODEL_CONFIGURATION_REQUIRED`. Historical metrics always report the task's frozen model.
 
@@ -30,24 +30,24 @@ The registered source project is read only. A task clones its committed baseline
 
 The adapter opts out of private reasoning and raw item-output/token deltas that the host does not project, and filters their legacy `codex/event/` notification equivalents before the bounded control queue. Completed-item facts, approval requests and `command/exec/outputDelta` terminal streams remain intact. This prevents an ordinary source-file read from crowding out control events without increasing the queue or exposing private output. Protocol failures retain a fixed known reason code; untrusted diagnostic text is not promoted to task reasons.
 
-Newline-framed JSON-RPC stays bounded per direction. Inbound app-server lines accept up to 8 MiB — a single tool result can carry a whole repository file, and a real task once died `UNKNOWN`/`PROTOCOL_FRAME_LIMIT` when a ~500KB file pushed one line past the former 1 MiB bound. The host's own outbound writes stay bounded at 1 MiB: oversized `send()` payloads refuse `PROTOCOL_FRAME_LIMIT` before any bytes are written, never a silent truncation.
+Newline-framed JSON-RPC accepts inbound lines up to 8 MiB. The host's own outbound writes stay bounded at 1 MiB: oversized `send()` payloads refuse `PROTOCOL_FRAME_LIMIT` before any bytes are written, never a silent truncation.
 
-An explicit stopped-session follow-up also accepts proved FAILED/interrupted turns: matching durable turn seal, owned STOP proof, quiescence, no live peer and all existing effect/question/version/capacity gates are required. A new ownership transaction records the current boot together with generation/segment/epoch; it does not replay the old command or settle unknown effects. Strict PAUSE/RESUME remains unavailable. The Windows real-phone full-chain retest is **pending**; current cross-repository handoff is EnterpriseDevopsAI `docs/tasks/RMT-001/verification/20261029/authorization-native-continuation.md`. Historical macOS qualification below is unchanged.
+An explicit stopped-session follow-up also accepts proved FAILED/interrupted turns: matching durable turn seal, owned STOP proof, quiescence, no live peer and all existing effect/question/version/capacity gates are required. A new ownership transaction records the current boot together with generation/segment/epoch; it does not replay the old command or settle unknown effects. Strict PAUSE/RESUME remains unavailable.
 
 ## macOS arm64 build and bounded tool profile
 
-On macOS **27.0.1 (26A434), arm64**, Rust **1.99.1** built and tested this host with the same locked crates. Use an existing Rust toolchain and native C compiler; the scripts do not install tools or change the global Codex installation. Release builds avoid slow debug hashing of the large pinned executable.
+Use an existing Rust toolchain and native C compiler. Run the following commands from the repository root.
 
 ```sh
-workers/codex/scripts/build.sh --release
-workers/codex/scripts/build.sh --test
+codex/scripts/build.sh --release
+codex/scripts/build.sh --test
 # MODEL_NAME / MODEL_BASE_URL / MODEL_API_KEY and any LLM_HEADER_*
 # values are injected through the caller's approved environment loader.
-workers/codex/target/release/codex-native-worker init \
+codex/target/release/codex-native-worker init \
   --state /absolute/owned/codex-state --executable /absolute/pinned/codex \
   --project /absolute/committed/git-root --project-id my-project \
   --tool-profile macos-in-process-v1
-workers/codex/scripts/start.sh /absolute/owned/codex-state --port 18732
+codex/scripts/start.sh /absolute/owned/codex-state --port 18732
 ```
 
 `--tool-profile macos-in-process-v1` is an explicit, versioned binding. The default `native` profile preserves the existing tools and is conservative about unproven writers. Both keep `profileId: MANAGED`; `identity.nativeToolProfile` exposes the selected local tool binding. This is not the separate Swift Worker profile or a general filesystem/network isolation guarantee.
@@ -60,14 +60,10 @@ A guardian in a separate owned process group monitors a pipe from the host and i
 
 Mac clone and checkout use the same guardian/gated-exec/pipe lease with fixed local Git arguments, system/global Git configuration disabled and hooks excluded. Preparation needs Git's subprocesses, so it does not use the engine's fork-denial rule. Completion closes the lease and waits for the owned process group to disappear; it is a managed-group proof, not proof about arbitrary escaped processes. STOP waits for preparation to drain and checks the fresh preparation state before marking quiescence. A preparation timeout or cleanup failure remains unproven. A crash during preparation recovers UNKNOWN without clone replay or artifact publication.
 
-macOS verification performed on **2026-10-25** (portable, redacted summary: [macos-qualification.json](protocol/macos-qualification.json)):
+### Optional macOS integration tests
 
-- Official npm `@openai/codex@0.163.0-alpha.11.2-darwin-arm64` tarball integrity and executable SHA-256 matched the added platform pin. Its generated schema reproduced the existing `408e0984…651a82` pin exactly; no protocol schema was changed.
-- Rust unit/canonical-vector suite; real pinned initialization and native `turn/pause` rejection; real guardian no-fork, fork/setsid, deleted-marker, monitor-failure and pre-arm pipe-loss cases.
-- `tests/restart.mjs`: 33 checks for immutable init, owner lock, early STOP, missing credentials, durable identity, UNKNOWN/original-key lookup and no replay.
-- `tests/macos-preparation.mjs`: real host preparation command path with a privately scoped Git fixture that forks a heartbeat writer, real local clone on release, STOP drain/fence, SIGKILL group cleanup/heartbeat cessation, and UNKNOWN/no replay/no artifact on restart.
-- `tests/macos.mjs`: real pinned app-server against a loopback Responses fixture, exact patch bytes, bound file approval, STOP, same-thread reopen, two immutable segment manifests, live-host SIGKILL cleanup, UNKNOWN/no replay/no artifact, and catalog tamper refusal.
-- `tests/stopped-resume.mjs`: **30 real model checks passed** using **deepseek-v4.1-flash** through **OpenCode Go**, `https://opencode.ai/zen/go/v1`, and its required session header. Both file effects settled; two segments retained exact bytes on the same native thread. This is provider-specific qualification, not a claim about every model supporting freeform custom tools.
+Use a dedicated state directory and an isolated project for these tests.
+The stopped-session test sends real requests to the configured model.
 
 ```sh
 # Build the host before ignored tests: the test harness uses this exact binary
@@ -75,16 +71,14 @@ macOS verification performed on **2026-10-25** (portable, redacted summary: [mac
 export NWF_CODEX_HOST_EXECUTABLE=/absolute/host/codex-native-worker
 export NWF_CODEX_EXECUTABLE=/absolute/pinned/codex
 export NWF_GOLDEN_VECTORS=/absolute/repository/contracts/worker-host/v1/golden-vectors.json
-cargo test --locked --manifest-path workers/codex/Cargo.toml
-cargo test --locked --manifest-path workers/codex/Cargo.toml -- --ignored --nocapture
-node workers/codex/tests/macos.mjs "$NWF_CODEX_HOST_EXECUTABLE" "$NWF_CODEX_EXECUTABLE"
-node workers/codex/tests/macos-preparation.mjs "$NWF_CODEX_HOST_EXECUTABLE" "$NWF_CODEX_EXECUTABLE"
-node workers/codex/tests/restart.mjs "$NWF_CODEX_HOST_EXECUTABLE" /absolute/initialized-template
-# Through the approved model environment loader:
-node workers/codex/tests/stopped-resume.mjs "$NWF_CODEX_HOST_EXECUTABLE" /absolute/initialized-template
+cargo test --locked --manifest-path codex/Cargo.toml
+cargo test --locked --manifest-path codex/Cargo.toml -- --ignored --nocapture
+node codex/tests/macos.mjs "$NWF_CODEX_HOST_EXECUTABLE" "$NWF_CODEX_EXECUTABLE"
+node codex/tests/macos-preparation.mjs "$NWF_CODEX_HOST_EXECUTABLE" "$NWF_CODEX_EXECUTABLE"
+node codex/tests/restart.mjs "$NWF_CODEX_HOST_EXECUTABLE" /absolute/initialized-template
+# Set the model endpoint and credentials in the environment before this test.
+node codex/tests/stopped-resume.mjs "$NWF_CODEX_HOST_EXECUTABLE" /absolute/initialized-template
 ```
-
-Mac W4a real-model budget/write-scope/FIFO qualification is separate from the preceding stopped-session checks. Strict pause/checkpoint, restart continuation of uncertain work, arbitrary escaped-process cleanup, production ACS/PAC/UI wiring, Linux and full ACS parity remain unqualified.
 
 The metadata/configuration fields were checked against the [locked official config schema](https://github.com/openai/codex/blob/rust-v0.163.0-alpha.11.2/codex-rs/core/config.schema.json) and [locked ModelInfo definitions](https://github.com/openai/codex/blob/rust-v0.163.0-alpha.11.2/codex-rs/protocol/src/openai_models.rs). Current [OpenAI app-server documentation](https://learn.chatgpt.com/docs/app-server) supplies background; the pinned generated schema is the adapter's wire authority.
 
@@ -93,17 +87,17 @@ The metadata/configuration fields were checked against the [locked official conf
 `--tool-profile macos-runner-v1` adds `run_command`, `run_build` and `run_tests` to the unchanged pinned app-server. It preserves native `apply_patch`, the model process fork denial, isolated `CODEX_HOME`, and wire `profileId: MANAGED`. Native shell, shell snapshots, apps and multi-agent tools stay disabled. The original `native` and file-only `macos-in-process-v1` modes remain available; an existing state never silently changes mode.
 
 ```sh
-workers/codex/target/release/codex-native-worker init \
+codex/target/release/codex-native-worker init \
   --state /absolute/owned/codex-runner-state --executable /absolute/pinned/codex \
   --project /absolute/committed/git-root --project-id my-project \
   --tool-profile macos-runner-v1 \
-  --command-runner /absolute/repository/workers/command-runner/main.mjs
-workers/codex/scripts/start.sh /absolute/owned/codex-runner-state --port 0
+  --command-runner /absolute/repository/command-runner/main.mjs
+codex/scripts/start.sh /absolute/owned/codex-runner-state --port 0
 ```
 
 The Runner uses Node **>=24.16, <25**. `init --runner-node ABS` (or `NWF_COMMAND_RUNNER_NODE`) selects it explicitly; otherwise `init` resolves `node` once. The physical executable and its digest persist in the immutable registry. The Runner entry point can also use `NWF_COMMAND_RUNNER_MAIN`. All sibling runtime `*.mjs` files are frozen by sorted filename and bytes, including the independent guardian. Startup and every dynamic dispatch recheck these bindings. Changing the Node environment variable at `serve` does not switch the frozen executable. A modified Runner source returns `RUNNER_CONFIG_CHANGED`.
 
-The existing default schema pin remains unchanged. The same binary's `generate-json-schema --experimental` yields the separately pinned `af491b61…d1be` schema, which exposes `ThreadStartParams.dynamicTools`. Only this explicit profile initializes `experimentalApi:true`. Real `thread/start` registration, `item/tool/call` and result consumption were exercised; [macos-runner-profile.json](protocol/macos-runner-profile.json) records the exact seam. The configured model slug remains `deepseek-v4.1-flash`.
+The existing default schema pin remains unchanged. The same binary's `generate-json-schema --experimental` yields the separately pinned `af491b61…d1be` schema, which exposes `ThreadStartParams.dynamicTools`. Only this explicit profile initializes `experimentalApi:true`. See the [Runner profile](protocol/macos-runner-profile.json) for the pinned schema and tool declarations.
 
 Each task owns an independent loopback Runner process and SQLite state under `runners/<task>`. A random bearer token stays in memory/environment; it never reaches the model or project. The host holds the Runner's stdin owner lease. Host SIGKILL closes that pipe; the Runner closes intake, kills its registered groups and preserves interrupted commands as UNKNOWN. The Runner inherits operating-system/build-tool paths and validated environment names only, excluding model/host credentials and shell injection variables. Command HOME/TMP/cache are private to their immutable Runner context.
 
@@ -111,14 +105,14 @@ Every callback must match a previously observed native dynamic item with the sam
 
 STOP closes host admission durably, serializes with callback setup/dispatch, closes **all** task contexts, reconciles their commands by original keys, then stops the no-fork model process. Quiescence requires both proofs. Normal build-tool forks can finish successfully. `stopProof.scope` is `MODEL_NO_FORK_AND_REGISTERED_COMMAND_GROUPS`; `commandRunner.scope` is `REGISTERED_PROCESS_GROUP`. Arbitrary escaped processes and remote effects remain **NOT_PROVEN**. This is a trusted development profile, not arbitrary-code containment. Unknown Runner effects prevent new artifact sealing and stopped-session reopen.
 
-On 2026-10-25 the real pinned app-server plus a loopback Responses fixture passed the command path, initial failing tests, native patch, successful build/tests, dropped command-acceptance reply without duplicate POST, same-thread stopped reopen, all-context STOP, heartbeat cessation, host SIGKILL/owner-EOF cleanup and original-key UNKNOWN/no replay/no artifact. A separate actual DeepSeek v4.1 Flash / OpenCode Go run repaired the same failing Node project and consumed actual build/test outputs. Portable summaries are [macos-runner-fixture.json](protocol/macos-runner-fixture.json) and [macos-runner-deepseek.json](protocol/macos-runner-deepseek.json).
+Run the loopback fixture first. The `--real` variant sends requests to the configured model.
 
 ```sh
-node workers/codex/tests/macos-runner.mjs /absolute/host /absolute/pinned/codex \
-  /absolute/repository/workers/command-runner/main.mjs
-# Through the approved model environment loader; MODEL_BASE_URL must be bound:
-node workers/codex/tests/macos-runner.mjs /absolute/host /absolute/pinned/codex \
-  /absolute/repository/workers/command-runner/main.mjs --real
+node codex/tests/macos-runner.mjs /absolute/host /absolute/pinned/codex \
+  /absolute/repository/command-runner/main.mjs
+# Set MODEL_BASE_URL and the model credentials before using --real.
+node codex/tests/macos-runner.mjs /absolute/host /absolute/pinned/codex \
+  /absolute/repository/command-runner/main.mjs --real
 ```
 
 The fixture copies runtime sources into its own temporary directory, injects one lost HTTP reply there, and gives file approval only to `sum.mjs`. It does not modify the shared runtime or the caller's project. `NWF_RUNNER_EVIDENCE` optionally writes the redacted summary to an explicit path. This qualification does not include Windows Runner integration, arbitrary escape containment, strict pause/checkpoint, production ACS/PAC/Swift/UI wiring or deployment.
@@ -146,26 +140,26 @@ A completed turn remains follow-up-capable but `quiescent:false`. A new task wai
 ```powershell
 # Unit tests and shared canonical JSON vectors
 $env:NWF_GOLDEN_VECTORS = '<repository>\contracts\worker-host\v1\golden-vectors.json'
-.\workers\codex\scripts\build.ps1 -LlvmMingwHome <toolchain-directory> -Test
+.\codex\scripts\build.ps1 -LlvmMingwHome <toolchain-directory> -Test
 
 # Real pinned app-server initialization and unsupported pause RPC, no model turn
 $env:NWF_CODEX_EXECUTABLE = '<absolute-pinned-codex.exe>'
-cargo test --locked --manifest-path workers/codex/Cargo.toml `
+cargo test --locked --manifest-path codex/Cargo.toml `
   pinned_native_initialization_and_pause_failure -- --ignored --nocapture
 
 # Actual host-process ownership, early STOP and crash/restart/no-replay checks
-node workers/codex/tests/restart.mjs <host.exe> <initialized-state-template>
+node codex/tests/restart.mjs <host.exe> <initialized-state-template>
 ```
 
-The repository's `worker-testkit/parity/run.mjs` exercises the real model chain, native IDs, file bytes/hash, original-key lookup, same-thread follow-up and STOP. Tool approvals must be consumed with the original bound question. Test helpers may authorize only their exact fixture command/file/workspace; the host never automatically accepts requests.
+See the [local contract suite](../contract/README.md) for the cross-engine tests.
 
-`protocol/strict-pause-gap.json` records a reproducible native failure: the pinned server rejects `turn/pause` with code `-32600`, and its generated method list has no boundary gate/checkpoint API. Strict PAUSE/RESUME is **GAP**, not interrupt masquerading as a checkpoint. Steer acknowledgement and a response write remain REQUESTED until consumption has native proof. No full Run checkpoint, strict pause/resume, remote-effect reconciliation beyond the recorded inventory, restart continuation of unproven work, enterprise/stage execution, hard budget, backup/upgrade rollout, Linux qualification or ACS parity is claimed here. Those remain subsequent NWF slices.
+`protocol/strict-pause-gap.json` records a reproducible native failure: the pinned server rejects `turn/pause` with code `-32600`, and its generated method list has no boundary gate/checkpoint API. Strict PAUSE/RESUME is **GAP**, not interrupt masquerading as a checkpoint. Steer acknowledgement and a response write remain REQUESTED until consumption has native proof. No full Run checkpoint, strict pause/resume, remote-effect reconciliation beyond the recorded inventory, restart continuation of unproven work, enterprise/stage execution, hard budget, backup/upgrade rollout, Linux qualification or ACS parity is claimed here.
 
 A provably stopped session can now be reopened for an explicit follow-up (`protocol/stopped-session-reopen-gap.json`). The host keeps a durable `native_effects` inventory (item/started→item/completed; unsettled is UNKNOWN after STOP, exit or restart) and immutable per-turn completion seals plus per-segment artifact manifests (schema `user_version=2`; v1 stores migrate in place). `NATIVE_FOLLOW_UP` against a `CANCELLED`+quiescent task — or a `SUCCEEDED` task whose peer is gone — is admitted only when the last bound turn has a completion seal, no STARTED/UNKNOWN effects remain, no pending or unanswered-but-unconsumed questions exist, the engine digests still verify and model configuration is present. Admission is one transaction: fresh generation, new segment, ownerEpoch+1, `launchState=RESTORING`, prior manifests preserved; a crash inside it recovers to UNKNOWN and never redispatches. The reopened peer runs `thread/resume` on the same per-task `CODEX_HOME` and the returned thread id must equal the stored `nativeSessionId` before `turn/start` is sent. Any unmet prerequisite still refuses with `EFFECT_RECONCILIATION_REQUIRED` (or `NATIVE_NOT_IDLE` when there is no resumable session).
 
-## W4a: budgets, scope, environment, audit and slots
+## Budgets, scope, environment, audit and slots
 
-Task creation accepts the W4a contract fields (`budget`, `writeScope`, `environment`); each is validated before the intent is admitted and the bound values persist in the task record. Store schema is `user_version=3`: v2 stores gain `turn_seals.reason`, `usage_ledger` and `budgets` in place; older stores still migrate through v2 first.
+Task creation accepts the contract fields (`budget`, `writeScope`, `environment`); each is validated before the intent is admitted and the bound values persist in the task record. Schema migration 3 adds `turn_seals.reason`, `usage_ledger` and `budgets` in place; older stores still migrate through v2 first.
 
 **Budgets are SOFT only.** Token usage arrives post-hoc through `thread/tokenUsage/updated`, so a cap cannot preempt a model request. Every update writes one `usage_ledger` row and accumulates decimal-string counters on the task (`usageTotals`) and the `budgets` row; native cumulative totals that reset on thread resume contribute only their positive delta. When a configured cap (`maxTotalTokens`/`maxInputTokens`/`maxOutputTokens`/`maxCostMicroUsd`) is crossed, one atomic transaction marks the budget row exceeded, sets `BUDGET_EXCEEDED` and emits `budget.exceeded` with the actual counters — once, not per subsequent update. The active turn is interrupted at its real boundary and sealed with `reason=BUDGET_EXCEEDED`; owned writers are stopped like STOP. Follow-up intake stays refused until a guarded `EXTEND_BUDGET` command supplies strictly larger caps: admission is the same single transaction as a reopen (fresh generation/segment/epoch) plus the budget replacement, `caps` may only grow past observed usage (`BUDGET_STILL_EXCEEDED`), and extension resumes on a new segment rather than mutating the sealed one. There is no arbitrary decrease or cap removal. Cost enforcement is only as real as provider-reported cost; missing cost stays `UNKNOWN`, never zero.
 
@@ -177,11 +171,9 @@ Task creation accepts the W4a contract fields (`budget`, `writeScope`, `environm
 
 **Concurrency slots** cap live tasks at `NWF_CODEX_MAX_ACTIVE_TASKS` (default `4`, parsed once at serve start; `0` or an invalid value refuses startup). Creation beyond the cap still admits durably as `launchState:"QUEUED"` with a monotonic `queueOrdinal`; task detail reports `queuePosition`. `drain_queue` — at startup, on terminal transitions, on binding failure and on budget shutdown — admits the FIFO head through `admit_queued`, one atomic mark from `QUEUED` to dispatching, then spawns launch. A queued intent was provably never dispatched: `recover()` leaves an ACCEPTED create receipt queued for re-evaluation instead of rejecting it, while a receipt that entered the dispatch window keeps the standard UNKNOWN outcome — never a double dispatch.
 
-`tests/w4a.mjs` exercises the slice against the real pinned server and model: soft-cap exceed plus guarded `EXTEND_BUDGET`, `BINDING_UNAVAILABLE` with no peer spawn, write-scope violation facts, and FIFO slot release.
+## Terminals, MCP servers, skills and hooks
 
-## W4b: terminals, MCP servers, skills and hooks
-
-Task creation additionally accepts `mcpServers`, `skills` and `hooks`; each is validated before the intent is admitted, unexpected fields are refused, and the bound descriptors persist on the task. Store schema is `user_version=4`: v3 stores gain the durable `terminals` table in place. Evidence for every claim below is recorded in `protocol/w4b-evidence.json`; `protocol/adapter-schemas.json` carries the pinned schema fragments this slice consumes.
+Task creation additionally accepts `mcpServers`, `skills` and `hooks`; each is validated before the intent is admitted, unexpected fields are refused, and the bound descriptors persist on the task. Schema migration 4 adds the durable `terminals` table in place. See the [capability limits](protocol/w4b-evidence.json) and [adapter schemas](protocol/adapter-schemas.json).
 
 **Terminal sessions** (`POST /local/v1/tasks/{id}/terminals`, `/{tid}/input`, `/{tid}/output?cursor=`, `/{tid}/signal`, `DELETE`) ride the pinned `command/exec` family — the worker never spawns its own children. `argv` is a bounded non-empty list of bounded NUL-free strings; the session `cwd` is always the task workspace. `tty:true` is forwarded to the native ConPTY flag (real escape-byte output verified); anything else reports `pty:false` honestly. Stdout/stderr arrive over `command/exec/outputDelta` into a bounded 128 KiB transient ring: `output` returns `dataBase64`, `cursor`, `nextCursor` and honest `truncated`/`ringCapped` flags — never a replay of dropped bytes. `input` writes raw bytes through `command/exec/write` (no implicit newline). `signal` supports only `terminate` via `command/exec/terminate` — no POSIX vocabulary is claimed. The deferred `command/exec` response is the session's real exit fact: rows settle `EXITED` with the native code, `TERMINATED` when a managed STOP/budget job-kill was verified, or `LOST` when the transport died on its own (`NATIVE_PROCESS_EXITED`, `HOST_RESTART`, `TRANSPORT_GONE`). STOP proves the kill — the Windows kill-on-close job is drained to zero active processes — and `stopProof.terminals` names every session that was open; a racing exit settle still lands the same `TERMINATED`/`STOP_JOB_TERMINATED` fact. Up to `TERMINAL_MAX_PER_TASK=8` concurrent sessions; terminals hold no task-concurrency slot. `command/exec/resize` exists in the pin but is deliberately not exposed.
 
@@ -189,11 +181,9 @@ Task creation additionally accepts `mcpServers`, `skills` and `hooks`; each is v
 
 **Skills and hooks** stage into the same managed home. `skills:[{name,sourcePath}]` requires an absolute directory containing `SKILL.md`; files are copied into the task's CODEX_HOME skills root with per-file SHA-256 facts (`skill.bound`/`skill.bind.failed`), verified through `skills/list` at user scope plus `skills/extraRoots/set` for additional roots and `skills/changed` notifications. `hooks:[{event,command,timeoutSec?}]` validates against the pinned hook-event vocabulary, writes the managed `[hooks]`/`[features]` tables, and is trusted offline so `hooks/list` reports `trustStatus=trusted` — command hooks provably ran in the task workspace during verification with model credentials scrubbed from their environment; `hook.started`/`hook.completed` native notifications become durable events. A configured-but-unobserved hook is never claimed executed, and no generic third-party plugin/extension surface is claimed (absent on this pin).
 
-`tests/w4b.mjs` exercises the slice end-to-end (22 checks): intake refusals; capability records; a real model MCP tool call with env binding and credential isolation; sha256 skill facts; trusted hooks that ran without the model key; piped and ConPTY terminals with stdin, cursor continuity, signal, delete; the STOP job-kill heartbeat proof; `HOST_RESTART` LOST recovery; and audit/diagnostics redaction.
+## Context packages, auxiliary sessions and transitions
 
-## W5a: context packages, auxiliary sessions and transitions
-
-Store schema is `user_version=5`: v4 stores gain `context_packages`, `context_package_sources`, `aux_sessions` and `transitions` in place. Evidence for every claim below is recorded in `protocol/w5a-evidence.json`.
+Schema migration 5 adds `context_packages`, `context_package_sources`, `aux_sessions` and `transitions` in place. See the [capability limits](protocol/w5a-evidence.json).
 
 **Frozen context packages** (`POST /local/v1/tasks/{id}/context-packages`, `GET` list + detail) copy source bytes at creation into the durable store — a later rewrite of the same workspace file cannot change a package's bytes or its sha256 digest (verified end-to-end). Sources are `{kind:"file",path}` (must resolve inside the task workspace by the existing lexical + realpath checks AND pass the writeScope denyPaths prefix rule; otherwise `PACKAGE_SOURCE_OUT_OF_SCOPE`, missing/non-file `PACKAGE_SOURCE_UNAVAILABLE`), `{kind:"text",text}` or `{kind:"summary",text}`. Bounds: 20 sources, 256 KiB per source, 64 KiB per text source, 1 MiB per package, 32 packages per task. `POST` is idempotent (`context-package.created` once); `GET detail` re-verifies every recorded sha256 and returns `digestVerified` + `coverage:"FROZEN_AT_CREATION"` — file sources carry base64 `content`, text/summary carry `text`. Packages are immutable — there is no update surface.
 
@@ -201,18 +191,10 @@ Store schema is `user_version=5`: v4 stores gain `context_packages`, `context_pa
 
 **Assignment transitions** (`POST /local/v1/tasks/{id}/transitions`, `GET` list) support **same-engine/same-thread only**: the compatibility gate (`transition_compat`) refuses a different `engineId`, a different `model`, or any `toolAllowlist` change with `INCOMPATIBLE_TRANSITION` (409) before anything mutates — verified that state and the transitions table stay untouched. A compatible request quiesces the current owner through the **existing STOP machinery** (turn interrupt, job-kill drain, terminal settlement), and drains exactly the children a real STOP drains — aux sessions settle `CANCELLED`/`TRANSITION_QUIESCE`, running collaboration children `CANCELLED`/`PARENT_TRANSITION`, pending dependents `BLOCKED` — with the whole inventory recorded as `affectedChildren` on the `transition.quiesced` event, the durable transition row's compatibility object and the task's `transitionedFrom` fact. It emits `transition.quiesced`, then admits a new owner epoch in one atomic transaction: fresh generation/segment, `ownerEpoch+1`, durable transition row, `transition.admitted`, `launchState:"RESTORING"`. The peer reopens the **same native thread** via `thread/resume` (returned thread id must equal the stored `nativeSessionId`) plus `turn/start` with the original instruction or an explicit `instruction` continuation. Stale owners remain fenced by generation/session/turn/command/ownerEpoch bindings (`NATIVE_TARGET_CHANGED` verified); the durable transition row stores the full compatibility object under a `tr-` id, and `transition.quiesced` honestly names the quiesce proof — `MANAGED_STOP_QUIESCE` for a live owner (the pin has no boundary pause) or `COMPLETED_SESSION` for an already-sealed one. **Cross-engine migration is not implemented and is advertised as an explicit GAP capability** (`execution.crossEngineTransition`); same-thread model changes are equally refused.
 
-`tests/w5a.mjs` exercises the slice end-to-end (38 checks): package freeze/scope/digest/limits/idempotency; real-model aux Q&A on inlined frozen context, snapshot isolation, stop, the 4-session cap, independent SOFT budget (`BUDGET_EXCEEDED` verified) and one-shot delivery on the same thread; live-task transition quiesce and same-thread reopen with epoch/generation/segment rotation, stale fencing and incompatible refusals; restart durability including `CANCELLED` aux reconciliation.
+## Writable collaborations and guarded adoption
 
-## W5b: writable collaborations and guarded adoption
-
-Store schema is `user_version=6`: v5 stores gain `collaborations` and `collab_children` in place. Evidence for every claim below is recorded in `protocol/w5b-evidence.json`; parity checks N19/N20 are enabled and pass on the codex engine.
+Schema migration 6 adds `collaborations` and `collab_children` in place. See the [capability limits](protocol/w5b-evidence.json).
 
 **Writable collaboration DAGs** (`POST /local/v1/tasks/{id}/collaborations`, `GET` list/detail, `/{cid}/stop`) launch up to 8 bounded writable children as a `dependsOn` DAG. Intake is atomic — request row, collaboration row, child rows and both acceptance events commit in one transaction — and validates dependency cycles (`COLLABORATION_DEPENDENCY_CYCLE`), unknown edges (`COLLABORATION_DEPENDENCY_UNKNOWN`), childId shape/uniqueness, goal length (≤8192), name length and context-package references before any row exists. Each child runs on a **separate managed peer with its own `CODEX_HOME`** (task MCP/skills/hooks not replicated) bound to an **isolated writable checkout** under `<state>/collab/{collaborationId}/{childId}/workspace` — a copy of the parent workspace (`.git` skipped) plus a recorded baseline manifest. A durable pump launches a child only when every dependency is `SUCCEEDED` (observed `after.startedAt >= writer.finishedAt`), marks dependents `BLOCKED` with `failedDeps` when a dependency fails, bounds live children by `NWF_CODEX_MAX_ACTIVE_COLLAB_CHILDREN` (default 4, host-wide) and seals the collaboration `COMPLETED`/`FAILED`/`CANCELLED` when all children are terminal. On Windows the pinned sandbox cannot auto-approve commands under `approvalPolicy="never"` — every exec is refused blocked-by-policy — so children run `on-request` and the **host answers each approval itself**: a command is granted only when its declared cwd is inside the child's checkout, a file change only when every reported path passes the child write scope; out-of-scope approvals decline with a durable `collaboration.child.scope_violation` fact and questions refuse outright. Child output, usage and tool calls are durable on the child row only — nothing enters the parent record, and child writes never touch the parent workspace directly (isolation is proven by the checkout copy, `COPY_ISOLATION_NOT_OS_READONLY`). `stop` marks pending children `BLOCKED`, peer-kills running ones to `CANCELLED`, and seals `CANCELLED`; a host restart reconciles RUNNING children `CANCELLED`/`HOST_RESTART_JOB_CLOSED`, pending `BLOCKED`, collaboration `CANCELLED` — verified end-to-end by killing the host mid-turn.
 
 **Guarded explicit adoption** (`POST .../collaborations/{cid}/adoptions {requestKey,childId,mode:"ALL"|"FILES",paths?}`) is the only path child output reaches the parent. On child success its checkout diff vs the spawn baseline becomes the durable candidate set; only `SUCCEEDED` children adopt (`COLLABORATION_CHILD_NOT_FINISHED`). `FILES` requires every path to be a candidate (`ADOPTION_PATH_NOT_CANDIDATE`); `../`/absolute/non-normalized paths refuse `INVALID_ADOPTION_PATHS`. Parent drift under an adopted path conflicts as a `409 CONFLICT` with per-file material and **zero writes** — verified end-to-end: the drifted parent file survived untouched. Candidate bytes are preloaded and sha256-verified before the first parent write and all guards re-run immediately before writes (double-guard TOCTOU close). Repeat adoption of identical content is `NO_CHANGES`; the same `requestKey` replays the stored result. Every attempt is durable on the child row (`adoptions[]`) with `collaboration.adopted`/`collaboration.adoption.conflict` events; the audit projection carries hashes and counts, never contents.
-
-`tests/w5b.mjs` exercises the slice end-to-end (25 checks): capabilities; every intake refusal; idempotent create/replay/conflict; a real-model writer+dependent DAG with ordering, isolated-checkout proof and no parent leak; adoption `ADOPTED`/replay/`NO_CHANGES`/path refusals/drift `409` zero-write; collaboration `stop` drain; and kill-restart honesty (`CANCELLED`/`BLOCKED`/`HOST_RESTART_JOB_CLOSED`). `worker-testkit/parity/launch.mjs codex` reports `PASS_SUBSET` including N19 `COLLABORATION_DAG_ISOLATED` and N20 `ADOPTION_EXPLICIT_GUARDED`.
-
-## Linux/amd64 internal container candidate
-
-The Linux x86_64 binary of the same official 0.163.0-alpha.11.2 release is pinned in protocol/codex.lock.json. Packaging and the bounded NAS qualification path are under [distribution/native-linux](../../distribution/native-linux/README.md). Existing Windows/macOS pins and generated schema checks remain unchanged. This candidate does not grant broad Linux or enterprise qualification.

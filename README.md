@@ -56,13 +56,16 @@ macOS uses its own process ownership proof. Runner mode allows normal command
 forks and explicitly proves registered-group cleanup while retaining arbitrary
 escaped processes/remote effects as NOT_PROVEN. The native profile retains its
 conservative UNKNOWN behavior after fork; file-only mode retains no-fork proof.
-Consult each host's README for the exact qualified subset. The native Swift Mac
-worker host (`macos-worker`) is a separate product and lives in a private
-repository; it is not part of this open-source tree.
 
-The model above is the NWF-001 test profile explicitly requested for this implementation. Hosts require an explicit model binding for other uses. The Zen session header is read via `LLM_HEADER_x_opencode_session` in the unified environment. Its value, model key, and control token are not copied into project configuration.
+Check the [Pi](pi/README.md) and [Codex](codex/README.md) guides for profile-specific limits.
+Each host requires an explicit model binding. Keep model keys, session headers and owner tokens in the environment.
 
-Shared contracts and golden vectors are vendored in [contracts/worker-host/v1](contracts/worker-host/v1/README.md). The cross-engine worker-local contract suite is in [contract/](contract/README.md); Business supplies a smoke using its actual `NativeTasks` consumer. NWF-001 coordination (EnterpriseDevopsAI `docs/tasks/NWF-001/STATUS.md`) records exact tested versions, evidence and the remaining full-parity work. First-slice checks do not grant strict checkpoint pause, unknown-effect recovery, enterprise/stage, AMC, Linux or complete ACS parity.
+## Contracts and maintenance
+
+- [Worker host API and golden vectors](contracts/worker-host/v1/README.md)
+- [CLI bridge adapter interface](contracts/worker-adapter/v1/README.md)
+- [Local contract tests](contract/README.md)
+- [Backup, upgrade and recovery](RELEASE.md)
 
 ## Configuration and licensing
 

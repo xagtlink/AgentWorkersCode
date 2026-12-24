@@ -4,7 +4,7 @@
   "schemaSha256": "5eaffbd688f0690e86e09c9c0470580b8101c389e63e3eabf453a64ad0e9b50d",
   "platform": "windows-x86_64",
   "storeSchema": "user_version=6 (v5 stores migrate in place)",
-  "reproducer": "node workers/codex/tests/w5b.mjs <host.exe> <initialized-state-template> (25 checks, real pinned app-server + real model); cargo deterministic suite 56 passed / 1 ignored via pwsh -File workers/codex/scripts/build.ps1 -LlvmMingwHome <llvm-mingw> -Test; worker-testkit parity: node worker-testkit/parity/launch.mjs codex -> PASS_SUBSET with N19 COLLABORATION_DAG_ISOLATED PASS and N20 ADOPTION_EXPLICIT_GUARDED PASS",
+  "reproducer": "node codex/tests/w5b.mjs <host.exe> <initialized-state-template> (requires the pinned app-server and a configured model)",
   "collaborations": {
     "status": "IMPLEMENTED",
     "qualification": "PARTIAL",

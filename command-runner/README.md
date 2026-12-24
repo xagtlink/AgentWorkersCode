@@ -41,11 +41,11 @@ Do not run a global process/Simulator kill to settle one task.
 Verification:
 
 ```sh
-node --test workers/command-runner/test/runner.test.mjs
+node --test command-runner/test/runner.test.mjs
 # Toolchain qualification is explicit; absent opt-ins are SKIP, not PASS:
 NWF_TEST_CARGO=/absolute/cargo NWF_TEST_JAVAC=/absolute/javac \
   NWF_TEST_JAVA=/absolute/java NWF_TEST_MAVEN=/absolute/mvn NWF_TEST_SWIFT=1 \
-  node --test workers/command-runner/test/build-tools.test.mjs
+  node --test command-runner/test/build-tools.test.mjs
 ```
 
 Cargo also needs its approved `RUSTUP_HOME`/`CARGO_HOME` if isolated; JDK/Maven
