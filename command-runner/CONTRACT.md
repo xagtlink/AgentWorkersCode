@@ -2,7 +2,7 @@
 
 Frozen integration contract for Pi/Codex Mac command profiles. Owner: root.
 
-Start `node workers/command-runner/main.mjs serve --state ABS_DIR --port 0`.
+Start `node command-runner/main.mjs serve --state ABS_DIR --port 0`.
 Environment `WORKER_COMMAND_RUNNER_TOKEN` is a random owner token (24+ chars),
 never a CLI argument. Keep the child's stdin pipe open: EOF closes intake,
 stops registered groups and exits. On readiness stdout emits exactly:

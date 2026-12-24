@@ -38,3 +38,10 @@ ledger.json
 .env
 .env.*
 !.env.example
+
+# Local qualification outputs. Runtime protocol references stay tracked.
+/pi/test/evidence/
+/command-runner/evidence/
+/codex/protocol/macos-qualification.json
+/codex/protocol/macos-runner-deepseek.json
+/codex/protocol/macos-runner-fixture.json

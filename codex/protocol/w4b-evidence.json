@@ -3,7 +3,7 @@
   "engine": "codex-cli 0.163.0-alpha.11.2",
   "schemaSha256": "408e09849d5d4931992a4227a7f3eb80b15d24901f84aca0562e816634651a82",
   "platform": "windows-x86_64",
-  "reproducer": "node workers/codex/tests/w4b.mjs <host.exe> <initialized-state-template> (22 checks, real pinned app-server + real model); cargo deterministic suite 41 passed / 1 ignored",
+  "reproducer": "node codex/tests/w4b.mjs <host.exe> <initialized-state-template> (requires the pinned app-server and a configured model)",
   "terminals": {
     "status": "IMPLEMENTED",
     "nativeSurface": [

@@ -1,6 +1,4 @@
-# worker-host/1 — first native vertical slice
-
-NWF-001 W0/W1/W2. The implementation scope is recorded in the [coordination](../../../../EnterpriseDevopsAI/docs/tasks/NWF-001/STATUS.md), not inferred from this contract. Unpublished routes and unverified capabilities remain work to do.
+# worker-host/1
 
 `/worker-host/v1/manifest` and `/capabilities` describe a real host. Pi/TypeScript and Codex/Rust retain the existing `/local/v1` transport consumed by Business and PAC. ACS binds `/worker-host/v1` (also `/api/v2/worker-host/v1`) to its existing `/api/v2` services. Its manifest declares `payloadContract: business-codeagent-v2`; source DTOs, identifiers, guards, operation names and receipts remain unchanged. This first binding is not a claim that all three payload dialects are already interchangeable.
 
@@ -77,4 +75,4 @@ Clone a registered committed Git baseline to a host-owned workspace. Do not impo
 
 An artifact is actual bytes with size/hash and source ownership. Validate path boundaries and symlinks before access. A model's text naming a file is not an artifact. Cost absent from the provider remains unknown. Stop/cleanup must prove ownership of the managed process tree; host death does not by itself prove every child stopped.
 
-Use [the shared testkit](../../../worker-testkit/parity/README.md) for measured subsets. P01–P32 and N01–N36 remain the full design target; first-slice success does not qualify the full local/managed/shared profiles.
+Run the [local contract tests](../../../contract/README.md) against the host and check its advertised capabilities before enabling an operation.

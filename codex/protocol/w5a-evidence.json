@@ -4,7 +4,7 @@
   "schemaSha256": "408e09849d5d4931992a4227a7f3eb80b15d24901f84aca0562e816634651a82",
   "platform": "windows-x86_64",
   "storeSchema": "user_version=5 (v4 stores migrate in place)",
-  "reproducer": "node workers/codex/tests/w5a.mjs <host.exe> <initialized-state-template> (38 checks, real pinned app-server + real model); cargo deterministic suite 47 passed / 1 ignored",
+  "reproducer": "node codex/tests/w5a.mjs <host.exe> <initialized-state-template> (requires the pinned app-server and a configured model)",
   "contextPackages": {
     "status": "IMPLEMENTED",
     "surface": [
@@ -74,6 +74,6 @@
     "strict PAUSE/RESUME remains GAP (protocol/strict-pause-gap.json)",
     "shell_environment_policy propagation gap unchanged (protocol/environment-binding-gap.json)",
     "write scope enforcement posture unchanged (protocol/write-scope-gap.json)",
-    "cross-engine thread migration is an explicit GAP by design in W5a"
+    "cross-engine thread migration is an explicit GAP"
   ]
 }

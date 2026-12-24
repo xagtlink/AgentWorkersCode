@@ -1,4 +1,4 @@
-# workers/contract — worker-local/1 跨引擎合同套
+# worker-local/1 跨引擎合同测试
 
 一份 spec 对**每个被选中的 engine host 跑同一组断言**。目的不是替代各引擎自己的
 深度测试，而是证明 pi / codex 在同一 `worker-local/1` + `worker-host/1` 合同下
@@ -6,6 +6,8 @@
 都会被同一 spec 抓到。
 
 ## 运行
+
+从本仓的 `contract/` 目录执行。已有 Pi 依赖时可直接构建，否则先在 `pi/` 运行 `npm ci`。
 
 ```sh
 # pi（自启动：进程内 PiHost + fixture-child，确定性，不发模型请求）
