@@ -1,5 +1,14 @@
 # AgentWorkersCode 工作约定
 
+## AI 开发与交付
+
+- 本仓唯一开发远端为 `origin`（[GitHub · xagtlink/AgentWorkersCode](https://github.com/xagtlink/AgentWorkersCode)）。`main` 是唯一长期开发主干。先核对 Git 根、推送地址、工作树及未提交内容，获取最新 `origin/main`。并行任务用独立工作树，不覆盖他人修改。
+- 用户委托开发且未另限范围时，AI 负责实现、测试、提交、合并、推送及清理本次分支。仅咨询、评审或明确只做本地修改时遵守该范围。按任务从最新主干建立 `feature/*`、`fix/*` 或 `hotfix/*` 短期分支。跨仓分别提交并验证生产者和消费者。
+- 只暂存本次文件，审查暂存差异，运行相关测试和构建。维护者提交用 `git -c user.name=wuzf -c user.email=wuzhangf@gmail.com commit`，不改全局配置，不附 AI 署名。外部贡献者使用自己的身份。
+- 仓库由 `xagtlink` 持有，日常使用 `wuzhangf` 协作者身份。只向 `origin` 推送本次同名任务分支，由 AI 创建面向 `main` 的 PR，等待 Gitleaks `scan` 和所有必需检查通过后按保护规则合入。所有账号均禁止直推、强推或删除主干。历史备份只读，禁止镜像旧引用或合入旧历史。
+- 检查失败、冲突或权限不足时先排查，无法安全继续时保留工作并说明阻塞。核对远端主干已包含提交或 PR 合并结果，且无工作树占用后，只清理本次已合入的本地和远端任务分支。保留未合并工作、恢复引用和发布标签。交付时报告提交、测试、未验证项和实际发布状态。
+- 代码合入与安装包发布分开。公开仓不放私有源码、运维入口、签名或分发凭据。
+
 本仓是 [xagtlink/AgentWorkersCode](https://github.com/xagtlink/AgentWorkersCode) 的公开执行端。先确认任务走内置宿主、外部 CLI 还是桌面适配器。网关、客户端和安装包见 [AgentDesktopCode 工作约定](https://github.com/xagtlink/AgentDesktopCode/blob/main/AGENTS.md)。跨仓改动分别提交，记录两端实际验证的版本。
 
 ## 执行路径
@@ -23,10 +32,7 @@
 - 桥接测试先在 `cli-bridge/adapters/terminal/` 与 `cli-bridge/adapters/codex-desktop/shared/` 各执行 `npm ci`。回根执行 `node --test cli-bridge/test/*.test.mjs cli-bridge/turn-status.test.mjs command-runner/test/runner.test.mjs test/*.test.mjs`。改动打包内容时用同一提交联测桌面网关。
 - 许可按 [README](README.md) 和各组件声明保留，分发时核对第三方声明。保留依赖锁和已有数据的升级、恢复测试。
 
-## 提交和合入
+## 公开合入检查
 
-- 仓库归 `xagtlink`。日常维护使用协作者 `wuzhangf`，维护者提交用 `git -c user.name=wuzf -c user.email=wuzhangf@gmail.com commit`，不改全局配置，不附 AI 署名。外部贡献者使用自己的身份。
-- 先核对 Git 根、`origin`、当前改动和工作树。以最新 `origin/main` 为基线，只推本次的 `feature/*`、`fix/*` 或 `hotfix/*`。保留未合并工作，不向历史备份推送，不镜像旧分支。
-- `main` 是唯一长期分支。所有账号（包括所有者）都走 PR，等 GitHub Actions 的 Gitleaks `scan` 通过。禁止直推、强推、删除主干。合后核对提交已进入远端主干、没有其他工作树占用，再清理任务分支。
 - 提交前检查暂存差异，推送前运行 `gitleaks git . --log-opts=HEAD --config .gitleaks.toml --redact=100`。只为逐条核实的历史误报保留精确指纹。发现真凭据按 [安全报告](SECURITY.md) 处理。
 - PR 写清受影响的入口、协议兼容性、实测命令、跳过项和回退方法。公开仓只维护源码与通用构建。合并不会发布官方安装包，禁止加入签名、分发凭据或官方发布任务。
