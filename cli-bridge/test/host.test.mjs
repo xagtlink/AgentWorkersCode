@@ -442,6 +442,48 @@ test('handoff reserves one idle source, allows read-only questions and commits o
   } finally { h.close(); }
 });
 
+test('Claude Desktop previews expand by exact message without splitting Unicode or revealing phone tools', async () => {
+  const h = await serve({}, null, 'claude-desktop');
+  try {
+    const session = randomUUID();
+    const dir = join(h.home, '.claude', 'projects', 'fixture');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, session + '.jsonl');
+    const write = text => writeFileSync(file, [
+      { type: 'user', cwd: h.project, entrypoint: 'claude-desktop-3p', message: { content: 'start' } },
+      ...['a'.repeat(4000), text, 'after'].map(content => ({ type: 'assistant', cwd: h.project, message: { content } })),
+    ].map(row => JSON.stringify(row)).join('\n'));
+    const original = 'x'.repeat(3999) + '🙂\n~~~js\n' + 'const a = "中文";\n'.repeat(6000) + '~~~\nEND-OF-REPLY';
+    write(original + '\n\n[Phone tools]\nprivate');
+    const url = '/local/v1/history/sessions/' + session + '?engine=claude-desktop&projectId=workspace';
+    const page = await h.call(url);
+    assert.equal(page.status, 200);
+    const [, exact, preview, after] = page.body.items;
+    assert.equal(exact.truncated, false);
+    assert.equal(exact.textRef, undefined);
+    assert.equal(after.text, 'after');
+    assert.equal(preview.text, 'x'.repeat(3999));
+    assert.equal(preview.textRef, '3.' + createHash('sha256').update(original).digest('hex'));
+    const read = url + '&textRef=' + preview.textRef + '&textIndex=';
+    const parts = [];
+    for (let i = 0; ; i++) {
+      const part = (await h.call(read + i)).body.textPart;
+      assert.equal(part.ref, preview.textRef);
+      assert.equal(part.index, i);
+      assert.equal(part.bytes, Buffer.byteLength(original));
+      parts.push(Buffer.from(part.data, 'base64'));
+      if (!part.hasMore) break;
+    }
+    assert.equal(parts.length, 2);
+    assert.equal(Buffer.concat(parts).toString(), original);
+    assert.equal((await h.call(read + '2')).status, 400);
+    assert.equal((await h.call(read + '0&before=3')).status, 400);
+    assert.equal((await h.call(read.replace('3.', '1.') + '0')).status, 409);
+    write(original + ' changed');
+    assert.equal((await h.call(read + '0')).body.code, 'TRANSCRIPT_TEXT_CHANGED');
+  } finally { h.close(); }
+});
+
 test('workbench reading preserves whitespace, original edit turns and gapless bounded pages', async () => {
   const h = await serve();
   try {

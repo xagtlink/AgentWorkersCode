@@ -4472,6 +4472,16 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         || liveSeq !== undefined && (!Number.isSafeInteger(liveSeq) || liveSeq < 0)) fail('INVALID_REQUEST', 400);
     const mobileDesktop = projectId !== null && engine === 'codex-desktop' && query.get('display') === 'control';
     const reviewTurn = query.get('reviewTurn'), imageRef = query.get('imageRef'), imageIndex = query.get('imageIndex');
+    const textRef = query.get('textRef'), textIndex = query.get('textIndex');
+    if (textRef !== null || textIndex !== null) {
+      const keys = [...query.keys()];
+      if (!query.has('engine') || !/^(?:live|[1-9]\d{0,14})\.[a-f0-9]{64}$/.test(textRef ?? '')
+          || !/^(?:0|[1-9]\d?)$/.test(textIndex ?? '') || Number(textIndex) > 42
+          || new Set(keys).size !== keys.length || (query.has('display') && !mobileDesktop)
+          || keys.some(k => !['engine', 'projectId', 'hostSession', 'display', 'textRef', 'textIndex'].includes(k))) {
+        fail('INVALID_REQUEST', 400);
+      }
+    }
     const detail = reviewTurn !== null || imageRef !== null || imageIndex !== null;
     if (detail && (!mobileDesktop || before !== undefined || after !== undefined || wait !== undefined
         || (reviewTurn !== null && (!/^[\w.-]{1,128}$/.test(reviewTurn) || imageRef !== null || imageIndex !== null))
@@ -4552,6 +4562,24 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       if (tail && last?.text === tail.text && last.kind === (tail.kind === 'live' ? undefined : tail.kind)) tail = null;
     };
     dedupeTail();
+    // Re-read the same projection under the normal session checks. An ordinal
+    // alone is unsafe after a log rewrite or a streaming update.
+    const maxTextBytes = 4 * 1024 * 1024;
+    const plainReply = row => row?.role === 'assistant' && (!row.kind || row.kind === 'message' || row.kind === 'live');
+    if (textRef !== null) {
+      const [ordinal, sha256] = textRef.split('.');
+      const row = ordinal === 'live' ? (tail?.kind === 'live' ? { ...tail, role: 'assistant' } : null)
+                                     : messages[Number(ordinal) - 1];
+      if (!plainReply(row)) fail('TRANSCRIPT_TEXT_CHANGED', 409);
+      const text = stripPhoneTools(row.text);
+      if (Buffer.byteLength(text) > maxTextBytes || hashBytes(text) !== sha256) fail('TRANSCRIPT_TEXT_CHANGED', 409);
+      const bytes = Buffer.from(text), index = Number(textIndex), size = 96 * 1024;
+      const offset = index * size;
+      if (offset >= bytes.length) fail('INVALID_REQUEST', 400);
+      return { ...envelope, items: [], textPart: { ref: textRef, index, bytes: bytes.length, sha256,
+        mediaType: 'text/plain', hasMore: offset + size < bytes.length,
+        data: bytes.subarray(offset, offset + size).toString('base64') } };
+    }
     // Long-poll: `after=N&wait=S` holds the reply until the vendor file grows
     // past N, the live tail advances past liveSeq, or S seconds elapse.
     // Stat-poll at 200ms rather than fs.watch — watch misses the atomic
@@ -4622,10 +4650,17 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       }
       return text.slice(0,end);
     }
+    function preview(m, id) {
+      const body = stripPhoneTools(m.text);
+      let text = rich || mobileDesktop ? richText(body) : body.slice(0, m.kind === 'thinking' ? 1200 : 4000);
+      if (text.length < body.length && /[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
+      const truncated = text.length < body.length;
+      return { text, truncated, ...(truncated && !rich && plainReply(m) && Buffer.byteLength(body) <= maxTextBytes
+        ? { textRef: id + '.' + hashBytes(body) } : {}) };
+    }
     const visible = messages.slice(start,end).map((m,index) => {
-      const cap = m.kind === 'thinking' ? 1200 : 4000;
-      const text = rich || mobileDesktop ? richText(m.text) : m.text.slice(0,cap);
-      return { id:String(start + index + 1), role:m.role, text:stripPhoneTools(text), truncated:text.length < m.text.length,
+      const id = String(start + index + 1);
+      return { id, role:m.role, ...preview(m, id),
         ...(m.kind ? {kind:m.kind} : {}), ...(m.tool ? {tool:m.tool} : {}), ...(m.error ? {error:true} : {}),
         ...(typeof m.occurredAt === 'string' ? {occurredAt:m.occurredAt} : {}),
         ...(mobileDesktop && typeof m.turnStartedAt === 'string' ? {turnStartedAt:m.turnStartedAt} : {}),
@@ -4648,7 +4683,6 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       if (cursor === undefined) { start += visible.length - count; visible.splice(0,visible.length-count); }
       else visible.length = count;
     }
-    const liveText = tail && (rich || mobileDesktop ? richText(tail.text) : tail.text.slice(0,4000));
     // File recency is only a fallback for silent gaps. An explicit
     // completion never overrides a running child or an unfinished tail.
     let live = liveTaskForSession(id) !== null || tail?.done === false;
@@ -4663,7 +4697,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       ...(before === undefined ? historyModelFacts(engine, id, file ?? stored?.transcriptPath ?? await STORES[engine]?.sessionFile?.(id)) : {}),
       items: [...visible,
       ...(tail ? [{ id: 'live', role: tail.kind === 'thinking' ? 'thinking' : 'assistant',
-                    text: liveText, truncated: tail.text.length > liveText.length,
+                    ...preview({ ...tail, role: 'assistant' }, 'live'),
                     ...(tail.tool ? { tool: tail.tool } : {}), ...(tail.error ? { error: true } : {}),
                     kind: tail.kind ?? 'live', seq: tail.seq, done: tail.done }] : [])],
       ...(start > 0 && cursor === undefined ? { before: String(start + 1) } : {}),
