@@ -40,6 +40,18 @@ const emit = row => console.log(JSON.stringify(row));
 let sessionId, turnId, stopped = false;
 const controller = new AbortController();
 const pending = new Set(), seen = new Set();
+// Only the authenticated desktop can service a web interaction. Give it a
+// chance to respond without letting repeated heartbeats extend the deadline.
+const webRequests = new Map();
+function closeWeb(id) {
+  if (!webRequests.has(id)) return;
+  clearTimeout(webRequests.get(id));
+  webRequests.delete(id);
+  if (!webRequests.size) emit({ type: 'web_activity', activity: null });
+}
+function clearWeb() {
+  for (const id of webRequests.keys()) closeWeb(id);
+}
 function interactionEvent(event) {
   const resolved = event.interactionResolved;
   if (resolved?.turnId === turnId && pending.delete(resolved.interactionId)) {
@@ -157,18 +169,30 @@ try {
       reply = messages.join('\n\n');
     }
     for await (const event of attach(sessionId, { turnId, ...surface, signal: controller.signal, timeout: 120000 })) {
+      if (stopped) break;
       if (!input.sideQuestion) interactionEvent(event);
       const waiting = event.turnAwaitingInput;
       const query = waiting?.interactionQuery;
-      if (input.sideQuestion && waiting?.turnId === turnId &&
+      const resolved = event.interactionResolved;
+      if (resolved?.turnId === turnId) closeWeb(resolved.interactionId);
+      if (event.turnInteractionsSuperseded?.turnId === turnId || event.turnSettled?.turnId === turnId) clearWeb();
+      if (waiting?.turnId === turnId && !stopped &&
           (query?.webSearchRequestQuery || query?.webFetchRequestQuery)) {
-        // The detached turn has no desktop client to service the web request.
-        // Close only this turn instead of leaving it waiting on heartbeats.
-        await stop();
-        emit({ type: 'result', subtype: 'error', failureCode: 'SEARCH_UNAVAILABLE' });
-        process.exitCode = 1;
-        settled = true;
-        break;
+        const id = waiting.interactionId;
+        if (!webRequests.has(id)) {
+          const fetch = !!query.webFetchRequestQuery;
+          emit({ type: 'web_activity', activity: fetch ? 'WebFetch' : 'WebSearch' });
+          const timer = setTimeout(async () => {
+            if (stopped || settled || !webRequests.has(id)) return;
+            clearWeb();
+            const result = fetch ? '桌面端未响应网页读取请求，请检查 Grok Build 或直接粘贴网页内容。'
+              : '桌面端未响应搜索请求，请检查 Grok Build 或改用支持联网的引擎。';
+            emit({ type: 'result', subtype: 'error', failureCode: fetch ? 'DESKTOP_FETCH_TIMEOUT' : 'DESKTOP_SEARCH_TIMEOUT', result });
+            process.exitCode = 1;
+            await stop();
+          }, 30000);
+          webRequests.set(id, timer);
+        }
       }
       const start = event.interactionUpdate?.toolCallStarted;
       const args = start?.toolCall?.shellToolCall?.args;
@@ -183,11 +207,12 @@ try {
       settled = true;
       // AgentHost can settle before publishing its last saved tool result.
       for (const ms of [100, 350, 900]) {
-        if (stopped || !seen.size || (reply && ![...calls.values()].includes(false))) break;
+        if (stopped || (reply.trim() && (!seen.size || ![...calls.values()].includes(false)))) break;
         await delay(ms);
         try { await publish(await snapshot(sessionId)); } catch { break; }
       }
       if (event.turnSettled.outcome !== 'AGENT_HOST_TURN_OUTCOME_COMPLETED') throw new Error(event.turnSettled.detail || 'Grok Build turn failed');
+      if (!reply.trim() && !calls.size) throw new Error('Grok Build 已结束但未返回正文，请先在电脑端核对原会话再重试。');
       emit({ type: 'result', subtype: 'success', result: reply, session_id: sessionId });
       break;
     }
@@ -196,7 +221,9 @@ try {
 } catch (err) {
   // A lost attachment must not leave a hidden interaction waiting for input.
   if (stopped) process.exit(1);
-  if (pending.size) await stop();
+  if (pending.size || webRequests.size) await stop();
   emit({ type: 'result', subtype: 'error', result: String(err.message || 'Grok Build execution failed'), ...(sessionId ? { session_id: sessionId } : {}) });
   process.exitCode = 1;
+} finally {
+  clearWeb();
 }

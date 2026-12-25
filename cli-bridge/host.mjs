@@ -2706,8 +2706,14 @@ const runSideQuestion = (t, q, previous, route = null) => {
       if (!line.trim()) continue;
       let row; try { row = JSON.parse(line); } catch { continue; }
       if (q.engine === 'claude' || q.engine === 'claude-desktop') observeClaude(row);
-      if (q.engine === 'grok' && row.type === 'result' && row.subtype === 'error' &&
-          row.failureCode === 'SEARCH_UNAVAILABLE') reason ??= 'SEARCH_UNAVAILABLE';
+      if (q.engine === 'grok') {
+        if (row.type === 'init' && row.model) { q.actualModel = row.model; save(); }
+        if (row.type === 'web_activity') { q.activity = row.activity ?? undefined; save(); }
+        if (row.type === 'result' && row.subtype === 'error' &&
+            ['SEARCH_UNAVAILABLE', 'DESKTOP_SEARCH_TIMEOUT', 'DESKTOP_FETCH_TIMEOUT'].includes(row.failureCode)) {
+          reason ??= row.failureCode;
+        }
+      }
       verdict = eng.onEvent(row, probe, collect, SPAWN_CTX) ?? verdict;
       flushProgress();
     }
@@ -2733,7 +2739,9 @@ const runSideQuestion = (t, q, previous, route = null) => {
       q.answer = ({
         STOPPED: '已停止本轮回答。',
         SEARCH_TIMEOUT: '联网检索超过 90 秒，已停止本轮回答。',
-        SEARCH_UNAVAILABLE: '当前模型无法使用联网搜索。',
+        SEARCH_UNAVAILABLE: '本轮无法使用联网搜索，请检查引擎的搜索权限或改问离线问题。',
+        DESKTOP_SEARCH_TIMEOUT: '桌面端未响应搜索请求，请检查 Grok Build 或改用支持联网的引擎。',
+        DESKTOP_FETCH_TIMEOUT: '桌面端未响应网页读取请求，请检查 Grok Build 或直接粘贴网页内容。',
         TIMEOUT: '回答超过 10 分钟，已停止本轮回答。',
         START_FAILED: '电脑未能启动回答进程。',
       })[reason] ?? '未收到有效回答，请重试。';

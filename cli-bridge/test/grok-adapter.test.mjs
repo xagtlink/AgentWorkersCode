@@ -16,8 +16,8 @@ const TOKEN = 'cli-bridge-test-token-0123456789abcdef';
 const existing = 'aaaaaaaa-0000-4000-8000-000000000001';
 const archived = 'bbbbbbbb-0000-4000-8000-000000000002';
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-const wait = async fn => {
-  for (let i = 0; i < 250; i++) { const result = await fn(); if (result) return result; await delay(40); }
+const wait = async (fn, attempts = 250) => {
+  for (let i = 0; i < attempts; i++) { const result = await fn(); if (result) return result; await delay(40); }
   throw new Error('WAIT_TIMEOUT');
 };
 const key = () => 'rk-' + randomUUID();
@@ -117,6 +117,7 @@ async function fixture({ desktop = false, accept = true } = {}) {
         append(session, body.text, `reply:${body.text.includes('Side question') ? 'side answer ANC-42' : body.text.includes('PRIOR-TRANSCRIPT') ? 'handoff ANC-42' : body.text}`, id);
         if (body.text === 'fail turn') session.outcome = 'AGENT_HOST_TURN_OUTCOME_FAILED';
         if (body.text.endsWith('Search fixture')) session.search = true;
+        if (body.text.endsWith('Fetch fixture')) session.fetch = true;
         if (body.text.endsWith('What marker?')) session.streamSide = true;
         return reply({ turnId: id });
       }
@@ -130,6 +131,12 @@ async function fixture({ desktop = false, accept = true } = {}) {
       case 'GetSessionBlobs': return reply({ blobs: body.blobIds.filter(id => blobs.has(id)).map(id => ({ blobId: id, data: blobs.get(id).toString('base64') })) });
       case 'AttachSession': {
         stream.respond({ ':status': 200, 'content-type': 'application/connect+json' });
+        if (body.turnId && session.fetch) {
+          const interaction = { turnId: body.turnId, interactionId: 'web-1' };
+          stream.write(frame({ turnAwaitingInput: { ...interaction, interactionQuery: { webFetchRequestQuery: {} } } }));
+          await delay(150);
+          stream.write(frame({ interactionResolved: interaction }));
+        }
         if (body.turnId && session.search) {
           for (const turnId of ['other', body.turnId]) {
             stream.write(frame({ turnAwaitingInput: { turnId, interactionId: 'web-' + turnId,
@@ -176,7 +183,7 @@ async function fixture({ desktop = false, accept = true } = {}) {
         const lagging = session?.title.startsWith('approval fixture') && !session.readOnce;
         if (lagging) session.readOnce = true;
         const pending = !body.turnId && (lagging || session?.title === 'trace fixture' && !session.finished);
-        stream.write(frame({ eventId: '1', conversationState: { turns: pending ? [] : session?.turns ?? [], ...session?.summaryState } }));
+        stream.write(frame({ eventId: '1', conversationState: { turns: pending || (body.turnId && session?.fetch) ? [] : session?.turns ?? [], ...session?.summaryState } }));
         if (session?.changeRevision) session.revision = (session.revision ?? 0) + 1;
         if (body.turnId) {
           if (session.disconnectOnce || session.foreignOnly) {
@@ -281,6 +288,27 @@ test('Grok native creation, detached side question and handoff keep independent 
   } finally { await f.close(); }
 });
 
+test('Grok lets the desktop finish web interactions on handoffs and side questions', async () => {
+  const f = await fixture();
+  try {
+    const transfer = await f.launch('Fetch fixture', { adoptSessionId: existing, forkHandoff: true });
+    assert.equal((await f.terminal(transfer.body.taskId)).state, 'SUCCEEDED');
+    const feed = await f.call('/tasks/' + transfer.body.taskId + '/messages');
+    assert.match(JSON.stringify(feed.body.items), /reply:handoff ANC-42/);
+    assert.ok([...f.sessions.values()].some(session => session.fetch));
+    const q = await f.call('/history/questions', { requestKey: key(), sessionId: existing, question: 'Fetch fixture', engine: 'grok' });
+    assert.equal(q.status, 200);
+    const done = await wait(async () => {
+      const page = await f.call(`/history/questions?sessionId=${existing}`);
+      return page.body.items.find(row => row.state !== 'RUNNING');
+    });
+    assert.equal(done.state, 'SUCCEEDED');
+    assert.match(done.answer, /reply:side answer ANC-42/);
+    assert.equal(f.calls.filter(c => c.method === 'InterruptTurn').length, 0);
+    assert.equal(f.sessions.get(existing).turns.length, 1);
+  } finally { await f.close(); }
+});
+
 test('Grok side question closes its own turn when desktop web search waits for a client', async () => {
   const f = await fixture();
   try {
@@ -289,9 +317,9 @@ test('Grok side question closes its own turn when desktop web search waits for a
     const done = await wait(async () => {
       const page = await f.call(`/history/questions?sessionId=${existing}`);
       return page.body.items.find(row => row.state !== 'RUNNING');
-    });
+    }, 950);
     assert.equal(done.state, 'FAILED');
-    assert.equal(done.failureCode, 'SEARCH_UNAVAILABLE');
+    assert.equal(done.failureCode, 'DESKTOP_SEARCH_TIMEOUT');
     const side = sendCalls(f)[0].body.sessionId;
     const interrupts = f.calls.filter(call => call.method === 'InterruptTurn');
     assert.deepEqual(interrupts.map(call => call.body), [{ sessionId: side, turnId: f.sessions.get(side).turnId }]);
