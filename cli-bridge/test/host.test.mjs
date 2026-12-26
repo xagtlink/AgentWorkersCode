@@ -6,11 +6,12 @@
 // To check a packaged build, set PACKAGED_BOT_WORKER to its cli-bridge.mjs path
 // and use --test-name-pattern='Codex reports an inaccessible model'.
 import test from 'node:test';
+import { fixtureDir, spawnFixture } from './fixture-resources.mjs';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, appendFileSync, mkdirSync, existsSync, rmSync, readFileSync, readdirSync, chmodSync, copyFileSync, realpathSync } from 'node:fs';
+import { writeFileSync, appendFileSync, mkdirSync, existsSync, rmSync, readFileSync, readdirSync, chmodSync, copyFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -42,10 +43,10 @@ const wait = async (fn, n = 400, gap = 25) => {
 };
 
 async function serve(env = {}, executableOverride = null, engine = 'claude', initialQuestions = null, args = []) {
-  const state = mkdtempSync(join(tmpdir(), 'cb-state-'));
+  const state = fixtureDir(join(tmpdir(), 'cb-state-'));
   if (initialQuestions) writeFileSync(join(state, 'ledger.json'), JSON.stringify({ sessionQuestions: initialQuestions }));
-  const project = mkdtempSync(join(tmpdir(), 'cb-project-'));
-  const home = mkdtempSync(join(tmpdir(), 'cb-home-'));
+  const project = fixtureDir(join(tmpdir(), 'cb-project-'));
+  const home = fixtureDir(join(tmpdir(), 'cb-home-'));
   const desktopProcesses = join(home, 'desktop-processes');
   const bin = join(home, 'bin');
   const desktopApp = {
@@ -65,7 +66,7 @@ async function serve(env = {}, executableOverride = null, engine = 'claude', ini
   const port = await freePort();
   const executable = executableOverride ?? (process.platform === 'win32' ? FIXTURE_CMD : FIXTURE);
   if (process.platform !== 'win32') chmodSync(FIXTURE, 0o755);
-  const start = () => spawn(process.execPath, [HOST, 'serve',
+  const start = () => spawnFixture(process.execPath, [HOST, 'serve',
     '--engine', engine, '--state', state, '--port', String(port),
     '--project', project, ...args,
     ...(executableOverride === 'none' ? [] : ['--executable', executable])], {
@@ -303,7 +304,7 @@ test('phone MCP reads inbound mail, posts a digest and receives a reply', async 
     const id = launch.body.taskId;
     const argv = await wait(() => h.argvLines()[0]);
     const config = JSON.parse(readFileSync(argv[argv.indexOf('--mcp-config') + 1], 'utf8')).mcpServers.files;
-    proc = spawn(config.command, [realpathSync(config.args[0])], {
+    proc = spawnFixture(config.command, [realpathSync(config.args[0])], {
       env: { ...process.env, HOME: h.home, ...config.env }, stdio: ['pipe', 'pipe', 'inherit'] });
     const replies = new Map();
     createInterface({ input: proc.stdout }).on('line', line => {
@@ -604,7 +605,7 @@ test('shared Codex history stays in the registered workspace and supports increm
     assert.equal(listed.body.projectId, 'workspace');
     assert.deepEqual(listed.body.items.map(item => item.id), [inside]);
     assert.equal(listed.body.items[0].actualModel, 'current-model');
-    const sibling = mkdtempSync(join(tmpdir(), 'cb-sibling-'));
+    const sibling = fixtureDir(join(tmpdir(), 'cb-sibling-'));
     try {
       const record = id => writeFileSync(join(sibling, 'ledger.json'),
         JSON.stringify({ tasks: { one: { nativeSessionId: id, engineId: 'codex' } } }));
@@ -1105,7 +1106,7 @@ test('§4 cross-engine adopt launches first round and gains a real native id', a
 // spawn fire 'error' — without a listener that event crashes the whole
 // bridge. The round must land FAILED and the bridge must stay up.
 test('a vanished engine binary fails the round, never the bridge', async () => {
-  const exe = join(mkdtempSync(join(tmpdir(), 'cb-vanish-')),
+  const exe = join(fixtureDir(join(tmpdir(), 'cb-vanish-')),
     process.platform === 'win32' ? 'fixture-node.exe' : 'fixture-node');
   copyFileSync(process.execPath, exe);
   const h = await serve({}, exe);
@@ -1749,8 +1750,8 @@ test('Claude Desktop follows the shared claude hook record', async () => {
 });
 
 test('packaged worker ignores another Link install hook record', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'cb-beta-home-'));
-  const root = mkdtempSync(join(tmpdir(), 'cb-beta-app-'));
+  const home = fixtureDir(join(tmpdir(), 'cb-beta-home-'));
+  const root = fixtureDir(join(tmpdir(), 'cb-beta-app-'));
   const beta = join(realpathSync(root), 'xagt link Beta.app');
   const adapters = join(beta, 'Contents', 'Resources', 'adapters');
   mkdirSync(adapters, { recursive: true });
@@ -1818,7 +1819,7 @@ test('Claude Desktop phone sessions apply the picked mode to native permission p
       const config = JSON.parse(readFileSync(argv[argv.indexOf('--mcp-config') + 1], 'utf8')).mcpServers.files;
       assert.equal(config.env.PAC_ACCESS_MODE, accessMode);
       assert.ok(config.env.PAC_WORKSPACE_ROOT);
-      const proc = spawn(config.command, [realpathSync(config.args[0])], { env: { ...process.env, HOME: h.home, ...config.env },
+      const proc = spawnFixture(config.command, [realpathSync(config.args[0])], { env: { ...process.env, HOME: h.home, ...config.env },
         stdio: ['pipe', 'pipe', 'inherit'] });
       const responses = [];
       const lines = createInterface({ input: proc.stdout });
@@ -1883,7 +1884,7 @@ test('Claude Desktop phone sessions apply the picked mode to native permission p
 test('task cwd pins the session to a caller workspace', async () => {
   const h = await serve({}, null, 'codex-desktop');
   try {
-    const other = mkdtempSync(join(tmpdir(), 'cb-otherproj-'));
+    const other = fixtureDir(join(tmpdir(), 'cb-otherproj-'));
     const t = await h.launch('other project turn', { cwd: other });
     assert.equal(t.status, 200, t.text);
     await wait(() => h.argvLines().length >= 1);
@@ -1909,7 +1910,7 @@ test('workspaces listing: bridge project first, pinned cwds follow', async () =>
     const before = (await h.call('/local/v1/identity')).body.workspaces;
     assert.deepEqual(before, [h.project], 'only the bridge project initially');
 
-    const other = mkdtempSync(join(tmpdir(), 'cb-ws-'));
+    const other = fixtureDir(join(tmpdir(), 'cb-ws-'));
     const t = await h.launch('pinned turn', { cwd: other });
     assert.equal(t.status, 200, t.text);
 
@@ -2089,7 +2090,7 @@ test('mail proxy: files.key scoped passthrough, member token stays in env', asyn
 });
 
 test('mail uses refreshed Link credentials only for the same active principal', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'link-mail-'));
+  const dir = fixtureDir(join(tmpdir(), 'link-mail-'));
   const file = join(dir, 'session.json');
   const save = overrides => writeFileSync(file, JSON.stringify({
     origin: 'https://dev-api.steercrew.com', memberId: 'member', workspaceId: 'workspace',
@@ -2803,7 +2804,7 @@ test('an account switch during discovery rejects the late response and leaves th
 
 test('OpenCode uses only run flags supported by the selected executable', async () => {
   const { default: adapter } = await import('../adapters/opencode/adapter.mjs');
-  const dir = mkdtempSync(join(tmpdir(), 'opencode-argv-'));
+  const dir = fixtureDir(join(tmpdir(), 'opencode-argv-'));
   try {
     for (const [i, flags] of [[], ['--standalone', '--archived', '--auto'], ['--archived']].entries()) {
       const file = join(dir, String(i)+'.cjs');
@@ -2893,7 +2894,7 @@ for (const engine of ['codex','claude','codex-desktop','claude-desktop']) {
 }
 
 test('Codex probes strip worker bearer and preserve only explicit hidden API model capabilities', async () => {
-  const dir = mkdtempSync(join(tmpdir(),'cb-probes-'));
+  const dir = fixtureDir(join(tmpdir(),'cb-probes-'));
   const log = join(dir,'events');
   const model = 'gpt-5.6-sol';
   const h = await serve({PROBE_AUDIT:log, CLI_BRIDGE_MODEL:model},null,'codex');
