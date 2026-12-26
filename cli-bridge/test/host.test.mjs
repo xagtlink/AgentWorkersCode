@@ -633,6 +633,23 @@ test('shared Codex history stays in the registered workspace and supports increm
       assert.equal(cross.source,'phone');
       assert.equal(cross.taskId,undefined);
       assert.deepEqual((await h.call('/local/v1/history?' + query)).body.items.map(row=>row.id),[inside]);
+      const file = join(sessions, 'rollout-' + outside + '.jsonl');
+      writeFileSync(file, readFileSync(file, 'utf8').replace('"first"', '"You are taking over a conversation previously held with demo CLI. Its transcript follows"'));
+      writeFileSync(join(sibling, 'ledger.json'), JSON.stringify({storeId:'second', tasks:{
+        one:{nativeSessionId:outside, engineId:'codex', taskId:'original', projectId:'other',
+          adoption:{from:'demo',sessionId:inside},instruction:'Resume here\nPrivate detail'},
+        two:{nativeSessionId:outside, engineId:'codex', taskId:'later', projectId:'other',
+          adoption:{from:'codex',sessionId:outside},instruction:'Another turn'},
+      }}));
+      const search = term => h.call('/local/v1/history?' + query + '&memberHistory=1&q=' + term);
+      const handoff = (await search('Resume')).body.items[0];
+      assert.equal(handoff.title,'Resume here');
+      assert.equal(handoff.handoffFrom,'demo');
+      assert.equal((await search('transcript')).body.items.length,0);
+      const titleDir = join(sessions, 'rollout-' + outside);
+      mkdirSync(titleDir);
+      writeFileSync(join(titleDir, 'custom-title.json'), JSON.stringify({customTitle:'Renamed'}));
+      assert.equal((await search('Renamed')).body.items[0].title,'Renamed');
       record(inside);
       assert.equal(await source(), 'phone');
     } finally { rmSync(sibling, { recursive: true, force: true }); }
