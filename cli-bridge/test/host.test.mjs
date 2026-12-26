@@ -616,10 +616,20 @@ test('shared Codex history stays in the registered workspace and supports increm
       assert.notEqual(await source(), 'phone');
       writeFileSync(join(sibling, 'ledger.json'), JSON.stringify({storeId:'second', tasks:{
         one:{nativeSessionId:outside, engineId:'codex', taskId:'original', projectId:'other'},
-        two:{nativeSessionId:outside, engineId:'codex', taskId:'later', projectId:'other', adoption:{sessionId:outside}},
+        two:{nativeSessionId:outside, engineId:'codex', taskId:'later', projectId:'other', adoption:{sessionId:outside},
+          createdAt:'2025-04-01T10:00:00Z',sharedSession:true,state:'RUNNING'},
+        stale:{nativeSessionId:outside,engineId:'codex',taskId:'stale',projectId:'other',adoption:{sessionId:outside},
+          createdAt:'2025-03-01T10:00:00Z',sharedSession:true},
       }}));
       const cross = (await h.call('/local/v1/history?' + query + '&memberHistory=1')).body.items.find(row=>row.id===outside);
       assert.deepEqual(cross.historyOrigin,{store:'second',project:'other',task:'original'});
+      const turn = {store:'second',project:'other',task:'later'};
+      assert.equal(cross.runState,'RUNNING');
+      assert.equal(cross.live,true);
+      assert.equal(cross.historyTurn,undefined);
+      const transcript = '/local/v1/history/sessions/' + outside + '?' + query + '&hostSession=1';
+      assert.deepEqual((await h.call(transcript + '&memberHistory=1')).body.historyTurn,turn);
+      assert.equal((await h.call(transcript)).body.historyTurn,undefined);
       assert.equal(cross.source,'phone');
       assert.equal(cross.taskId,undefined);
       assert.deepEqual((await h.call('/local/v1/history?' + query)).body.items.map(row=>row.id),[inside]);
