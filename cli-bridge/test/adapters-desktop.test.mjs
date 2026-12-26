@@ -3,11 +3,11 @@
 // ACP turn wrapper driven against a fixture acp process.
 // Run: node --test cli-bridge/test/adapters-desktop.test.mjs
 import test from 'node:test';
+import { fixtureDir, spawnFixture } from './fixture-resources.mjs';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync, chmodSync, readFileSync } from 'node:fs';
+import { writeFileSync, mkdirSync, chmodSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createServer } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
@@ -51,7 +51,7 @@ const claudeTranscript = (id, cwd, entrypoint, userText) => [
 ].join('\n') + '\n';
 
 const fakeHome = () => {
-  const home = mkdtempSync(join(tmpdir(), 'cb-home-'));
+  const home = fixtureDir(join(tmpdir(), 'cb-home-'));
   // codex store: one desktop rollout, one CLI rollout
   const sdir = join(home, '.codex', 'sessions', '2026', '11', '22');
   mkdirSync(sdir, { recursive: true });
@@ -196,7 +196,7 @@ test('claude-desktop spawn argv: -p stream-json + --resume', async () => {
 // ---- desktop files-MCP injection --------------------------------------------
 
 const filesCtx = () => ({
-  dir: () => mkdtempSync(join(tmpdir(), 'files-mcp-')),
+  dir: () => fixtureDir(join(tmpdir(), 'files-mcp-')),
   entry: () => '/tmp/files.mjs',
   node: () => '/node',
   env: (id) => ({ PAC_TASK_ID: id }),
@@ -245,7 +245,7 @@ test('claude-desktop argv wires files mcp-config and the default native permissi
 const FAKE_DEVIN = join(ROOT, process.platform === 'win32' ? 'fixture-devin.cmd' : 'fixture-devin.mjs');
 const runAcpTurn = (env = {}, argv = []) => new Promise((resolve) => {
   const rows = [];
-  const child = spawn(process.execPath,
+  const child = spawnFixture(process.execPath,
     [join(ADAPTERS, 'devin', 'acp-turn.mjs'), '--devin', FAKE_DEVIN, ...argv],
     { env: { ...process.env, ...env }, cwd: tmpdir() });
   child.stdout.on('data', (d) => {
@@ -324,12 +324,13 @@ const wait = async (fn, n = 400, gap = 25) => {
 };
 
 async function serve(engine, home) {
-  const state = mkdtempSync(join(tmpdir(), 'cb-state-'));
-  const project = mkdtempSync(join(tmpdir(), 'cb-project-'));
+  const state = fixtureDir(join(tmpdir(), 'cb-state-'));
+  const project = fixtureDir(join(tmpdir(), 'cb-project-'));
   const port = await freePort();
-  const child = spawn(process.execPath, [HOST, 'serve',
+  const child = spawnFixture(process.execPath, [HOST, 'serve',
     '--engine', engine, '--state', state, '--port', String(port),
-    '--project', project], {
+    // History only needs a version probe. Keep it off installed vendor CLIs.
+    '--project', project, '--executable', process.execPath], {
     env: { ...process.env, WORKER_LOCAL_TOKEN: TOKEN, HOME: home, USERPROFILE: home },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

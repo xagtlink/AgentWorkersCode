@@ -1,12 +1,11 @@
 // Native desktop protocol integration: real Unix HTTP/2, real bridge process,
 // fake daemon data. No Cursor executable or store in the test HOME.
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
+import { fixtureDir, spawnFixture } from './fixture-resources.mjs';
 import assert from 'node:assert/strict';
 import http2 from 'node:http2';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:net';
 import { randomUUID, createHash } from 'node:crypto';
@@ -33,9 +32,15 @@ const frame = value => {
   header.writeUInt32BE(bytes.length, 1);
   return Buffer.concat([header, bytes]);
 };
+let closeDaemon;
+afterEach(async () => {
+  await closeDaemon?.();
+  closeDaemon = undefined;
+});
+
 async function fixture({ desktop = false, accept = true } = {}) {
   // A short socket path also works on macOS (104-byte sockaddr_un limit).
-  const home = mkdtempSync(join('/tmp', 'grok-fixture-'));
+  const home = fixtureDir(join('/tmp', 'grok-fixture-'));
   const workspace = join(home, 'workspace'), foreign = join(home, 'host-work');
   const daemonDir = join(home, '.grok', 'agent-host-daemon');
   mkdirSync(daemonDir, { recursive: true }); mkdirSync(workspace); mkdirSync(foreign);
@@ -81,6 +86,10 @@ async function fixture({ desktop = false, accept = true } = {}) {
   create(archived, foreign, 'Archived').isArchived = true;
   const server = http2.createServer();
   const connections = new Set();
+  closeDaemon = async () => {
+    for (const connection of connections) connection.destroy();
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+  };
   server.on('session', connection => { connections.add(connection); connection.on('close', () => connections.delete(connection)); connection.on('error', () => {}); });
   server.on('stream', async (stream, headers) => {
     stream.on('error', () => {});
@@ -204,7 +213,7 @@ async function fixture({ desktop = false, accept = true } = {}) {
   await new Promise(resolve => server.listen(join(daemonDir, 'daemon.sock'), resolve));
   const probe = createServer(); await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
   const port = probe.address().port; await new Promise(resolve => probe.close(resolve));
-  const child = spawn(process.execPath, [HOST, 'serve', '--engine', 'grok', '--state', join(home, 'state'), '--port', String(port),
+  const child = spawnFixture(process.execPath, [HOST, 'serve', '--engine', 'grok', '--state', join(home, 'state'), '--port', String(port),
     '--project', workspace, '--executable', '/nonexistent/cursor-agent'], { env: { ...process.env, HOME: home, USERPROFILE: home, WORKER_LOCAL_TOKEN: TOKEN }, stdio: ['ignore', 'ignore', 'pipe'] });
   let errors = ''; child.stderr.on('data', data => { errors += data; });
   const call = async (path, body) => {
@@ -219,9 +228,10 @@ async function fixture({ desktop = false, accept = true } = {}) {
   return { call, launch, facts, terminal, clientInstanceId, calls, sessions, foreign, workspace, append, create,
     incompatible: () => { incompatible = true; },
     close: async () => {
-      child.kill(); await new Promise(resolve => child.once('exit', resolve));
-      for (const connection of connections) connection.destroy();
-      await new Promise(resolve => server.close(resolve)); rmSync(home, { recursive: true, force: true });
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill();
+        await new Promise(resolve => child.once('exit', resolve));
+      }
       if (errors && process.env.GROK_TEST_DEBUG) console.error(errors);
     } };
 }
