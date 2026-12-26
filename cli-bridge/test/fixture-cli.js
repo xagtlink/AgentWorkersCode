@@ -203,6 +203,26 @@ if (conf.geminiReply) {
   process.exit(0);
 }
 emit({ type: 'system', subtype: 'init', session_id: sid });
+if (conf.toolGate) {
+  const block = id => ({ type: 'tool_use', id, name: 'Read', input: { file_path: id } });
+  const stream = event => emit({ type: 'stream_event', event });
+  stream({ type: 'message_start' });
+  stream({ type: 'content_block_start', index: 0, content_block: block('first') });
+  stream({ type: 'content_block_stop', index: 0 });
+  // Some calls have no preceding partial events.
+  emit({ type: 'assistant', message: { content: [block('first'), block('second'), block('missing')] } });
+  const timer = setInterval(() => {
+    if (!existsSync(conf.toolGate)) return;
+    clearInterval(timer);
+    emit({ type: 'user', message: { content: [
+      { type: 'tool_result', tool_use_id: 'second', is_error: true, content: 'not found' },
+      { type: 'tool_result', tool_use_id: 'first', content: 'ok' },
+    ] } });
+    done();
+  }, 20);
+  setTimeout(() => process.exit(1), 12000).unref();
+  return;
+}
 if (conf.search) {
   console.error('[claude-code:unrecognized_model] private diagnostic');
   emit({ type: 'assistant', message: { model: 'provider-model', content: [{ type: 'tool_use', id: 'search-1', name: 'WebSearch', input: {} }] } });

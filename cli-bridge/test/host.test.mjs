@@ -1190,6 +1190,36 @@ test('ACCESS_MODE command stores the mode; next turn spawns with it', async () =
   } finally { h.close(); }
 });
 
+for (const engine of ['claude', 'claude-desktop']) test(`${engine} tools wait for their own results after input closes`, async () => {
+  const h = await serve({}, null, engine);
+  try {
+    const toolGate = join(h.home, 'return-results');
+    h.setConf({ toolGate });
+    const id = (await h.launch('test tool results')).body.taskId;
+    const tools = async () => (await h.call(`/local/v1/tasks/${id}/messages`)).body.items.filter(m => m.role === 'tool');
+    const running = await wait(async () => {
+      const rows = await tools();
+      return rows.length === 3 ? rows : null;
+    });
+    assert.deepEqual(running.map(m => m.toolUseId), ['first', 'second', 'missing']);
+    for (const row of running) {
+      assert.equal(row.toolStatus, 'RUNNING');
+      assert.equal(row.status, 'IN_PROGRESS');
+      assert.equal(row.textComplete, false);
+    }
+    writeFileSync(toolGate, 'ready');
+    await h.quiescent(id);
+    const closed = await tools();
+    assert.deepEqual(closed.map(m => m.messageId), running.map(m => m.messageId));
+    assert.deepEqual(closed.map(m => m.toolStatus), ['COMPLETED', 'FAILED', 'INTERRUPTED']);
+    assert.deepEqual(closed.map(m => m.toolOutput), ['ok', 'not found', undefined]);
+    closed.forEach((row, i) => {
+      assert.equal(row.textComplete, true);
+      assert.ok(Number(row.revision) > Number(running[i].revision));
+    });
+  } finally { h.close(); }
+});
+
 // Live tail — a spawned turn's stream_event deltas ride the transcript as a
 // `live` item so long-poll clients see text grow between file writes.
 for (const engine of ['claude', 'claude-desktop']) test(`${engine} transcript streams thinking and text before sealing separate blocks`, async () => {

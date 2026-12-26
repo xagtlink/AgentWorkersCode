@@ -507,7 +507,8 @@ const ENGINES = {
         for (const b of row.message.content) {
           if (b?.type !== 'tool_result' || typeof b.tool_use_id !== 'string') continue;
           const r = [...task.publicMessages].reverse()
-            .find((m) => m.role === 'tool' && m.toolUseId === b.tool_use_id);
+            .find((m) => m.role === 'tool' && m.toolUseId === b.tool_use_id
+              && m.nativeTurnId === task.nativeTurnId && m.toolStatus === 'RUNNING');
           if (!r) continue;
           const content = b.content;
           const out = typeof content === 'string' ? content
@@ -516,7 +517,10 @@ const ENGINES = {
             : '';
           r.toolOutput = out.slice(0, 4096);
           r.toolStatus = b.is_error === true ? 'FAILED' : 'COMPLETED';
-          r.updatedAt = now();
+          r.textComplete = true;
+          r.status = 'COMPLETED';
+          revisePublicRow(r);
+          task.liveSeq = ++liveSeqCounter;
         }
       }
       if (row.type === 'result') {
@@ -1892,17 +1896,6 @@ const toolLine = (r) => {
   return `${r.toolName ?? 'tool'}${preview ? ` ${preview.slice(0, 160)}` : ''}`;
 };
 
-/** A completed tool row — used by engines that only report finished calls
- * (claude fallback fold when no partial events arrived). */
-const toolDone = (t, fields) => {
-  const row = pushRow(t, { role: 'tool', text: '', ...fields });
-  row.textComplete = true;
-  row.status = 'COMPLETED';
-  row.toolStatus = fields.toolStatus ?? 'COMPLETED';
-  row.text = toolLine(row);
-  return row;
-};
-
 // Block indexes restart at each Claude message. Completed events can carry
 // a single block, so match them to the streamed rows before adding anything.
 const claudeStreamBlocks = new WeakMap();
@@ -1912,11 +1905,13 @@ const claudeToolFields = block => ({ toolName: block.name, toolUseId: block.id,
   toolInputJson: block.input, toolInput: typeof block.input === 'string' ? block.input : JSON.stringify(block.input ?? '') });
 
 const sealClaudeBlock = (task, row) => {
-  row.textComplete = true;
-  row.status = 'COMPLETED';
   if (row.role === 'tool') {
-    if (row.toolStatus === 'RUNNING') row.toolStatus = 'COMPLETED';
+    // Block closure seals the arguments. Execution ends at tool_result,
+    // or at child exit when sealOpenRows marks an unanswered call interrupted.
     row.text = toolLine(row);
+  } else {
+    row.textComplete = true;
+    row.status = 'COMPLETED';
   }
   revisePublicRow(row);
   task.liveSeq = ++liveSeqCounter;
@@ -1973,7 +1968,7 @@ const completeClaudeBlocks = (task, content, addMessage) => {
       else match.row.text = text;
       sealClaudeBlock(task, match.row);
     } else if (role === 'tool' && block.name) {
-      toolDone(task, claudeToolFields(block));
+      sealClaudeBlock(task, pushRow(task, { role, toolStatus: 'RUNNING', ...claudeToolFields(block) }));
     } else if (typeof text === 'string' && text.trim()) {
       addMessage(role, text);
     }
