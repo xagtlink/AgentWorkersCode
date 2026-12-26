@@ -41,16 +41,39 @@ async function transcript(id, _mine, _dated, display = false) {
     return output === undefined ? [call] : [call, { role: 'tool', kind: 'tool_result', text: output, error: failed }];
   });
 }
+// Waiting for input can advance daemon updatedAt on every heartbeat. Use the
+// last message before pagination, with one deadline for the whole list.
+async function refreshWaitingActivity(pending) {
+  if (!pending.length) return;
+  const signal = AbortSignal.timeout(1000);
+  const readActivity = async () => {
+    while (pending.length && !signal.aborted) {
+      const row = pending.pop();
+      try {
+        const { turns } = await snapshot(row.id, signal);
+        if (!turns?.length) continue;
+        const messages = await decodeTurns({ turns: turns.slice(-1) }, blobReader(row.id, signal));
+        const at = messages.findLast(message => Number.isFinite(Date.parse(message.at)))?.at;
+        if (at) { row.at = at; row.rawAt = Date.parse(at); }
+      } catch { /* Keep the native timestamp if no transcript is available. */ }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(pending.length, 4) }, readActivity));
+}
 async function sessions({ id, limit, before, acceptCwd } = {}) {
   if (id !== undefined && !validId(id)) return [];
+  const waiting = new Set();
   const rows = (await nativeRows()).filter(row => !row.isArchived && validId(row.sessionId) && (!id || id === row.sessionId))
     .map(row => {
+      if (row.status === 'AGENT_HOST_SESSION_STATUS_AWAITING_INPUT') waiting.add(row.sessionId);
       const at = row.updatedAt || row.createdAt || '';
       return { id: row.sessionId, title: row.title || '', cwd: row.workspace?.workspacePaths?.[0] || '', at,
         rawAt: Date.parse(at) || 0, ...(id ? { queueRevision: row.queueRevision } : {}),
         ...(row.status === 'AGENT_HOST_SESSION_STATUS_RUNNING' ? { runState: 'RUNNING' } : {}),
         ...(row.requestedModel?.modelId && row.requestedModel.modelId !== 'default' ? { actualModel: row.requestedModel.modelId } : {}) };
     }).filter(row => workspacePresent(row.cwd) && (!acceptCwd || acceptCwd(row.cwd)) && !row.title.startsWith(mark));
+  // The single-session lookup is also used for dispatch. Only read activity for lists.
+  if (!id && waiting.size) await refreshWaitingActivity(rows.filter(row => waiting.has(row.id)));
   const ordered = rows.filter(row => !before || row.rawAt < before.at || (row.rawAt === before.at && row.id > before.id))
     .sort((a, b) => b.rawAt - a.rawAt || a.id.localeCompare(b.id));
   const page = limit === undefined ? ordered : ordered.slice(0, limit);

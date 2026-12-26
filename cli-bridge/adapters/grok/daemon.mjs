@@ -28,11 +28,11 @@ function connect() {
 function errorFrom(value) {
   return new Error(`Grok Build RPC ${value?.code || 'failed'}: ${String(value?.message || 'request failed').slice(0, 500)}`);
 }
-export async function rpc(method, payload, timeout = 15000) {
+export async function rpc(method, payload, timeout = 15000, signal) {
   const client = connect();
   try {
     const stream = client.request({ ':method': 'POST', ':path': path(method),
-      'content-type': 'application/json', 'connect-protocol-version': '1' });
+      'content-type': 'application/json', 'connect-protocol-version': '1' }, { signal });
     stream.setTimeout(timeout, () => stream.destroy(new Error('Grok Build RPC timeout')));
     stream.end(JSON.stringify(payload));
     const parts = []; let size = 0;
@@ -142,12 +142,12 @@ const one = (map, field) => map.get(field)?.[0];
 const string = value => Buffer.isBuffer(value) ? value.toString('utf8') : '';
 const date = value => typeof value === 'bigint' && value > 0n ? new Date(Number(value)).toISOString() : undefined;
 const id64 = value => Buffer.isBuffer(value) && value.length === 32 ? value.toString('base64') : null;
-export function blobReader(sessionId) {
+export function blobReader(sessionId, signal) {
   const cache = new Map();
   return async ids => {
     const missing = [...new Set(ids)].filter(id => id && !cache.has(id));
     for (let i = 0; i < missing.length; i += 32) {
-      const result = await rpc('GetSessionBlobs', { sessionId, blobIds: missing.slice(i, i + 32) });
+      const result = await rpc('GetSessionBlobs', { sessionId, blobIds: missing.slice(i, i + 32) }, 15000, signal);
       for (const blob of result.blobs ?? []) cache.set(blob.blobId, Buffer.from(blob.data, 'base64'));
     }
     return ids.map(id => { if (!cache.has(id)) throw new Error('Grok Build transcript blob missing'); return cache.get(id); });
@@ -215,8 +215,8 @@ export async function decodeTurns(state, getBlobs, targetTurnId, includeShell = 
   }
   return result;
 }
-export async function snapshot(sessionId) {
-  for await (const event of attach(sessionId, { timeout: 15000 })) {
+export async function snapshot(sessionId, signal) {
+  for await (const event of attach(sessionId, { timeout: 15000, signal })) {
     if (event.conversationState) return event.conversationState;
   }
   throw new Error('Grok Build did not return session history');
