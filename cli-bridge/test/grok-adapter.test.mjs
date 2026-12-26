@@ -53,7 +53,8 @@ async function fixture({ desktop = false, accept = true } = {}) {
   };
   const append = (session, prompt, answer, turnId = randomUUID()) => {
     const user = blob(field(1, prompt));
-    const assistant = blob(field(1, field(1, answer)));
+    const stamp = session.timestamp ? Buffer.from([16, session.timestamp]) : Buffer.alloc(0);
+    const assistant = blob(field(1, Buffer.concat([field(1, answer), stamp])));
     const steps = prompt === 'blocked fixture'
       ? [field(2, blob(field(2, field(1, field(2, field(7, field(3, 'Command blocked by permissions configuration')))))))]
       : [];
@@ -215,7 +216,7 @@ async function fixture({ desktop = false, accept = true } = {}) {
   const launch = async (instruction, extra = {}) => call('/tasks', { requestKey: key(), projectId: 'workspace', engineId: 'grok', instruction, ...extra });
   const facts = async id => (await call(`/tasks/${id}`)).body;
   const terminal = id => wait(async () => { const value = await facts(id); return ['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(value.state) ? value : null; });
-  return { call, launch, facts, terminal, clientInstanceId, calls, sessions, foreign, workspace,
+  return { call, launch, facts, terminal, clientInstanceId, calls, sessions, foreign, workspace, append, create,
     incompatible: () => { incompatible = true; },
     close: async () => {
       child.kill(); await new Promise(resolve => child.once('exit', resolve));
@@ -227,6 +228,28 @@ async function fixture({ desktop = false, accept = true } = {}) {
 const pins = facts => ({ generation: facts.generation, nativeSessionId: facts.nativeSessionId,
   nativeTurnId: facts.nativeTurnId, targetCommandId: facts.currentCommandId });
 const sendCalls = f => f.calls.filter(call => call.method === 'SendMessage');
+
+test('pending Grok heartbeats cannot displace real conversations or skip a history cursor', async () => {
+  const f = await fixture();
+  try {
+    const pending = f.create(randomUUID(), f.foreign, 'Waiting');
+    pending.status = 'AGENT_HOST_SESSION_STATUS_AWAITING_INPUT';
+    pending.timestamp = 42;
+    f.append(pending, 'question', 'answer');
+    pending.updatedAt = '2026-12-20T10:00:00Z';
+    const first = await f.call('/history?engine=grok&limit=1');
+    assert.deepEqual(first.body.items.map(row => row.id), [existing]);
+    pending.updatedAt = '2026-12-20T10:00:15Z';
+    const second = await f.call('/history?engine=grok&limit=1&cursor=' + first.body.pages[0].cursor);
+    assert.deepEqual(second.body.items.map(row => [row.id, row.at]), [[pending.sessionId, new Date(42).toISOString()]]);
+    pending.timestamp = 64;
+    f.append(pending, 'next', 'later');
+    assert.equal((await f.call('/history')).body.items.at(-1).at, new Date(64).toISOString());
+    pending.turns = [];
+    assert.equal((await f.call('/history')).body.items[0].at, pending.updatedAt);
+    assert.equal(sendCalls(f).length, 0);
+  } finally { await f.close(); }
+});
 
 test('Grok native host listing, history, adoption and model switching share the original session', async () => {
   const f = await fixture();
