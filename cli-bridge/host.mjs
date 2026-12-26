@@ -3932,19 +3932,26 @@ const preflight = () => {
 // project first, then every workspace a ledger session was pinned to,
 // newest first. Deduped absolute dirs; a stale entry that vanished from
 // disk still lists (history honesty) but fails cwd validation at create.
-// Only cache session provenance, never task bodies, permissions or live state.
+// Cache only session identity and the last recorded state, never bodies or permissions.
 // A ledger replacement or in-place update invalidates the affected worker.
 const siblingOrigins = new Map();
 const phoneSessionOrigins = () => {
   const phoneIds = new Set(), desktopPhoneIds = new Set();
-  const creators = new Map();
+  const creators = new Map(), turns = new Map();
+  // The creator identifies the history source. Each continuation may run
+  // on a different bridge. Index its identity separately, never by mtime.
   const extract = ({tasks, storeId}) => Object.values(tasks ?? {})
-    .filter(t => t.nativeSessionId && t.nativeSessionId !== t.adoption?.sessionId)
+    .filter(t => t.nativeSessionId)
     .map(t => [t.nativeSessionId, t.engineId === 'claude-desktop',
       t.engineId === ENGINE && !t.botMcp && !t.botExecution && storeId && t.projectId && t.taskId
-        ? { store: storeId, project: t.projectId, task: t.taskId } : null]);
+        ? { store: storeId, project: t.projectId, task: t.taskId } : null,
+      t.nativeSessionId === t.adoption?.sessionId, t.sharedSession === true ? Date.parse(t.createdAt) : NaN, t.state]);
   const add = rows => {
-    for (const [id, desktop, creator] of rows) {
+    for (const [id, desktop, creator, adopted, at, state] of rows) {
+      if (creator && Number.isFinite(at) && (!turns.has(id) || at > turns.get(id).at)) {
+        turns.set(id, { at, ref: creator, state });
+      }
+      if (adopted) continue;
       if (creator && !creators.has(id)) creators.set(id, creator);
       phoneIds.add(id);
       if (desktop) desktopPhoneIds.add(id);
@@ -3971,7 +3978,7 @@ const phoneSessionOrigins = () => {
     }
   } catch { /* Workers parent unavailable. */ }
   for (const path of siblingOrigins.keys()) if (!seen.has(path)) siblingOrigins.delete(path);
-  return { phoneIds, desktopPhoneIds, creators };
+  return { phoneIds, desktopPhoneIds, creators, turns };
 };
 
 const projects = () => {
@@ -4696,8 +4703,13 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     if (!live && file && !mobile?.turnFinished) {
       try { live = Date.now() - statSync(file).mtimeMs < 15000; } catch { /* no presence hint */ }
     }
+    const turn = projectId !== null && query.get('memberHistory') === '1' && before === undefined
+      ? phoneSessionOrigins().turns.get(id) : undefined;
+    if (turn?.state === 'RUNNING' || turn?.state === 'PREPARING') live = true;
+    if (turn?.state === 'CANCELLED' && !liveTaskForSession(id)) live = false;
     return {
       ...envelope, ...(reset ? { reset: true } : {}),
+      ...(turn ? { historyTurn: turn.ref } : {}),
       ...(query.get('turnStatus') === '1' && ['codex-desktop','codex'].includes(engine) && before === undefined
         ? { turnStatus: turnStatus(file ?? stored?.transcriptPath, id) } : {}),
       ...(live ? { live: true } : {}),
@@ -4881,13 +4893,17 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       const last = visible.at(-1);
       items.push(...visible.map(({ item, file }) => {
         const managed = item.taskId && ledger.tasks[item.taskId];
+        const latest = shared && item.source === 'phone' && origins.turns.get(item.id);
+        const peerState = latest && latest.ref.store !== ledger.storeId ? latest.state : undefined;
         const pin = query.get('providerBindings')==='1' && shared && managed?.workbenchProvider;
         return { ...item, ...historyModelFacts(engine, item.id, file, true),
+          ...(peerState ? { live: ['PREPARING','RUNNING'].includes(peerState) } : {}),
           ...(memberHistory && origins.creators.has(item.id) ? { historyOrigin: origins.creators.get(item.id) } : {}),
           ...(shared && item.source === 'phone' && created.has(item.id) ? {originTaskId:created.get(item.id)} : {}),
           ...(managed?.additionalWorkspaces ? {additionalWorkspaces:managed.additionalWorkspaces} : {}),
           ...(pin ? {providerBinding:{ref:pin.ref,revision:pin.revision,model:managed.model,effort:managed.effort}} : {}),
-          ...(managed ? { runState: workbenchRequests(managed, true).length ? 'WAITING_INPUT' : managed.state } : {}) };
+          ...(peerState ? { runState: peerState } :
+            managed ? { runState: workbenchRequests(managed, true).length ? 'WAITING_INPUT' : managed.state } : {}) };
       }));
       pages.push({ engine, ...(records.length > pageLimit && last ? {
         cursor: Buffer.from(JSON.stringify({ engine, q: needle, ...(shared ? { projectId } : {}), at: last.at, id: last.item.id })).toString('base64url'),
