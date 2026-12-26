@@ -3932,12 +3932,12 @@ const preflight = () => {
 // project first, then every workspace a ledger session was pinned to,
 // newest first. Deduped absolute dirs; a stale entry that vanished from
 // disk still lists (history honesty) but fails cwd validation at create.
-// Cache only session identity and the last recorded state, never bodies or permissions.
+// Keep only index metadata, including the short handoff title, never transcripts or permissions.
 // A ledger replacement or in-place update invalidates the affected worker.
 const siblingOrigins = new Map();
 const phoneSessionOrigins = () => {
   const phoneIds = new Set(), desktopPhoneIds = new Set();
-  const creators = new Map(), turns = new Map();
+  const creators = new Map(), turns = new Map(), handoffs = new Map();
   // The creator identifies the history source. Each continuation may run
   // on a different bridge. Index its identity separately, never by mtime.
   const extract = ({tasks, storeId}) => Object.values(tasks ?? {})
@@ -3945,14 +3945,19 @@ const phoneSessionOrigins = () => {
     .map(t => [t.nativeSessionId, t.engineId === 'claude-desktop',
       t.engineId === ENGINE && !t.botMcp && !t.botExecution && storeId && t.projectId && t.taskId
         ? { store: storeId, project: t.projectId, task: t.taskId } : null,
-      t.nativeSessionId === t.adoption?.sessionId, t.sharedSession === true ? Date.parse(t.createdAt) : NaN, t.state]);
+      t.nativeSessionId === t.adoption?.sessionId, t.sharedSession === true ? Date.parse(t.createdAt) : NaN, t.state,
+      t.adoption?.from && t.nativeSessionId !== t.adoption.sessionId
+        ? { handoffFrom: t.adoption.from, title: String(t.instruction ?? '').split(/\r?\n/, 1)[0].trim().slice(0, 128) } : null]);
   const add = rows => {
-    for (const [id, desktop, creator, adopted, at, state] of rows) {
+    for (const [id, desktop, creator, adopted, at, state, handoff] of rows) {
       if (creator && Number.isFinite(at) && (!turns.has(id) || at > turns.get(id).at)) {
         turns.set(id, { at, ref: creator, state });
       }
       if (adopted) continue;
-      if (creator && !creators.has(id)) creators.set(id, creator);
+      if (creator && !creators.has(id)) {
+        creators.set(id, creator);
+        if (handoff) handoffs.set(id, handoff);
+      }
       phoneIds.add(id);
       if (desktop) desktopPhoneIds.add(id);
     }
@@ -3978,7 +3983,7 @@ const phoneSessionOrigins = () => {
     }
   } catch { /* Workers parent unavailable. */ }
   for (const path of siblingOrigins.keys()) if (!seen.has(path)) siblingOrigins.delete(path);
-  return { phoneIds, desktopPhoneIds, creators, turns };
+  return { phoneIds, desktopPhoneIds, creators, turns, handoffs };
 };
 
 const projects = () => {
@@ -4782,6 +4787,16 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     // Only the authenticated gateway can request this projection. Include
     // provenance, never a sibling task binding or its file capabilities.
     const memberHistory = shared && query.get('memberHistory') === '1';
+    // The vendor may have indexed the first line of our injected context.
+    // Resolve it before search. A renamed thread keeps its custom title.
+    const applyHandoff = item => {
+      const handoff = origins.handoffs.get(item.id);
+      if (!handoff) return;
+      item.handoffFrom = handoff.handoffFrom;
+      if (!item.title || item.title.startsWith('You are taking over a conversation previously held with ')) {
+        item.title = handoff.title;
+      }
+    };
     const include = (id, cwd) => !shared || inRegisteredProject(cwd) ||
       (memberHistory && origins.creators.has(id));
     for (const engine of selected ? [selected] : engines) {
@@ -4825,6 +4840,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
           // Same project gate as the file branch — store rows carry cwd.
           if (!include(item.id, item.cwd)) continue;
           if (!shared && phoneIds.has(item.id)) continue;
+          applyHandoff(item);
           if (matches(item)) records.push({ item: { ...item, engine, source: phoneIds.has(item.id) ? 'phone' : engine,
             ...(own.has(item.id) ? { taskId: own.get(item.id) } : {}) }, at: rawAt, file: transcriptPath });
           if (records.length > pageLimit) break;
@@ -4883,6 +4899,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
                 live: owner !== null,
                 ...(owner?.stopped ? { paused: true } : {}),
                 ...(own.has(id) ? { taskId: own.get(id) } : {}) };
+              applyHandoff(item);
               if (matches(item)) records.push({ item, at, file });
             } catch { /* A missing or unreadable transcript may disappear during a scan. */ }
             if (records.length > pageLimit) break;
