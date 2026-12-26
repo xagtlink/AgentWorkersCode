@@ -3942,16 +3942,20 @@ const preflight = () => {
 const siblingOrigins = new Map();
 const phoneSessionOrigins = () => {
   const phoneIds = new Set(), desktopPhoneIds = new Set();
-  const extract = tasks => Object.values(tasks ?? {})
+  const creators = new Map();
+  const extract = ({tasks, storeId}) => Object.values(tasks ?? {})
     .filter(t => t.nativeSessionId && t.nativeSessionId !== t.adoption?.sessionId)
-    .map(t => [t.nativeSessionId, t.engineId === 'claude-desktop']);
+    .map(t => [t.nativeSessionId, t.engineId === 'claude-desktop',
+      t.engineId === ENGINE && !t.botMcp && !t.botExecution && storeId && t.projectId && t.taskId
+        ? { store: storeId, project: t.projectId, task: t.taskId } : null]);
   const add = rows => {
-    for (const [id, desktop] of rows) {
+    for (const [id, desktop, creator] of rows) {
+      if (creator && !creators.has(id)) creators.set(id, creator);
       phoneIds.add(id);
       if (desktop) desktopPhoneIds.add(id);
     }
   };
-  add(extract(ledger.tasks));
+  add(extract(ledger));
   const parent = dirname(STATE_DIR);
   const seen = new Set();
   try {
@@ -3963,7 +3967,7 @@ const phoneSessionOrigins = () => {
         const version = [st.dev, st.ino, st.ctimeNs, st.mtimeNs, st.size].join(':');
         let record = siblingOrigins.get(path);
         if (record?.version !== version) {
-          record = { version, rows: extract(JSON.parse(readFileSync(path, 'utf8')).tasks) };
+          record = { version, rows: extract(JSON.parse(readFileSync(path, 'utf8'))) };
           siblingOrigins.set(path, record);
         }
         seen.add(path);
@@ -3972,7 +3976,7 @@ const phoneSessionOrigins = () => {
     }
   } catch { /* Workers parent unavailable. */ }
   for (const path of siblingOrigins.keys()) if (!seen.has(path)) siblingOrigins.delete(path);
-  return { phoneIds, desktopPhoneIds };
+  return { phoneIds, desktopPhoneIds, creators };
 };
 
 const projects = () => {
@@ -4768,6 +4772,11 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     const items = [];
     const pages = [];
     const origins = phoneSessionOrigins();
+    // Only the authenticated gateway can request this projection. Include
+    // provenance, never a sibling task binding or its file capabilities.
+    const memberHistory = shared && query.get('memberHistory') === '1';
+    const include = (id, cwd) => !shared || inRegisteredProject(cwd) ||
+      (memberHistory && origins.creators.has(id));
     for (const engine of selected ? [selected] : engines) {
       if (engine === 'grok' && !ENGINES[engine]?.available?.()) {
         if (selected || engines.length === 1) fail('DESKTOP_APP_NOT_RUNNING', 503);
@@ -4797,7 +4806,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         // Leave enough slots for the mobile-created rows we omit from the
         // unscoped desktop directory so they cannot consume a whole page.
         const scanLimit = pageLimit + 1 + (shared ? 0 : phoneIds.size);
-        const query = { before, acceptCwd: shared ? inRegisteredProject : undefined };
+        const query = { before, acceptCwd: shared && !memberHistory ? inRegisteredProject : undefined };
         let found = await STORES[engine].sessions({ ...query, limit: needle ? undefined : scanLimit });
         // Older store adapters apply their limit across all projects. Keep the
         // lookahead row for the project cursor even when other projects fill the page.
@@ -4807,7 +4816,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         }
         for (const { rawAt, transcriptPath, ...item } of found) {
           // Same project gate as the file branch — store rows carry cwd.
-          if (shared && !inRegisteredProject(item.cwd)) continue;
+          if (!include(item.id, item.cwd)) continue;
           if (!shared && phoneIds.has(item.id)) continue;
           if (matches(item)) records.push({ item: { ...item, engine, source: phoneIds.has(item.id) ? 'phone' : engine,
             ...(own.has(item.id) ? { taskId: own.get(item.id) } : {}) }, at: rawAt, file: transcriptPath });
@@ -4848,7 +4857,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
             try {
               const data = heads[k];
               const cwd = sessionCwd(file, data);
-              if (shared && !inRegisteredProject(cwd)) continue;
+              if (!include(id, cwd)) continue;
               // Claimed by another adapter sharing this store (e.g. a desktop
               // app session) — it lists on that engine's surface, not ours.
               if (claimed(id, data)) continue;
@@ -4879,6 +4888,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         const managed = item.taskId && ledger.tasks[item.taskId];
         const pin = query.get('providerBindings')==='1' && shared && managed?.workbenchProvider;
         return { ...item, ...historyModelFacts(engine, item.id, file, true),
+          ...(memberHistory && origins.creators.has(item.id) ? { historyOrigin: origins.creators.get(item.id) } : {}),
           ...(shared && item.source === 'phone' && created.has(item.id) ? {originTaskId:created.get(item.id)} : {}),
           ...(managed?.additionalWorkspaces ? {additionalWorkspaces:managed.additionalWorkspaces} : {}),
           ...(pin ? {providerBinding:{ref:pin.ref,revision:pin.revision,model:managed.model,effort:managed.effort}} : {}),

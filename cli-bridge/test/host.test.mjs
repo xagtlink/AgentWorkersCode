@@ -614,6 +614,15 @@ test('shared Codex history stays in the registered workspace and supports increm
       assert.equal(await source(), 'phone');
       record(outside);
       assert.notEqual(await source(), 'phone');
+      writeFileSync(join(sibling, 'ledger.json'), JSON.stringify({storeId:'second', tasks:{
+        one:{nativeSessionId:outside, engineId:'codex', taskId:'original', projectId:'other'},
+        two:{nativeSessionId:outside, engineId:'codex', taskId:'later', projectId:'other', adoption:{sessionId:outside}},
+      }}));
+      const cross = (await h.call('/local/v1/history?' + query + '&memberHistory=1')).body.items.find(row=>row.id===outside);
+      assert.deepEqual(cross.historyOrigin,{store:'second',project:'other',task:'original'});
+      assert.equal(cross.source,'phone');
+      assert.equal(cross.taskId,undefined);
+      assert.deepEqual((await h.call('/local/v1/history?' + query)).body.items.map(row=>row.id),[inside]);
       record(inside);
       assert.equal(await source(), 'phone');
     } finally { rmSync(sibling, { recursive: true, force: true }); }
