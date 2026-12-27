@@ -1223,6 +1223,7 @@ const loadAdapters = async () => {
             transcript: (sessionId, dated = false, display = false) => raw.transcript(sessionId, ownSpawnedIds(), dated, display),
             ...(raw.generationFacts ? { generationFacts: (id) => raw.generationFacts(id) } : {}),
             ...(raw.generationModel ? { generationModel: (id) => raw.generationModel(id) } : {}),
+            desktopApproval: raw.desktopApproval,
             row: (sessionId) => raw.row(sessionId, ownSpawnedIds()),
             ...(typeof raw.sessionFile === 'function' ? { sessionFile: (sessionId) => raw.sessionFile(sessionId, ownSpawnedIds()) } : {}),
           };
@@ -1663,9 +1664,25 @@ const activeCompactions = new Map();
 // Keep native interaction handles private and tied to this worker lifetime.
 const nativeInputs = new WeakMap();
 const SPAWN_CTX = {
+  desktopDecision(t, id, decision) {
+    const child = live.get(t.taskId);
+    if (!child?.connected) return false;
+    return new Promise(resolve => {
+      const finish = accepted => {
+        clearTimeout(timer);
+        child.off('message', receive);
+        resolve(accepted);
+      };
+      const receive = row => { if (row?.id === id) finish(row.accepted === true); };
+      const timer = setTimeout(() => finish(false), 3000);
+      child.on('message', receive);
+      child.send({ type: 'decision', id, decision }, error => { if (error) finish(false); });
+    });
+  },
   nativeInput(t, id, card, respond) {
     if (t.state !== 'RUNNING' || t.quiescent || !live.has(t.taskId) || !t.nativeSessionId) return;
-    const q = registerInput(t, 'ir-' + randomUUID(), card.method, card.title, card.options ?? []);
+    const q = registerInput(t, 'ir-' + randomUUID(), card.method, card.title, card.options ?? [],
+      card.method === 'item/requestApproval' ? { approvalKind: 'execution' } : {});
     nativeInputs.set(q, { id, respond });
     save();
   },
@@ -2276,7 +2293,8 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
       } : {}),
       ...(ENGINE === 'codex' && t.botMcp ? { XAGT_BOT_TOKEN: t.botMcp.token, AGENT_LINK_BOT_GATEWAY: t.botMcp.origin } : {}),
     },
-    stdio: [phoneBot || claudeInput || engine.input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    stdio: [phoneBot || claudeInput || engine.input ? 'pipe' : 'ignore', 'pipe', 'pipe',
+      ...(!phoneBot && ENGINE === 'codex-desktop' ? ['ipc'] : [])],
   });
   if (engine.input && !phoneBot) {
     child.stdin.on('error', () => {});
@@ -3019,10 +3037,11 @@ const mailList = (items) => items.map((m) =>
 // the same input-request lane the phone already renders and translate the
 // answer back to the {behavior, updatedInput} wire shape.
 const PERM_WAIT_MS = ${BLOCKING_INPUT_TIMEOUT_MS};
-const postCard = async (method, title, options, toolRequest) => {
+const postCard = async (method, title, options, toolRequest, execution = false) => {
   const requestId = 'ir-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
   await bridge('POST', '/input-requests', {
     inputRequestId: requestId, method, title, blocking: true,
+    ...(execution ? { approvalKind: 'execution' } : {}),
     ...(toolRequest ? { toolRequest } : {}),
     ...(options?.length ? { options } : {}),
   });
@@ -3117,7 +3136,7 @@ export const requestToolApproval = async (title, tool, target) => {
   if (!title || title.length > 512) return null;
   const operation = process.env.PAC_BOT_EXECUTION === '1' && tool
     ? { tool, target: typeof target === 'string' ? target : title, complete: typeof target === 'string' && target.trim().length > 0 } : undefined;
-  return waitAnswer(await postCard('item/requestApproval', title, ['允许', '拒绝'], operation));
+  return waitAnswer(await postCard('item/requestApproval', title, ['允许', '拒绝'], operation, true));
 };
 const permissionPrompt = async (args) => {
   const tool = String(args?.tool_name ?? '');
@@ -4599,6 +4618,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         mediaType: 'text/plain', hasMore: offset + size < bytes.length,
         data: bytes.subarray(offset, offset + size).toString('base64') } };
     }
+    const observer = before === undefined && (!claudeDesktop || stored?.desktopTurnOpen) &&
+      !liveTaskForSession(id) && STORES[engine]?.desktopApproval;
     // Long-poll: `after=N&wait=S` holds the reply until the vendor file grows
     // past N, the live tail advances past liveSeq, or S seconds elapse.
     // Stat-poll at 200ms rather than fs.watch — watch misses the atomic
@@ -4607,7 +4628,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     const tailStale = () => !tail || tail.seq <= (liveSeq ?? 0);
     if (wait !== undefined && (file || ENGINES[engine]?.nativeTransport || claudeDesktop && liveTaskForSession(id))
         && messages.length <= after && (!mobileDesktop || messages.length === after) && tailStale()) {
-      const until = Date.now() + wait * 1000;
+      const until = Date.now() + (observer && claudeDesktop ? Math.min(2, wait) : wait) * 1000;
       const wasRunning = (mobileDesktop || !!activeHistory()) && liveTaskForSession(id) !== null;
       const wasFinished = mobile?.turnFinished;
       let stamp; try { stamp = statSync(file); } catch { stamp = undefined; }
@@ -4712,9 +4733,14 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       ? phoneSessionOrigins().turns.get(id) : undefined;
     if (turn?.state === 'RUNNING' || turn?.state === 'PREPARING') live = true;
     if (turn?.state === 'CANCELLED' && !liveTaskForSession(id)) live = false;
+    let desktopApproval;
+    if (observer && !liveTaskForSession(id)) {
+      try { desktopApproval = await observer(id, stored); } catch { /* optional desktop signal */ }
+    }
     return {
       ...envelope, ...(reset ? { reset: true } : {}),
       ...(turn ? { historyTurn: turn.ref } : {}),
+      ...(desktopApproval ? { desktopApproval } : {}),
       ...(query.get('turnStatus') === '1' && ['codex-desktop','codex'].includes(engine) && before === undefined
         ? { turnStatus: turnStatus(file ?? stored?.transcriptPath, id) } : {}),
       ...(live ? { live: true } : {}),
@@ -5953,6 +5979,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       if (workbenchRequests(t, true).length >= 16) fail('TOO_MANY_REQUESTS', 429);
       registerInput(t, body.inputRequestId, m, body.title, options, {
         ...(toolReview ? { toolReview } : {}),
+        ...(m === 'item/requestApproval' && body.approvalKind === 'execution' ? { approvalKind: 'execution' } : {}),
         ...(body.blocking === true ? { expiresAt: Date.now() + BLOCKING_INPUT_TIMEOUT_MS } : {}),
       });
       save();

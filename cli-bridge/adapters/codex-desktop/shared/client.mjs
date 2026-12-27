@@ -4,7 +4,7 @@ import { WebSocket } from 'ws';
 import { endpoint, home } from './endpoint.mjs';
 
 const fail = code => new Error(code);
-export async function connectShared(threadId) {
+export async function connectShared(threadId, { observeOnly = false } = {}) {
   const socket = new WebSocket('ws+unix://' + endpoint + ':/rpc', { handshakeTimeout: 3000 });
   const pending = new Map();
   let next = 0, notify = () => {}, disconnect = () => {};
@@ -60,7 +60,7 @@ export async function connectShared(threadId) {
     });
     if (realpathSync(init.codexHome) !== realpathSync(home)) throw fail('COMPACTION_UNAVAILABLE');
     socket.send(JSON.stringify({ method: 'initialized' }));
-    await call('link/begin', key);
+    if (!observeOnly) await call('link/begin', key);
     return {
       call, check, idle,
       connected: () => socket.readyState === WebSocket.OPEN,
@@ -69,6 +69,16 @@ export async function connectShared(threadId) {
       observe: (onMessage, onClose) => { notify = onMessage; disconnect = onClose; },
     };
   } catch (error) { socket.terminate(); throw error; }
+}
+
+// A history read must not acquire a writer lease or resume a desktop thread.
+export async function desktopApproval(threadId) {
+  const client = await connectShared(threadId, { observeOnly: true });
+  try {
+    const { thread } = await client.call('thread/read', { threadId, includeTurns: false });
+    if (thread?.id === threadId && thread.status?.type === 'active' &&
+        thread.status.activeFlags?.includes('waitingOnApproval')) return 'Codex';
+  } finally { client.close(); }
 }
 
 export async function sharedCompact(threadId) {

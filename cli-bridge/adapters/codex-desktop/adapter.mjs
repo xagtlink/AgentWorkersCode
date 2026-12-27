@@ -400,7 +400,17 @@ export default {
     /** app-server-turn rows: init carries session_id; 'queued' confirms
      * the native queue accepted the message. Deltas grow one live row.
      * A queued result means no matching desktop turn was observed in time. */
-    onEvent: (row, task, addMessage) => {
+    onEvent: (row, task, addMessage, ctx) => {
+      if (!task.sideQuestion) {
+        if (row.type === 'interaction_closed') ctx.closeNativeInput(task, row.id);
+        if (row.type === 'execution_approval') {
+          ctx.nativeInput(task, row.id, { method: 'item/requestApproval', title: row.title,
+            options: ['允许', '拒绝'] }, decision => ctx.desktopDecision(task, row.id, decision));
+        }
+        if (row.type === 'desktop_approval') {
+          ctx.nativeInput(task, row.id, { method: 'codex/desktop', title: row.title }, () => null);
+        }
+      }
       if (row.type === 'init' && typeof row.session_id === 'string') {
         task.nativeSessionId = row.session_id;
       }
@@ -447,6 +457,10 @@ export default {
     },
   },
   store: {
+    async desktopApproval(id) {
+      if (!(await import('./shared/endpoint.mjs')).sharedEnabled()) return;
+      return (await import('./shared/client.mjs')).desktopApproval(id);
+    },
     sessions,
     transcript,
     sessionFile,

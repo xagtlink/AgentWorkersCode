@@ -18,6 +18,7 @@
 // Exit code 0 always — the result row carries the verdict.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { privateApprovals } from './approvals.mjs';
 import { sharedEnabled } from './shared/endpoint.mjs';
 import { interruptTurn } from './interrupt.mjs';
 import { answerStream, receiptReader, desktopTurnOpen, keepWaitingForReceipt } from './receipt.mjs';
@@ -51,6 +52,7 @@ let cfg = null;
 if (opt.configJson) { try { cfg = JSON.parse(opt.configJson); } catch { cfg = null; } }
 
 const lockish = (msg) => /active writer|live local writer|thread-store conflict/i.test(String(msg ?? ''));
+let ownTurn = false, cancelledApproval = false;
 let active, shared, server, nativeTurnId, queuedId, submitting, readReceipt, stopping = false;
 // The persisted transcript can lag a live command. Retain identifiers only,
 // keyed by the native turn, even when the start event beats its RPC reply.
@@ -91,6 +93,20 @@ async function openServer() {
   child.on('error', (e) => done('error', `codex app-server 启动失败：${e.message}`));
   child.on('exit', (code) => { if (active === child) done('error', `codex app-server 中途退出（code ${code}）`); });
 
+  const approvals = privateApprovals({
+    current: () => ownTurn && process.connected && !stopping && active === child && opt.approval === 'on-request'
+      ? { threadId: sessionId, turnId: nativeTurnId } : null,
+    write: (id, decision) => {
+      if (decision === 'cancel') cancelledApproval = true;
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, result: { decision } }) + '\n');
+    },
+    emit,
+  });
+  process.on('message', message => {
+    if (message?.type !== 'decision') return;
+    const accepted = approvals.decide(message.id, message.decision);
+    process.send?.({ id: message.id, accepted });
+  });
   let buf = '';
   const pending = new Map();
   let nextId = 0;
@@ -121,10 +137,10 @@ async function openServer() {
         else p.res(msg.result);
         continue;
       }
+      if (approvals.receive(msg)) continue;
       if (msg.id == null) observeCommand(msg);
       if (msg.method && msg.id !== undefined) {
-        // Server-initiated requests (approvals etc.): no human channel on this
-        // path — answer unsupported so the engine fails it honestly.
+        // Never fabricate consent for an unsupported server request.
         child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id,
           error: { code: -32601, message: 'unsupported' } }) + '\n');
       }
@@ -251,6 +267,7 @@ const run = async () => {
     });
     const reply = await submitting;
     nativeTurnId = reply.turn?.id;
+    ownTurn = true;
     if (!nativeTurnId) return done('error', '桌面未确认本轮执行。');
   } else {
     submitting = call('thread/queue/add', {
@@ -297,6 +314,7 @@ const run = async () => {
   const limit = Date.now() + 60 * 60 * 1000;
   let lastAgent = '';
   let terminalAt = 0;
+  let desktopWait;
   while (true) {
     if (stopping) return;
     if (shared && !shared.connected()) done('queued', '共享服务连接中断，消息执行结果尚未确认。');
@@ -307,9 +325,25 @@ const run = async () => {
       nativeTurnId = turn.id;
       stopRewakes();
       if (!turnSeen) { turnSeen = true; emit({ type: 'turn_started' }); }
+      if (shared && desktopTurnOpen(turn)) {
+        const thread = (await call('thread/read', { threadId: sessionId, includeTurns: false }).catch(() => null))?.thread;
+        if (thread?.id === sessionId) {
+          const waiting = thread.status?.type === 'active' && thread.status.activeFlags?.includes('waitingOnApproval');
+          if (waiting && !desktopWait) {
+            desktopWait = randomUUID();
+            emit({ type: 'desktop_approval', id: desktopWait, title: '请在 Codex 桌面确认本次操作' });
+          } else if (!waiting && desktopWait) {
+            emit({ type: 'interaction_closed', id: desktopWait });
+            desktopWait = null;
+          }
+        }
+      }
       lastAgent = answer.receipt(turn);
       if (turn.status === 'completed') done('success', lastAgent);
       if (turn.status === 'failed' || (turn.status === 'interrupted' && !desktopTurnOpen(turn)) || turn.status === 'cancelled') {
+        if (ownTurn && cancelledApproval && ['interrupted', 'cancelled'].includes(turn.status)) {
+          done('error', '命令未获批准，Codex 已取消本轮执行。');
+        }
         // May be transient — the app re-consumes an interrupted queue turn.
         // Give it a grace window before declaring the turn dead.
         if (!terminalAt) terminalAt = Date.now();
