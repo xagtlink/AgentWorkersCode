@@ -21,7 +21,7 @@ test('shared desktop admission and receipts', { skip: process.platform !== 'darw
   process.env.CODEX_HOME = root;
   delete process.env.AGENT_LINK_CODEX_SHARED;
   const { directory, endpoint, sharedEnabled } = await import(new URL('endpoint.mjs', dir));
-  const { connectShared, sharedCompact } = await import(new URL('client.mjs', dir));
+  const { connectShared, sharedCompact, desktopApproval } = await import(new URL('client.mjs', dir));
   const { relay } = await import(new URL('relay.mjs', dir));
   const { compactContext } = await import('../adapters/codex/compact.mjs');
   assert.equal(sharedEnabled(), false);
@@ -30,14 +30,14 @@ test('shared desktop admission and receipts', { skip: process.platform !== 'darw
   const server = createServer();
   const wss = new WebSocketServer({ server });
   const calls = [];
-  let state = 'idle', queue = [], change, outcome, clientId, held;
+  let state = 'idle', activeFlags = [], queue = [], change, outcome, clientId, held;
   wss.on('connection', client => client.on('message', raw => {
     const { method, id, params } = JSON.parse(raw);
     if (id == null) return;
     calls.push({ method, params });
     const result = data => client.send(JSON.stringify({ id, result: data }));
     const threadId = params.threadId;
-    const thread = { id: threadId, status: { type: state }, model: 'current', reasoningEffort: 'low' };
+    const thread = { id: threadId, status: { type: state, activeFlags }, model: 'current', reasoningEffort: 'low' };
     const event = (method, data) => client.send(JSON.stringify({ method, params: { threadId, ...data } }));
     switch (method) {
       case 'initialize': return result({ codexHome: root });
@@ -85,6 +85,21 @@ test('shared desktop admission and receipts', { skip: process.platform !== 'darw
     return JSON.parse((await once(app, 'message'))[0]);
   }
   await desktop('initialize');
+  await t.test('observing desktop waits does not acquire a lease, resume or answer', async () => {
+    const writer = await connectShared('A');
+    const start = calls.length;
+    state = 'active';
+    activeFlags = ['waitingOnApproval'];
+    assert.deepEqual(await desktopApproval('A'), { kind: 'approval' });
+    activeFlags = ['waitingOnUserInput'];
+    assert.deepEqual(await desktopApproval('A'), { kind: 'question' });
+    activeFlags = [];
+    assert.equal(await desktopApproval('A'), undefined);
+    assert.ok(calls.slice(start).every(c => ['initialize', 'thread/read'].includes(c.method)));
+    state = 'idle';
+    await writer.release();
+    writer.close();
+  });
   const busy = { message: 'SHARED_SESSION_BUSY' };
   await t.test('blocks competing writes only on reserved thread', async () => {
     const client = await connectShared('A');

@@ -18,6 +18,7 @@
 // Exit code 0 always — the result row carries the verdict.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { desktopWait as threadWait, privatePrompts } from './prompts.mjs';
 import { privateApprovals } from './approvals.mjs';
 import { sharedEnabled } from './shared/endpoint.mjs';
 import { interruptTurn } from './interrupt.mjs';
@@ -93,9 +94,14 @@ async function openServer() {
   child.on('error', (e) => done('error', `codex app-server 启动失败：${e.message}`));
   child.on('exit', (code) => { if (active === child) done('error', `codex app-server 中途退出（code ${code}）`); });
 
+  const current = () => ownTurn && process.connected && !stopping && active === child
+    ? { threadId: sessionId, turnId: nativeTurnId, approvals: opt.approval === 'on-request' } : null;
+  const prompts = privatePrompts({
+    current, emit,
+    write: (id, result) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n'),
+  });
   const approvals = privateApprovals({
-    current: () => ownTurn && process.connected && !stopping && active === child && opt.approval === 'on-request'
-      ? { threadId: sessionId, turnId: nativeTurnId } : null,
+    current: () => current()?.approvals ? current() : null,
     write: (id, decision) => {
       if (decision === 'cancel') cancelledApproval = true;
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, result: { decision } }) + '\n');
@@ -104,7 +110,7 @@ async function openServer() {
   });
   process.on('message', message => {
     if (message?.type !== 'decision') return;
-    const accepted = approvals.decide(message.id, message.decision);
+    const accepted = approvals.decide(message.id, message.decision) || prompts.decide(message.id, message.decision);
     process.send?.({ id: message.id, accepted });
   });
   let buf = '';
@@ -137,7 +143,7 @@ async function openServer() {
         else p.res(msg.result);
         continue;
       }
-      if (approvals.receive(msg)) continue;
+      if (approvals.receive(msg) || prompts.receive(msg)) continue;
       if (msg.id == null) observeCommand(msg);
       if (msg.method && msg.id !== undefined) {
         // Never fabricate consent for an unsupported server request.
@@ -327,15 +333,12 @@ const run = async () => {
       if (!turnSeen) { turnSeen = true; emit({ type: 'turn_started' }); }
       if (shared && desktopTurnOpen(turn)) {
         const thread = (await call('thread/read', { threadId: sessionId, includeTurns: false }).catch(() => null))?.thread;
-        if (thread?.id === sessionId) {
-          const waiting = thread.status?.type === 'active' && thread.status.activeFlags?.includes('waitingOnApproval');
-          if (waiting && !desktopWait) {
-            desktopWait = randomUUID();
-            emit({ type: 'desktop_approval', id: desktopWait, title: '请在 Codex 桌面确认本次操作' });
-          } else if (!waiting && desktopWait) {
-            emit({ type: 'interaction_closed', id: desktopWait });
-            desktopWait = null;
-          }
+        const kind = threadWait(thread, sessionId)?.kind;
+        if (kind !== desktopWait?.kind) {
+          if (desktopWait) emit({ type: 'interaction_closed', id: desktopWait.id });
+          desktopWait = kind ? { id: randomUUID(), kind } : null;
+          if (desktopWait) emit({ type: 'desktop_approval', ...desktopWait,
+            title: kind === 'question' ? '请在 Codex 桌面回答问题' : '请在 Codex 桌面确认本次操作' });
         }
       }
       lastAgent = answer.receipt(turn);

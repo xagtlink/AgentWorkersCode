@@ -54,8 +54,9 @@ function clearWeb() {
 }
 function interactionEvent(event) {
   const resolved = event.interactionResolved;
-  if (resolved?.turnId === turnId && pending.delete(resolved.interactionId)) {
-    emit({ type: 'interaction_closed', id: resolved.interactionId });
+  if (resolved?.turnId === turnId && resolved.interactionId) {
+    seen.add(resolved.interactionId);
+    if (pending.delete(resolved.interactionId)) emit({ type: 'interaction_closed', id: resolved.interactionId });
   }
   if (event.turnInteractionsSuperseded?.turnId === turnId) {
     for (const id of pending) emit({ type: 'interaction_closed', id });
@@ -69,14 +70,39 @@ function interactionEvent(event) {
   const ask = query?.askQuestionInteractionQuery;
   // Query id zero is omitted by protobuf JSON. Never treat admin approvals,
   // web requests or an assistant's plain text as an AskQuestion.
-  if (ask && !ask.adminSettingApproval && Array.isArray(ask.args?.questions) && ask.args.questions.length) {
+  const questions = ask?.args?.questions;
+  const unique = rows => rows.every(r => typeof r?.id === 'string' && r.id.trim()) &&
+    new Set(rows.map(r => r.id)).size === rows.length;
+  const renderable = q => {
+    const text = q.prompt || q.promptMarkdown || ask.args.title;
+    const options = q.options ?? [];
+    if (typeof text !== 'string' || !text.trim() || q.isSecret ||
+        !Array.isArray(options) || options.length > 12 || !unique(options)) return false;
+    let length = text.length;
+    for (const option of options) {
+      const label = option.label || option.id;
+      if (typeof label !== 'string' || !label.trim() || label.length > 120 || /[\p{Cc}\p{Cf}]/u.test(label)) return false;
+      if (q.allowMultiple) length += label.length + 5;
+    }
+    return length + (q.allowMultiple ? 32 : 0) <= 512;
+  };
+  if (ask && !ask.adminSettingApproval && Array.isArray(questions) && questions.length &&
+      unique(questions) && questions.every(renderable)) {
     seen.add(id);
     pending.add(id);
     emit({ type: 'question', id, queryId: query.id ?? 0, questions: ask.args.questions, title: ask.args.title });
     return;
   }
   const operation = request.execApproval?.operation;
-  if (!request.execApproval) return;
+  if (!request.execApproval) {
+    if (!query || query.webSearchRequestQuery || query.webFetchRequestQuery || !Object.keys(query).some(k => k !== 'id')) return;
+    const kind = ask?.adminSettingApproval ? 'approval' : ask ? 'question' : 'confirmation';
+    seen.add(id);
+    pending.add(id);
+    emit({ type: 'desktop_approval', id, kind,
+      title: kind === 'question' ? '请在 Grok Build 回答问题' : '请在 Grok Build 确认本次请求' });
+    return;
+  }
   if (operation?.type !== 'AGENT_HOST_APPROVAL_OPERATION_TYPE_SHELL') {
     seen.add(id);
     pending.add(id);
@@ -99,9 +125,12 @@ function interactionEvent(event) {
     return;
   }
   const shell = operation.shell;
-  if (typeof shell?.command !== 'string' || !shell.command.trim()) return;
   seen.add(id);
   pending.add(id);
+  if (typeof shell?.command !== 'string' || !shell.command.trim()) {
+    emit({ type: 'desktop_approval', id, kind: 'approval', title: '请在 Grok Build 查看命令并确认' });
+    return;
+  }
   const sandbox = shell.isSandboxEnabled === false ? '（未启用沙箱）' : '';
   const title = ['运行' + sandbox + ' ' + shell.command, shell.workingDirectory, shell.reason].filter(Boolean).join('\n');
   // Never offer consent to a command that would be clipped or visually reordered.

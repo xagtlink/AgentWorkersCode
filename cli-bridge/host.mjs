@@ -1682,7 +1682,8 @@ const SPAWN_CTX = {
   nativeInput(t, id, card, respond) {
     if (t.state !== 'RUNNING' || t.quiescent || !live.has(t.taskId) || !t.nativeSessionId) return;
     const q = registerInput(t, 'ir-' + randomUUID(), card.method, card.title, card.options ?? [],
-      card.method === 'item/requestApproval' ? { approvalKind: 'execution' } : {});
+      card.method === 'item/requestApproval' ? { approvalKind: 'execution' } :
+        card.method.endsWith('/desktop') ? { interactionKind: card.interactionKind ?? 'approval' } : {});
     nativeInputs.set(q, { id, respond });
     save();
   },
@@ -4317,8 +4318,10 @@ function pendingTurnInput(t, q) {
 }
 
 function workbenchRequests(t, includeExternal = false) {
-  return Object.values(t?.inputRequests ?? {}).filter(q => pendingTurnInput(t, q)
+  const rows = Object.values(t?.inputRequests ?? {}).filter(q => pendingTurnInput(t, q)
     && (includeExternal || !(t.botExecution && q.toolReview)));
+  const direct = rows.filter(q => !q.method?.endsWith('/desktop'));
+  return direct.length ? direct : rows.slice(0, 1);
 }
 
 const routes = async (method, seg, taskId, body, query, req, desktopResponse = false) => {
@@ -4628,7 +4631,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     const tailStale = () => !tail || tail.seq <= (liveSeq ?? 0);
     if (wait !== undefined && (file || ENGINES[engine]?.nativeTransport || claudeDesktop && liveTaskForSession(id))
         && messages.length <= after && (!mobileDesktop || messages.length === after) && tailStale()) {
-      const until = Date.now() + (observer && claudeDesktop ? Math.min(2, wait) : wait) * 1000;
+      const until = Date.now() + (observer ? Math.min(2, wait) : wait) * 1000;
       const wasRunning = (mobileDesktop || !!activeHistory()) && liveTaskForSession(id) !== null;
       const wasFinished = mobile?.turnFinished;
       let stamp; try { stamp = statSync(file); } catch { stamp = undefined; }
@@ -4733,14 +4736,20 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       ? phoneSessionOrigins().turns.get(id) : undefined;
     if (turn?.state === 'RUNNING' || turn?.state === 'PREPARING') live = true;
     if (turn?.state === 'CANCELLED' && !liveTaskForSession(id)) live = false;
-    let desktopApproval;
+    let desktopWait;
     if (observer && !liveTaskForSession(id)) {
-      try { desktopApproval = await observer(id, stored); } catch { /* optional desktop signal */ }
+      try {
+        const signal = await observer(id, stored);
+        if (signal && !liveTaskForSession(id)) desktopWait = { engine, sessionId: id, ...signal };
+      } catch { /* optional desktop signal */ }
     }
     return {
       ...envelope, ...(reset ? { reset: true } : {}),
       ...(turn ? { historyTurn: turn.ref } : {}),
-      ...(desktopApproval ? { desktopApproval } : {}),
+      ...(desktopWait ? { desktopWait } : {}),
+      ...(desktopWait?.kind === 'approval' ? {
+        desktopApproval: [engine === 'claude-desktop' ? 'Claude' : 'Codex', desktopWait.detail].filter(Boolean).join(' · '),
+      } : {}),
       ...(query.get('turnStatus') === '1' && ['codex-desktop','codex'].includes(engine) && before === undefined
         ? { turnStatus: turnStatus(file ?? stored?.transcriptPath, id) } : {}),
       ...(live ? { live: true } : {}),
@@ -5599,7 +5608,9 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       }
       if (sub === 'input-requests') {
         if (expireInputs(t, q => !pendingTurnInput(t, q))) save();
-        return { items: Object.values(t.inputRequests ?? {}) };
+        const visible = new Set(workbenchRequests(t, true));
+        return { items: Object.values(t.inputRequests ?? {}).filter(q =>
+          q.state !== 'PENDING' || !q.method?.endsWith('/desktop') || visible.has(q)) };
       }
       if (sub === 'artifacts') return sealArtifacts(t);
       if (sub === 'events') {

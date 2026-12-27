@@ -7,6 +7,7 @@
 // source:'vscode', so phone-spawned sessions appear in the app's recents
 // natively. Shared launches use the desktop's own service. Ordinary
 // launches keep private stdio and the same-settings queue fallback.
+import { rolloutWait } from './prompts.mjs';
 import { hookIntent, sessionHookCommand, settingsHaveOwnHook } from '../hook-command.mjs';
 import { homedir } from 'node:os';
 import { existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync, createReadStream, openSync, readSync, closeSync } from 'node:fs';
@@ -407,8 +408,11 @@ export default {
           ctx.nativeInput(task, row.id, { method: 'item/requestApproval', title: row.title,
             options: ['允许', '拒绝'] }, decision => ctx.desktopDecision(task, row.id, decision));
         }
+        if (row.type === 'native_prompt') {
+          ctx.nativeInput(task, row.id, row, value => ctx.desktopDecision(task, row.id, value));
+        }
         if (row.type === 'desktop_approval') {
-          ctx.nativeInput(task, row.id, { method: 'codex/desktop', title: row.title }, () => null);
+          ctx.nativeInput(task, row.id, { method: 'codex/desktop', interactionKind: row.kind, title: row.title }, () => null);
         }
       }
       if (row.type === 'init' && typeof row.session_id === 'string') {
@@ -457,8 +461,10 @@ export default {
     },
   },
   store: {
-    async desktopApproval(id) {
-      if (!(await import('./shared/endpoint.mjs')).sharedEnabled()) return;
+    async desktopApproval(id, row) {
+      if (!(await import('./shared/endpoint.mjs')).sharedEnabled()) {
+        return rolloutWait(row?.transcriptPath, id);
+      }
       return (await import('./shared/client.mjs')).desktopApproval(id);
     },
     sessions,
