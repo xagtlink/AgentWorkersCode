@@ -200,13 +200,22 @@ function shellStep(raw) {
     return { ...call, failed: kind !== 1, output: output.length > 4000 ? '…\n' + output.slice(-3998) : output };
   } catch { return; } // Unknown variants must not break history.
 }
+// AgentHost acknowledges the run. After an interaction, the saved
+// AgentConversationTurnStructure.request_id (3) can differ from run.run_id
+// (17.1). Only fall back to request_id when there is no run record.
+function savedTurnId(turn) {
+  const run = one(turn, 17);
+  if (run === undefined) return string(one(turn, 3));
+  try { return string(one(fields(run), 1)); }
+  catch { return ''; } // An unreadable run cannot identify a live reply.
+}
 export async function decodeTurns(state, getBlobs, targetTurnId, includeShell = false) {
   const refs = state.turns ?? [];
   const result = [];
   const turns = await getBlobs(refs);
   for (const raw of turns) {
     const turn = fields(one(fields(raw), 1) ?? Buffer.alloc(0));
-    const turnId = string(one(turn, 3));
+    const turnId = savedTurnId(turn);
     if (targetTurnId && turnId !== targetTurnId) continue;
     const userRef = id64(one(turn, 1));
     const stepRefs = (turn.get(2) ?? []).map(id64).filter(Boolean);
