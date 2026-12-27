@@ -38,7 +38,7 @@ afterEach(async () => {
   closeDaemon = undefined;
 });
 
-async function fixture({ desktop = false, accept = true } = {}) {
+async function fixture({ desktop = false, accept = true, settings = {} } = {}) {
   // A short socket path also works on macOS (104-byte sockaddr_un limit).
   const home = fixtureDir(join('/tmp', 'grok-fixture-'));
   const workspace = join(home, 'workspace'), foreign = join(home, 'host-work');
@@ -49,7 +49,7 @@ async function fixture({ desktop = false, accept = true } = {}) {
     const profile = join(home, 'Library/Application Support/Cursor/molten');
     mkdirSync(profile, { recursive: true });
     writeFileSync(join(profile, 'client-instance-id'), clientInstanceId);
-    writeFileSync(join(profile, 'run-modes.json'), JSON.stringify({ mode: 'smart_auto_with_sandbox', commandDenylist: [] }));
+    writeFileSync(join(profile, 'run-modes.json'), JSON.stringify({ mode: 'smart_auto_with_sandbox', commandDenylist: [], ...settings }));
   }
   const sessions = new Map(), blobs = new Map(), calls = [];
   let incompatible = false;
@@ -112,6 +112,11 @@ async function fixture({ desktop = false, accept = true } = {}) {
       case 'CreateSession': create(body.sessionId, body.sessionOptions.workspacePaths[0]); return reply({});
       case 'SetSessionTitle': session.title = body.title; return reply({});
       case 'SendAction': {
+        const message = body.action?.userMessageAction?.userMessage;
+        if (message) {
+          session.model = body.requestedModel?.modelId || session.model;
+          return reply({ turnId: append(session, message.text, 'action reply') });
+        }
         session.turnId = randomUUID();
         session.outcome = session.failCompact ? 'AGENT_HOST_TURN_OUTCOME_FAILED' : 'AGENT_HOST_TURN_OUTCOME_COMPLETED';
         if (!session.noChange && !session.failCompact) session.summaryState = {
@@ -133,7 +138,7 @@ async function fixture({ desktop = false, accept = true } = {}) {
       }
       case 'RespondToInteraction': {
         await delay(80);
-        if (session.unavailable) return reply({ code: 'unavailable' });
+        if (session.unavailable || session.title.includes('unconfirmed')) return reply({ code: 'unavailable' });
         if (session.resolved) return reply({ status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ALREADY_RESOLVED' });
         session.resolveApproval();
         return reply({ status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED' });
@@ -168,6 +173,13 @@ async function fixture({ desktop = false, accept = true } = {}) {
             request.interactionQuery = session.title.endsWith('fetch')
               ? { id: 7, webFetchRequestQuery: { args: { url: 'https://example.com/' } } }
               : { webSearchRequestQuery: { args: { searchTerm: 'IANA example domains' } } };
+            const query = request.interactionQuery;
+            if (session.title.includes('skip')) query.webFetchRequestQuery.skipApproval = true;
+            if (session.title.includes('review')) query.webFetchRequestQuery.smartModeApproval = { reason: 'Check URL' };
+            if (session.title.includes('hook')) query.webSearchRequestQuery.hookApprovalRequirement = {};
+            if (session.title.includes('admin')) query.adminSettingApproval = {};
+            if (session.title.includes('spoof')) query.webFetchRequestQuery.args.url = 'https://notexample.com/';
+            if (session.title.includes('subdomain')) query.webFetchRequestQuery.args.url = 'https://one.example.com/';
           }
           if (session.title.includes('question')) {
             delete request.execApproval;
@@ -751,5 +763,112 @@ test('Branch uses the task workspace and leaves source turns and session IDs ind
     assert.equal((await f.call('/branch-tasks', { ...body, branchContext: 'different' })).status, 409);
     assert.equal((await f.call('/branch-tasks', { ...body, adoptSessionId: existing })).status, 400);
     assert.equal((await f.call('/branch-context', { taskId: launch.body.taskId })).status, 200);
+  } finally { await f.close(); }
+});
+
+const webSettings = { webSearchToolEnabled: true, autoAcceptWebSearchTool: true, webFetchToolEnabled: true };
+
+test('Grok uses desktop web review on managed turns without relaxing workspace permissions', async () => {
+  const f = await fixture({ desktop: true, settings: webSettings });
+  try {
+    const first = await f.launch('approval fixture web search', { sharedSession: true });
+    const task = await f.terminal(first.body.taskId);
+    assert.equal(task.state, 'SUCCEEDED');
+    const id = task.nativeSessionId;
+    const again = await f.launch('next', { sharedSession: true, adoptSessionId: id });
+    const fetch = await f.launch('approval fixture web skip fetch', { sharedSession: true });
+    const other = await f.terminal(fetch.body.taskId);
+    assert.equal(other.state, 'SUCCEEDED');
+    assert.notEqual(other.nativeSessionId, id);
+    assert.equal((await f.terminal(again.body.taskId)).nativeSessionId, id);
+    for (const { body } of [first, again, fetch]) {
+      assert.deepEqual((await f.call('/tasks/' + body.taskId + '/input-requests')).body.items, []);
+    }
+    const decisions = f.calls.filter(c => c.method === 'RespondToInteraction').map(c => c.body);
+    assert.equal(decisions.length, 3);
+    assert.equal(new Set(decisions.map(d => d.interactionId)).size, 3);
+    for (const d of decisions) {
+      const isSearch = d.sessionId === id;
+      assert.ok(isSearch || d.sessionId === other.nativeSessionId);
+      assert.deepEqual(d.interactionResponse, isSearch ? { id: 0, webSearchRequestResponse: { approved: {} } }
+        : { id: 7, webFetchRequestResponse: { approved: {} } });
+    }
+    const sends = f.calls.filter(c => c.method === 'SendAction');
+    assert.equal(sends.length, 3);
+    assert.equal(sendCalls(f).length, 0);
+    for (const { body } of sends) {
+      assert.equal(body.clientInstanceId, f.clientInstanceId);
+      assert.deepEqual(body.requestContextDecoration, { smartModeClassifierAutoModeEnabled: true });
+      assert.ok(body.action.userMessageAction.userMessage.messageId);
+    }
+    for (const { body } of f.calls.filter(c => c.method === 'PushAgentHostSessionPermissions')) {
+      assert.equal(body.permissions.userConfiguredPolicy.networkAccess, false);
+      assert.equal(body.permissions.approvalMode, 2);
+      assert.equal(body.permissions.smartAllowlistEnabled, false);
+    }
+  } finally { await f.close(); }
+});
+
+test('Grok respects domain boundaries, explicit review, admin and hook requirements', async () => {
+  const f = await fixture({ desktop: true, settings: { ...webSettings, fetchDomainAllowlist: ['*.example.com'] } });
+  try {
+    const allowed = await f.launch('approval fixture web subdomain fetch', { sharedSession: true });
+    assert.equal((await f.terminal(allowed.body.taskId)).state, 'SUCCEEDED');
+    for (const suffix of [' web spoof fetch', ' web review fetch', ' web unsafe admin skip fetch', ' web unsafe hook search', ' delete']) {
+      const pending = await approvalFixture(f, suffix);
+      assert.equal(pending.sent().length, 0);
+      pending.session.resolveApproval();
+      await wait(async () => (await pending.list())[0].state === 'EXPIRED');
+      assert.equal(pending.sent().length, 0);
+    }
+  } finally { await f.close(); }
+});
+
+test('Grok never turns a disabled tool or a manual web decision into an automatic grant', async () => {
+  const f = await fixture({ desktop: true, settings: { ...webSettings, autoAcceptWebSearchTool: false, webFetchToolEnabled: false } });
+  try {
+    for (const suffix of [' web search', ' web skip fetch']) {
+      const pending = await approvalFixture(f, suffix);
+      assert.equal(pending.sent().length, 0);
+      assert.equal((await pending.respond('拒绝')).status, 200);
+      assert.equal((await f.terminal(pending.taskId)).state, 'SUCCEEDED');
+    }
+    for (const { body } of f.calls.filter(c => c.method === 'SendAction')) {
+      assert.deepEqual(body.requestContextDecoration, { webFetchEnabled: false });
+    }
+  } finally { await f.close(); }
+});
+
+test('Grok applies web review to an explicit desktop continuation without claiming the session', async () => {
+  const f = await fixture({ desktop: true, settings: webSettings });
+  try {
+    // Existing desktop history must be visible during adoption.
+    Object.assign(f.sessions.get(existing), { title: 'approval fixture web search', readOnce: true });
+    const start = await f.launch('continue original', { sharedSession: true, hostSession: true, adoptSessionId: existing });
+    assert.equal(start.status, 200, JSON.stringify(start.body));
+    const task = await f.terminal(start.body.taskId);
+    assert.equal(task.state, 'SUCCEEDED');
+    assert.equal(task.nativeSessionId, existing);
+    assert.ok(!f.calls.some(c => c.method === 'PushAgentHostSessionPermissions'));
+    const actions = f.calls.filter(c => c.method === 'SendAction');
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].body.clientInstanceId, undefined);
+    assert.equal(actions[0].body.requestedModel.modelId, 'grok-4.7');
+    const responses = f.calls.filter(c => c.method === 'RespondToInteraction');
+    assert.equal(responses.length, 1);
+    assert.equal(responses[0].body.sessionId, existing);
+  } finally { await f.close(); }
+});
+
+test('Grok hands an unconfirmed web response back to the desktop once and clears the notice', async () => {
+  const f = await fixture({ desktop: true, settings: webSettings });
+  try {
+    const a = await approvalFixture(f, ' web unsafe unconfirmed search');
+    assert.equal(a.sent().length, 1);
+    a.session.resolveApproval();
+    await wait(async () => (await a.list())[0].state === 'EXPIRED');
+    assert.equal((await f.terminal(a.taskId)).state, 'SUCCEEDED');
+    assert.equal((await a.list()).length, 1);
+    assert.equal(a.sent().length, 1);
   } finally { await f.close(); }
 });

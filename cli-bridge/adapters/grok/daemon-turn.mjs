@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { handshake, listSessions, rpc, attach, snapshot, blobReader, decodeTurns, modelCatalog, validId } from './daemon.mjs';
+import { handshake, listSessions, rpc, respond, webDecision, attach, snapshot, blobReader, decodeTurns, modelCatalog, validId } from './daemon.mjs';
 
 // The desktop installation UUID routes the turn to its signed-in surface.
 // Never generate a second owner, copy credentials or change global settings.
@@ -23,8 +23,38 @@ function desktopWorkspace(cwd, info) {
     }
     if (cwd === homedir() || cwd === dirname(cwd) ||
         ['.cursor', '.grok'].some(dir => ['permissions.json', 'sandbox.json'].some(file => existsSync(join(homedir(), dir, file))))) return;
-    return { clientInstanceId };
+    return { clientInstanceId, settings };
   } catch { return; }
+}
+
+// SendMessage does not carry requestContextDecoration. Use the desktop's
+// SendAction form for its auto-review mode, leaving sandbox permissions alone.
+function webContext(settings) {
+  if (!settings) return;
+  const context = {};
+  if (settings.mode === 'smart_auto_with_sandbox' && settings.webFetchToolEnabled === true) {
+    context.smartModeClassifierAutoModeEnabled = true;
+  }
+  if (settings.webSearchToolEnabled === false) context.webSearchEnabled = false;
+  if (settings.webFetchToolEnabled === false) context.webFetchEnabled = false;
+  return Object.keys(context).length ? context : undefined;
+}
+
+function automaticWebDecision(settings, search, fetch, target) {
+  if (!settings) return false;
+  if (search) return settings.webSearchToolEnabled === true && settings.autoAcceptWebSearchTool === true;
+  if (settings.webFetchToolEnabled !== true || fetch.smartModeApproval) return false;
+  let url;
+  try { url = new URL(target); } catch { return false; }
+  if (url.username || url.password || !url.hostname) return false;
+  if (fetch.skipApproval === true) return true;
+  return Array.isArray(settings.fetchDomainAllowlist) && settings.fetchDomainAllowlist.some(rule => {
+    if (typeof rule !== 'string' || !rule) return false;
+    if (rule === '*' || rule === url.hostname) return true;
+    if (!rule.startsWith('*.') || rule.length <= 2) return false;
+    const domain = rule.slice(2);
+    return url.hostname === domain || url.hostname.endsWith('.' + domain);
+  });
 }
 
 // AgentHost v1 enum values. Only the selected workspace, never full network
@@ -52,7 +82,7 @@ function closeWeb(id) {
 function clearWeb() {
   for (const id of webRequests.keys()) closeWeb(id);
 }
-function interactionEvent(event) {
+function interactionEvent(event, currentSettings) {
   const resolved = event.interactionResolved;
   if (resolved?.turnId === turnId && resolved.interactionId) {
     seen.add(resolved.interactionId);
@@ -103,10 +133,26 @@ function interactionEvent(event) {
       (!fetch || /^https?:\/\/[^/\s@]+(?:[/?#]|$)/iu.test(target));
     seen.add(id);
     pending.add(id);
-    if (!safe || (search && fetch) || !Number.isSafeInteger(query.id ?? 0) || query.adminSettingApproval) {
+    const queryId = query.id ?? 0;
+    const webKey = search ? 'webSearchRequestQuery' : 'webFetchRequestQuery';
+    const ambiguous = request.execApproval || Object.keys(query).some(key => key !== 'id' && key !== webKey) ||
+      Object.keys(query[webKey]).some(key => key !== 'args' && !(fetch && ['skipApproval', 'smartModeApproval'].includes(key)));
+    if (!safe || ambiguous || !Number.isSafeInteger(queryId) || queryId < 0 || queryId > 0xffffffff) {
       emit({ type: 'desktop_approval', id, kind: 'approval', title: '请在 Grok Build 核对网页请求' });
     } else {
-      emit({ type: 'web_approval', id, queryId: query.id ?? 0, title, operation: search ? 'search' : 'fetch' });
+      const operation = search ? 'search' : 'fetch';
+      if (automaticWebDecision(currentSettings(), search, fetch, target)) {
+        // Only the live session/turn above may answer this interaction. A lost
+        // receipt must not trigger a second decision or a late phone card.
+        void respond(sessionId, id, webDecision(operation, queryId, true)).then(() => {
+          pending.delete(id);
+        }, () => {
+          if (!stopped && pending.has(id)) emit({ type: 'desktop_approval', id, kind: 'approval',
+            title: '请在 Grok Build 核对网页请求' });
+        });
+      } else {
+        emit({ type: 'web_approval', id, queryId, title, operation });
+      }
     }
     return;
   }
@@ -159,7 +205,7 @@ async function stop() {
   if (stopped) return;
   stopped = true;
   // Interrupt only the turn acknowledged for this exact request. A signal
-  // while SendMessage is in flight is handled as soon as the receipt arrives.
+  // while dispatch is in flight is handled as soon as the receipt arrives.
   if (turnId) {
     try { await rpc('InterruptTurn', { sessionId, turnId }, 2000); } catch {}
     controller.abort();
@@ -179,7 +225,8 @@ try {
     if (!validId(sessionId)) throw new Error('Invalid Grok Build session');
     const cwd = realpathSync(process.cwd());
     const managed = !input.sideQuestion && (!input.sessionId || input.workspaceSession === true);
-    const surface = managed ? desktopWorkspace(cwd, info) : undefined;
+    const profile = input.sideQuestion ? undefined : desktopWorkspace(cwd, info);
+    const surface = managed && profile ? { clientInstanceId: profile.clientInstanceId } : undefined;
     if (managed && input.sessionId && !surface) {
       throw new Error('Grok Build 的工作区授权条件已变化，未发送指令。');
     }
@@ -206,9 +253,26 @@ try {
       emit({ type: 'workspace_confirmed' });
     }
     if (stopped) throw new Error('Grok Build request cancelled before sending');
-    const sent = await rpc('SendMessage', { sessionId, ...surface, messageId: randomUUID(), text: input.prompt,
-      ...(model ? { requestedModel: input.model ? { modelId: model } : current.requestedModel } : {}),
-      ...(input.sideQuestion ? { turnOptions: { excludeWorkspaceContext: true, allowedTools: ['web_search_tool_call', 'web_fetch_tool_call'] } } : {}) });
+    const target = { sessionId, ...surface,
+      ...(model ? { requestedModel: input.model ? { modelId: model } : current.requestedModel } : {}) };
+    const message = { messageId: randomUUID(), text: input.prompt };
+    // An explicit continuation of an idle desktop chat can share web review
+    // for this turn. Never take ownership or push permissions to that chat.
+    const review = managed || (current?.status === 'AGENT_HOST_SESSION_STATUS_IDLE' &&
+      current.workspace.workspacePaths.length === 1 && !current.queuedTurnIds?.length) ? profile : undefined;
+    const currentSettings = () => {
+      if (!review) return;
+      const latest = desktopWorkspace(cwd, info);
+      if (latest?.clientInstanceId === review.clientInstanceId && latest.settings.mode === review.settings.mode) {
+        return latest.settings;
+      }
+    };
+    const requestContextDecoration = webContext(review?.settings);
+    const sent = requestContextDecoration
+      ? await rpc('SendAction', { ...target, requestContextDecoration,
+          action: { userMessageAction: { userMessage: { ...message, mode: 1 /* AGENT */ } } } })
+      : await rpc('SendMessage', { ...target, ...message,
+          ...(input.sideQuestion ? { turnOptions: { excludeWorkspaceContext: true, allowedTools: ['web_search_tool_call', 'web_fetch_tool_call'] } } : {}) });
     if (!validId(sent.turnId)) throw new Error('Grok Build did not acknowledge the turn');
     turnId = sent.turnId;
     if (stopped) { stopped = false; await stop(); throw new Error('Grok Build request cancelled'); }
@@ -237,7 +301,7 @@ try {
     }
     for await (const event of attach(sessionId, { turnId, ...surface, signal: controller.signal, timeout: 120000 })) {
       if (stopped) break;
-      if (!input.sideQuestion) interactionEvent(event);
+      if (!input.sideQuestion) interactionEvent(event, currentSettings);
       const waiting = event.turnAwaitingInput;
       const query = waiting?.interactionQuery;
       const resolved = event.interactionResolved;
