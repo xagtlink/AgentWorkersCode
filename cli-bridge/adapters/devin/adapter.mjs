@@ -134,16 +134,35 @@ export default {
   // spawn model (argv in, JSONL out, stdin ignored) cannot drive.
   spawn: {
     bin: process.execPath,
-    argv: (instruction, sessionId) => [
-      WRAPPER, '--devin', DEVIN_BIN,
-      ...(sessionId ? ['--session', sessionId] : []),
-      '--prompt', instruction,
-    ],
+    argv: (instruction, sessionId, task, ctx) => {
+      const files = task?.taskId && task.phoneTools !== false && !task.sideQuestion && ctx?.files;
+      const servers = [];
+      if (files) {
+        servers.push({ name: 'files', command: files.node(), args: [files.entry()],
+          env: Object.entries(files.env(task.taskId)).map(([name, value]) => ({ name, value })) });
+        task.filesMcp = true;
+        if (!task.mcpToolsAnnounced) {
+          task.mcpToolsAnnounced = true;
+          instruction += '\n\n[Phone tools] Use the files server ask_user tool for questions and choices.';
+        }
+      }
+      return [WRAPPER, '--devin', DEVIN_BIN, ...(sessionId ? ['--session', sessionId] : []),
+        ...(servers.length ? ['--servers', JSON.stringify(servers)] : []), '--prompt', instruction];
+    },
     /** acp-turn rows: init carries session_id; deltas grow one live row;
      * result carries the terminal verdict. */
-    onEvent: (row, task, addMessage) => {
+    onEvent: (row, task, addMessage, ctx) => {
       if (row.type === 'init' && typeof row.session_id === 'string') {
         task.nativeSessionId = row.session_id;
+      }
+      if (row.type === 'permission' && !task.sideQuestion && row.sessionId === task.nativeSessionId) {
+        ctx.nativeInput(task, row.id, { method: 'item/requestApproval', title: row.title, options: ['允许', '拒绝'] },
+          decision => ctx.desktopDecision(task, row.id, decision));
+        return null;
+      }
+      if (row.type === 'tool' && row.sessionId === task.nativeSessionId) {
+        ctx.protocolTool(task, row);
+        return null;
       }
       if (row.type === 'delta' && typeof row.text === 'string' && row.text) {
         growLive(task, row.text);

@@ -161,7 +161,8 @@ test('Grok describes only an unambiguous tool from the matching external turn', 
   assert.deepEqual(pendingDesktopTool(state(call), 'turn'), { kind: 'question', detail: 'Which?' });
   assert.equal(pendingDesktopTool(state(call), 'other'), undefined);
   assert.equal(pendingDesktopTool(state(call, call), 'turn'), undefined);
-  assert.equal(pendingDesktopTool(state({ ...call, toolName: 'WebFetch' }), 'turn').automatic, true);
+  assert.deepEqual(pendingDesktopTool(state({ ...call, toolName: 'WebFetch', args: { url: 'https://example.com/' } }), 'turn'),
+    { kind: 'approval', detail: '读取网页 · https://example.com/' });
 });
 
 import { rolloutWait } from '../adapters/codex-desktop/prompts.mjs';

@@ -13,6 +13,7 @@ import { join } from 'node:path';
 const args = process.argv.slice(2);
 const opt = { session: '', prompt: '', devin: '' };
 for (let i = 0; i < args.length; i += 1) {
+  if (args[i] === '--servers') { opt.servers = JSON.parse(args[++i]); continue; }
   if (args[i] === '--session') opt.session = args[++i] ?? '';
   else if (args[i] === '--prompt') opt.prompt = args[++i] ?? '';
   else if (args[i] === '--devin') opt.devin = args[++i] ?? '';
@@ -51,6 +52,35 @@ let stage = 'init';
 let sessionId = opt.session || '';
 let reply = '';
 const pending = new Map();
+// Keep provider option IDs inside this one process and never offer persistent grants.
+const permissions = new Map();
+const answer = (id, optionId) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id,
+  result: { outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } } }) + '\n');
+if (process.send) process.on('message', message => {
+  if (message?.type !== 'decision') return;
+  const req = permissions.get(message.id);
+  if (!req || stage !== 'prompt' || !child.stdin.writable) {
+    process.send({ id: message.id, accepted: false });
+    return;
+  }
+  permissions.delete(message.id);
+  answer(req.id, message.decision === '允许' ? req.allow : req.reject);
+  process.send({ id: message.id, accepted: true });
+});
+function permission({ id, params }) {
+  const options = Array.isArray(params?.options) ? params.options : [];
+  const allow = options.filter(o => o?.kind === 'allow_once');
+  const reject = options.find(o => o?.kind === 'reject_once');
+  const title = params?.toolCall?.title;
+  if (!process.connected || stage !== 'prompt' || !sessionId || params?.sessionId !== sessionId ||
+      typeof title !== 'string' || !title.trim() || title.length > 512 || /[\p{Cc}\p{Cf}]/u.test(title) ||
+      allow.length !== 1 || options.some(o => typeof o?.optionId !== 'string' || !o.optionId) ||
+      new Set(options.map(o => o.optionId)).size !== options.length) return answer(id);
+  const handle = JSON.stringify(id);
+  if (permissions.has(handle)) return;
+  permissions.set(handle, { id, allow: allow[0].optionId, reject: reject?.optionId });
+  emit({ type: 'permission', id: handle, sessionId, title });
+}
 let nextId = 0;
 
 child.stdout.on('data', (d) => {
@@ -61,11 +91,8 @@ child.stdout.on('data', (d) => {
     if (!line.trim()) continue;
     let msg; try { msg = JSON.parse(line); } catch { continue; }
     if (msg.method && msg.id !== undefined) {
-      // Server-initiated requests: permissions get an honest "cancelled"
-      // (no channel to ask a human); everything else is unsupported.
       if (msg.method === 'session/request_permission') {
-        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id,
-          result: { outcome: { outcome: 'cancelled' } } }) + '\n');
+        permission(msg);
       } else {
         child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id,
           error: { code: -32601, message: 'unsupported' } }) + '\n');
@@ -74,7 +101,11 @@ child.stdout.on('data', (d) => {
     }
     if (msg.method === 'session/update') {
       const u = msg.params?.update;
-      if (stage === 'prompt' && u?.sessionUpdate === 'agent_message_chunk'
+      if (stage === 'prompt' && msg.params?.sessionId === sessionId && u?.toolCallId &&
+          ['tool_call', 'tool_call_update'].includes(u.sessionUpdate)) {
+        emit({ type: 'tool', sessionId, id: u.toolCallId, title: u.title || 'Devin', status: u.status });
+      }
+      if (stage === 'prompt' && msg.params?.sessionId === sessionId && u?.sessionUpdate === 'agent_message_chunk'
           && u.content?.type === 'text' && typeof u.content.text === 'string') {
         reply += u.content.text;
         emit({ type: 'delta', text: u.content.text });
@@ -123,8 +154,8 @@ const main = async () => {
   }, 15000);
 
   const openSession = () => sessionId
-    ? rpc('session/load', { sessionId, cwd, mcpServers: [] }, 60000)
-    : rpc('session/new', { cwd, mcpServers: [] }, 60000).then(r => { sessionId = r.sessionId; return r; });
+    ? rpc('session/load', { sessionId, cwd, mcpServers: opt.servers ?? [] }, 60000)
+    : rpc('session/new', { cwd, mcpServers: opt.servers ?? [] }, 60000).then(r => { sessionId = r.sessionId; return r; });
 
   try {
     await openSession();
@@ -144,6 +175,8 @@ const main = async () => {
   const r = await rpc('session/prompt', {
     sessionId, prompt: [{ type: 'text', text: opt.prompt }],
   }, 20 * 60 * 1000);
+  stage = 'finished';
+  permissions.clear();
   done(r?.stopReason === 'refusal' || r?.stopReason === 'cancelled' ? 'error' : 'success',
     reply || '(无文本输出)', sessionId);
 };

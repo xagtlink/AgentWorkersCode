@@ -102,7 +102,11 @@ export function pendingDesktopTool(state, turn) {
   const line = s => typeof s === 'string' && s.trim() && s.length <= 400 &&
     !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(s) ? s : undefined;
   if (toolName === 'AskQuestion') return { kind: 'question', detail: line(args?.questions?.[0]?.prompt) };
-  if (toolName === 'WebSearch' || toolName === 'WebFetch') return { automatic: true };
+  if (toolName === 'WebSearch' || toolName === 'WebFetch') {
+    const search = toolName === 'WebSearch';
+    const target = line(search ? args?.searchTerm : args?.url);
+    return { kind: 'approval', detail: [search ? '搜索网页' : '读取网页', target].filter(Boolean).join(' · ') };
+  }
   if (toolName === 'Shell') return { kind: 'approval', detail: line(args?.command) };
   if (['Delete', 'Read', 'Write'].includes(toolName) && line(args?.path)) {
     return { kind: 'approval', detail: toolName + ' · ' + args.path };
@@ -181,6 +185,15 @@ export default {
       if (row.type === 'desktop_approval') {
         ctx.nativeInput(task, row.id, { method: 'grok/desktop', interactionKind: row.kind, title: row.title }, () => null);
       }
+      if (row.type === 'web_approval') {
+        const sessionId = task.nativeSessionId;
+        const key = row.operation === 'search' ? 'webSearchRequestResponse' : 'webFetchRequestResponse';
+        ctx.nativeInput(task, row.id, { method: 'item/requestApproval', title: row.title,
+          options: ['允许', '拒绝'] }, decision => respond(sessionId, row.id, {
+            interactionResponse: { id: row.queryId, [key]: decision === '允许'
+              ? { approved: {} } : { rejected: { reason: 'Skipped by user' } } },
+          }));
+      }
       if (row.type === 'approval') {
         const sessionId = task.nativeSessionId;
         ctx.nativeInput(task, row.id, { method: 'item/requestApproval', title: row.title,
@@ -211,7 +224,6 @@ export default {
         const state = await snapshot(id, AbortSignal.timeout(1200)).catch(() => null);
         hint = pendingDesktopTool(state, row.desktopTurn);
       }
-      if (hint?.automatic) return;
       const fresh = (await nativeRows()).find(r => r.sessionId === id && !r.isArchived);
       if (fresh?.status !== 'AGENT_HOST_SESSION_STATUS_AWAITING_INPUT' || fresh.runningTurnId !== row.desktopTurn) return;
       return hint ?? { kind: 'confirmation' };

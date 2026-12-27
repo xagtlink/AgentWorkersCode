@@ -282,6 +282,29 @@ test('devin acp-turn: locked session reports an honest error row', async () => {
   assert.match(result?.result ?? '', /锁定|locked/i);
 });
 
+test('devin forwards only the bound ACP request and answers once without persistent grants', { timeout: 15000 }, async () => {
+  for (const [mode, decision, expected] of [['same', '允许', 'once'], ['same', '拒绝', 'deny'], ['wrong', '允许', 'cancelled']]) {
+    const child = spawnFixture(process.execPath, [join(ADAPTERS, 'devin', 'acp-turn.mjs'),
+      '--devin', FAKE_DEVIN, '--session', 'current', '--prompt', 'read'],
+    { cwd: tmpdir(), env: { ...process.env, FIXTURE_DEVIN_PERMISSION: mode }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    const rows = [];
+    const done = new Promise(resolve => child.once('close', resolve));
+    const lines = (await import('node:readline')).createInterface({ input: child.stdout });
+    for await (const line of lines) {
+      const row = JSON.parse(line);
+      rows.push(row);
+      if (row.type === 'permission') {
+        assert.equal(row.sessionId, 'current');
+        assert.equal(row.title, 'Read example');
+        child.send({ type: 'decision', id: row.id, decision });
+      }
+    }
+    await done;
+    assert.equal(rows.filter(r => r.type === 'permission').length, mode === 'wrong' ? 0 : 1);
+    assert.equal(rows.find(r => r.type === 'result')?.result, expected);
+  }
+});
+
 test('devin adapter spawn argv targets the acp-turn wrapper', async () => {
   const ad = await loadAdapter('devin', fakeHome());
   assert.equal(ad.manifest.kind, 'both');

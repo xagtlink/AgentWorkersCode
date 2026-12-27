@@ -163,6 +163,12 @@ async function fixture({ desktop = false, accept = true } = {}) {
                 delete: { path: session.title.includes('unsafe') ? '/a\nb' : '/test/example.txt' } }
             : { type: 'AGENT_HOST_APPROVAL_OPERATION_TYPE_SHELL', shell };
           const request = { turnId, interactionId: turnId + ':host:1', execApproval: { operation } };
+          if (session.title.includes('web')) {
+            delete request.execApproval;
+            request.interactionQuery = session.title.endsWith('fetch')
+              ? { id: 7, webFetchRequestQuery: { args: { url: 'https://example.com/' } } }
+              : { webSearchRequestQuery: { args: { searchTerm: 'IANA example domains' } } };
+          }
           if (session.title.includes('question')) {
             delete request.execApproval;
             const questions = [{ id: 'plan', prompt: '请选择方案',
@@ -695,5 +701,47 @@ test('Grok admin and incomplete questions provide a single non-answerable notice
       await wait(async () => (await a.list())[0].state === 'EXPIRED');
       assert.equal(a.sent().length, 0);
     }
+  } finally { await f.close(); }
+});
+
+test('Grok web requests are per-interaction decisions, including zero query ID', async () => {
+  const f = await fixture({ desktop: true });
+  try {
+    const a = await approvalFixture(f, ' web search');
+    const b = await approvalFixture(f, ' web fetch');
+    assert.match(a.card.title, /IANA example domains/);
+    assert.match(b.card.title, /https:./);
+    assert.equal((await a.respond('允许')).body.state, 'ACKNOWLEDGED');
+    assert.deepEqual(a.sent()[0].body.interactionResponse, { id: 0, webSearchRequestResponse: { approved: {} } });
+    assert.equal((await b.list())[0].state, 'PENDING');
+    assert.equal((await b.respond('拒绝')).body.state, 'ACKNOWLEDGED');
+    assert.ok(b.sent()[0].body.interactionResponse.webFetchRequestResponse.rejected);
+    assert.equal(b.sent()[0].body.interactionResponse.id, 7);
+    assert.equal((await f.terminal(a.taskId)).state, 'SUCCEEDED');
+    assert.equal((await f.terminal(b.taskId)).state, 'SUCCEEDED');
+  } finally { await f.close(); }
+});
+
+test('Branch uses the task workspace and leaves source turns and session IDs independent', async () => {
+  const f = await fixture({ desktop: true });
+  try {
+    const branchSource = { backendStoreId: 'fixture', sessionId: existing, engineId: 'grok' };
+    const context = await f.call('/branch-context', branchSource);
+    assert.equal(context.status, 200);
+    assert.ok(context.body.excerpt);
+    const body = { branchSource, branchContext: context.body.excerpt, instruction: 'New branch question',
+      projectId: 'workspace', engineId: 'grok', requestKey: key() };
+    const launch = await f.call('/branch-tasks', body);
+    const facts = await f.terminal(launch.body.taskId);
+    assert.equal(facts.state, 'SUCCEEDED');
+    assert.equal(facts.isBranch, true);
+    assert.notEqual(facts.nativeSessionId, existing);
+    const sent = f.calls.find(row => row.method === 'SendMessage' && row.body.sessionId === facts.nativeSessionId);
+    assert.ok(sent.body.text.includes(context.body.excerpt));
+    assert.equal(sent.body.turnOptions, undefined);
+    assert.equal(f.sessions.get(existing).turns.length, 1);
+    assert.equal((await f.call('/branch-tasks', { ...body, branchContext: 'different' })).status, 409);
+    assert.equal((await f.call('/branch-tasks', { ...body, adoptSessionId: existing })).status, 400);
+    assert.equal((await f.call('/branch-context', { taskId: launch.body.taskId })).status, 200);
   } finally { await f.close(); }
 });
