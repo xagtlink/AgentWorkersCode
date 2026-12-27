@@ -154,6 +154,9 @@ export default {
       }
       if (row.type === 'interaction_closed') ctx.closeNativeInput(task, row.id);
       if (row.type === 'question') askQuestions(task, ctx, row);
+      if (row.type === 'desktop_approval') {
+        ctx.nativeInput(task, row.id, { method: 'grok/desktop', title: row.title }, () => null);
+      }
       if (row.type === 'approval') {
         const sessionId = task.nativeSessionId;
         ctx.nativeInput(task, row.id, { method: 'item/requestApproval', title: row.title,
