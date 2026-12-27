@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { join, isAbsolute } from 'node:path';
 import { compactGrok } from './compact.mjs';
-import { available, root, validId, handshake, rpc, listSessions, snapshot, blobReader, decodeTurns } from './daemon.mjs';
+import { available, root, validId, handshake, respond, webDecision, listSessions, snapshot, blobReader, decodeTurns } from './daemon.mjs';
 
 const WRAPPER = fileURLToPath(new URL('./daemon-turn.mjs', import.meta.url));
 const APP = '/Applications/Grok Build.app';
@@ -113,14 +113,6 @@ export function pendingDesktopTool(state, turn) {
   }
 }
 
-async function respond(sessionId, interactionId, answer) {
-  const result = await rpc('RespondToInteraction', { sessionId, interactionId, ...answer }, 5000);
-  if (result.status === 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED') return true;
-  if (['AGENT_HOST_INTERACTION_RESPONSE_STATUS_ALREADY_RESOLVED',
-       'AGENT_HOST_INTERACTION_RESPONSE_STATUS_NOT_FOUND'].includes(result.status)) return false;
-  throw new Error('Unconfirmed Grok interaction');
-}
-
 // One phone card at a time. Keep provider IDs private and submit the entire
 // question group in a single native reply after its last answer.
 function askQuestions(task, ctx, row) {
@@ -187,12 +179,9 @@ export default {
       }
       if (row.type === 'web_approval') {
         const sessionId = task.nativeSessionId;
-        const key = row.operation === 'search' ? 'webSearchRequestResponse' : 'webFetchRequestResponse';
         ctx.nativeInput(task, row.id, { method: 'item/requestApproval', title: row.title,
-          options: ['允许', '拒绝'] }, decision => respond(sessionId, row.id, {
-            interactionResponse: { id: row.queryId, [key]: decision === '允许'
-              ? { approved: {} } : { rejected: { reason: 'Skipped by user' } } },
-          }));
+          options: ['允许', '拒绝'] }, decision =>
+            respond(sessionId, row.id, webDecision(row.operation, row.queryId, decision === '允许')));
       }
       if (row.type === 'approval') {
         const sessionId = task.nativeSessionId;

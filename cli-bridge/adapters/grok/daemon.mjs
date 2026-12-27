@@ -46,6 +46,20 @@ export async function rpc(method, payload, timeout = 15000, signal) {
     return value;
   } finally { client.destroy(); }
 }
+export async function respond(sessionId, interactionId, answer) {
+  const result = await rpc('RespondToInteraction', { sessionId, interactionId, ...answer }, 5000);
+  if (result.status === 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED') return true;
+  if (['AGENT_HOST_INTERACTION_RESPONSE_STATUS_ALREADY_RESOLVED',
+       'AGENT_HOST_INTERACTION_RESPONSE_STATUS_NOT_FOUND'].includes(result.status)) return false;
+  throw new Error('Unconfirmed Grok interaction');
+}
+
+export function webDecision(operation, id, allow) {
+  const key = operation === 'search' ? 'webSearchRequestResponse' : 'webFetchRequestResponse';
+  return { interactionResponse: { id, [key]: allow
+    ? { approved: {} } : { rejected: { reason: 'Skipped by user' } } } };
+}
+
 export async function handshake() {
   // The installed desktop enables local-loop; other builds may disable it.
   // Probe both postures without changing daemon settings.
