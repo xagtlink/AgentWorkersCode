@@ -3967,8 +3967,8 @@ const phoneSessionOrigins = () => {
       t.engineId === ENGINE && !t.botMcp && !t.botExecution && storeId && t.projectId && t.taskId
         ? { store: storeId, project: t.projectId, task: t.taskId } : null,
       t.nativeSessionId === t.adoption?.sessionId, t.sharedSession === true ? Date.parse(t.createdAt) : NaN, t.state,
-      t.adoption?.from && t.nativeSessionId !== t.adoption.sessionId
-        ? { handoffFrom: t.adoption.from, title: String(t.instruction ?? '').split(/\r?\n/, 1)[0].trim().slice(0, 128) } : null]);
+      t.isBranch || (t.adoption?.from && t.nativeSessionId !== t.adoption.sessionId)
+        ? { handoffFrom: t.adoption?.from, title: String(t.instruction ?? '').split(/\r?\n/, 1)[0].trim().slice(0, 128) } : null]);
   const add = rows => {
     for (const [id, desktop, creator, adopted, at, state, handoff] of rows) {
       if (creator && Number.isFinite(at) && (!turns.has(id) || at > turns.get(id).at)) {
@@ -4828,10 +4828,11 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     const applyHandoff = item => {
       const handoff = origins.handoffs.get(item.id);
       if (!handoff) return;
-      item.handoffFrom = handoff.handoffFrom;
-      if (!item.title || item.title.startsWith('You are taking over a conversation previously held with ')) {
-        item.title = handoff.title;
-      }
+      if (handoff.handoffFrom) item.handoffFrom = handoff.handoffFrom;
+      const injected = handoff.handoffFrom
+        ? 'You are taking over a conversation previously held with '
+        : 'This is an independent branch.';
+      if (!item.title || item.title.startsWith(injected)) item.title = handoff.title;
     };
     const include = (id, cwd) => !shared || inRegisteredProject(cwd) ||
       (memberHistory && origins.creators.has(id));

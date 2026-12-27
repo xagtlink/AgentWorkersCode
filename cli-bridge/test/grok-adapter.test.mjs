@@ -740,6 +740,14 @@ test('Branch uses the task workspace and leaves source turns and session IDs ind
     assert.ok(sent.body.text.includes(context.body.excerpt));
     assert.equal(sent.body.turnOptions, undefined);
     assert.equal(f.sessions.get(existing).turns.length, 1);
+    const entry = f.sessions.get(facts.nativeSessionId);
+    entry.title = sent.body.text.slice(0, 80);
+    const history = async () => (await f.call('/history?engine=grok&projectId=workspace&memberHistory=1')).body.items.find(row => row.id === facts.nativeSessionId);
+    const indexed = await history();
+    assert.equal(indexed.title, body.instruction);
+    assert.equal(indexed.handoffFrom, undefined);
+    entry.title = 'Renamed by the user';
+    assert.equal((await history()).title, entry.title);
     assert.equal((await f.call('/branch-tasks', { ...body, branchContext: 'different' })).status, 409);
     assert.equal((await f.call('/branch-tasks', { ...body, adoptSessionId: existing })).status, 400);
     assert.equal((await f.call('/branch-context', { taskId: launch.body.taskId })).status, 200);
