@@ -20,12 +20,14 @@ const wait = async (fn, attempts = 250) => {
   throw new Error('WAIT_TIMEOUT');
 };
 const key = () => 'rk-' + randomUUID();
+const varint = value => {
+  const bytes = [];
+  while (value >= 128) { bytes.push((value & 127) | 128); value >>>= 7; }
+  return [...bytes, value];
+};
 const field = (number, value) => {
   const bytes = Buffer.from(value);
-  let size = bytes.length; const length = [];
-  while (size >= 128) { length.push((size & 127) | 128); size >>>= 7; }
-  length.push(size);
-  return Buffer.concat([Buffer.from([number * 8 + 2, ...length]), bytes]);
+  return Buffer.concat([Buffer.from([...varint(number * 8 + 2), ...varint(bytes.length)]), bytes]);
 };
 const frame = value => {
   const bytes = Buffer.from(JSON.stringify(value)), header = Buffer.alloc(5);
@@ -56,9 +58,9 @@ async function fixture({ desktop = false, accept = true, settings = {} } = {}) {
   const blob = bytes => {
     const hash = createHash('sha256').update(bytes).digest(); blobs.set(hash.toString('base64'), bytes); return hash;
   };
-  const append = (session, prompt, answer, turnId = randomUUID()) => {
+  const savedTurn = (prompt, answer, { requestId = randomUUID(), runId, timestamp } = {}) => {
     const user = blob(field(1, prompt));
-    const stamp = session.timestamp ? Buffer.from([16, session.timestamp]) : Buffer.alloc(0);
+    const stamp = timestamp ? Buffer.from([16, timestamp]) : Buffer.alloc(0);
     const assistant = blob(field(1, Buffer.concat([field(1, answer), stamp])));
     const steps = prompt === 'blocked fixture'
       ? [field(2, blob(field(2, field(1, field(2, field(7, field(3, 'Command blocked by permissions configuration')))))))]
@@ -72,8 +74,12 @@ async function fixture({ desktop = false, accept = true, settings = {} } = {}) {
       const failure = Buffer.concat([Buffer.from([24, 1]), field(6, 'failed')]);
       steps.push(field(2, blob(field(2, field(1, Buffer.concat([field(1, errorArgs), field(2, field(2, failure))]))))));
     }
-    const turn = blob(field(1, Buffer.concat([field(1, user), ...steps, field(2, assistant), field(3, turnId)])));
-    session.turns.push(turn.toString('base64'));
+    const run = runId ? field(17, field(1, runId)) : Buffer.alloc(0);
+    const turn = blob(field(1, Buffer.concat([field(1, user), ...steps, field(2, assistant), field(3, requestId), run])));
+    return turn.toString('base64');
+  };
+  const append = (session, prompt, answer, turnId = randomUUID()) => {
+    session.turns.push(savedTurn(prompt, answer, { requestId: turnId, timestamp: session.timestamp }));
     session.outcome = 'AGENT_HOST_TURN_OUTCOME_COMPLETED';
     session.turnId = turnId;
     return turnId;
@@ -248,7 +254,7 @@ async function fixture({ desktop = false, accept = true, settings = {} } = {}) {
   const launch = async (instruction, extra = {}) => call('/tasks', { requestKey: key(), projectId: 'workspace', engineId: 'grok', instruction, ...extra });
   const facts = async id => (await call(`/tasks/${id}`)).body;
   const terminal = id => wait(async () => { const value = await facts(id); return ['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(value.state) ? value : null; });
-  return { call, launch, facts, terminal, clientInstanceId, calls, sessions, foreign, workspace, append, create,
+  return { call, launch, facts, terminal, clientInstanceId, calls, sessions, foreign, workspace, append, savedTurn, create,
     incompatible: () => { incompatible = true; },
     close: async () => {
       if (child.exitCode === null && child.signalCode === null) {
@@ -668,13 +674,36 @@ test('Grok groups collect multiple selections and free text, then reply once wit
     const next = (await a.list()).filter(x => x.state === 'PENDING');
     assert.equal(next.length, 1);
     assert.equal(next[0].title, '理由');
+    // A saved interactive turn can have a new request_id but retain the
+    // acknowledged run_id. Neighbouring turns must never supply the reply.
+    a.session.turns = [
+      f.savedTurn('previous', 'old answer'),
+      f.savedTurn(a.session.title, 'group answer', { runId: a.session.turnId }),
+      f.savedTurn('unrelated', 'other answer', { runId: randomUUID() }),
+    ];
     assert.equal((await send(next[0], '试一下')).status, 200);
     assert.deepEqual(a.sent().map(c => c.body.interactionResponse), [{ id: 9,
       askQuestionInteractionResponse: { result: { success: { answers: [
         { questionId: 'plan', selectedOptionIds: ['plan-0', 'plan-2'] },
         { questionId: 'why', freeformText: '试一下' },
       ] } } } }]);
-    await f.terminal(a.taskId);
+    assert.equal((await f.terminal(a.taskId)).state, 'SUCCEEDED');
+    const messages = (await f.call('/tasks/' + a.taskId + '/messages')).body.items;
+    assert.deepEqual(messages.filter(m => m.role === 'assistant').map(m => m.text), ['group answer']);
+    assert.equal(sendCalls(f).length, 1);
+  } finally { await f.close(); }
+});
+
+test('Grok rejects a matching request ID belonging to a different run', async () => {
+  const f = await fixture();
+  try {
+    const a = await approvalFixture(f, ' question');
+    a.session.turns = [f.savedTurn('unrelated', 'other answer', { requestId: a.session.turnId, runId: randomUUID() })];
+    a.session.resolveApproval();
+    assert.equal((await f.terminal(a.taskId)).state, 'FAILED');
+    const messages = (await f.call('/tasks/' + a.taskId + '/messages')).body.items;
+    assert.deepEqual(messages.filter(m => m.role === 'assistant').map(m => m.status), ['FAILED']);
+    assert.match(messages.at(-1).text, /未返回正文/);
   } finally { await f.close(); }
 });
 
