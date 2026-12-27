@@ -9,6 +9,7 @@
 // Sessions we spawn write CLI-marked transcripts. Their desktop registration
 // (or the spawning worker's ledger) identifies them as Claude Desktop sessions.
 import { hookIntent, sessionHookCommand, settingsHaveOwnHook } from '../hook-command.mjs';
+import { desktopApproval } from './approval.mjs';
 import { homedir } from 'node:os';
 import { existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
@@ -103,6 +104,7 @@ const sessions = ({ id, limit, before, mine } = {}) => {
     if (!rows.has(sid) || (rows.get(sid).rawAt ?? 0) < at) {
       rows.set(sid, {
         id: sid,
+        ...(id && m.turnOpenAt ? { desktopTurnOpen: true } : {}),
         title: String(m.title ?? '').slice(0, 512),
         cwd: String(m.cwd ?? m.originCwd ?? ''),
         at: at ? new Date(at).toISOString() : '',
@@ -401,6 +403,7 @@ export default {
     },
   },
   store: {
+    desktopApproval: (id, row) => desktopApproval(id, row, desktopRegistrations),
     sessions,
     transcript,
     sessionFile: transcriptFile,
