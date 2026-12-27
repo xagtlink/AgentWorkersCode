@@ -76,7 +76,28 @@ function interactionEvent(event) {
     return;
   }
   const operation = request.execApproval?.operation;
-  if (operation?.type !== 'AGENT_HOST_APPROVAL_OPERATION_TYPE_SHELL') return;
+  if (!request.execApproval) return;
+  if (operation?.type !== 'AGENT_HOST_APPROVAL_OPERATION_TYPE_SHELL') {
+    seen.add(id);
+    pending.add(id);
+    const kind = ['delete', 'read', 'write', 'mcp'].find(key =>
+      operation?.type === 'AGENT_HOST_APPROVAL_OPERATION_TYPE_' + key.toUpperCase());
+    const details = operation?.[kind];
+    const path = details?.path;
+    const label = ({ delete: '删除文件', read: '读取文件', write: '写入文件', mcp: '调用 MCP 工具' })[kind] ?? '操作';
+    // Only single, unambiguous file targets can be approved without a
+    // desktop preview. Writes need the original diff, MCP needs its arguments.
+    const safePath = typeof path === 'string' && path.startsWith('/') && path.trim() === path &&
+      !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(path) && path.length <= 460;
+    if ((kind === 'delete' || kind === 'read') && safePath && !details.blockReason &&
+        Object.keys(details).every(key => key === 'path')) {
+      emit({ type: 'approval', id, complete: true, title: label + '\n' + path });
+    } else {
+      emit({ type: 'desktop_approval', id,
+        title: '请在 Grok Build 确认' + label + (safePath ? '\n' + path : '') });
+    }
+    return;
+  }
   const shell = operation.shell;
   if (typeof shell?.command !== 'string' || !shell.command.trim()) return;
   seen.add(id);

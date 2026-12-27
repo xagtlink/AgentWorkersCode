@@ -158,7 +158,10 @@ async function fixture({ desktop = false, accept = true } = {}) {
           const { turnId } = body;
           const shell = { command: session.title.endsWith('long') ? 'x'.repeat(513) : 'printf hello',
             workingDirectory: session.cwd, isSandboxEnabled: false };
-          const operation = { type: 'AGENT_HOST_APPROVAL_OPERATION_TYPE_SHELL', shell };
+          const operation = session.title.includes('delete')
+            ? { type: 'AGENT_HOST_APPROVAL_OPERATION_TYPE_DELETE',
+                delete: { path: session.title.includes('unsafe') ? '/a\nb' : '/test/example.txt' } }
+            : { type: 'AGENT_HOST_APPROVAL_OPERATION_TYPE_SHELL', shell };
           const request = { turnId, interactionId: turnId + ':host:1', execApproval: { operation } };
           if (session.title.includes('question')) {
             delete request.execApproval;
@@ -542,7 +545,8 @@ async function approvalFixture(f, suffix = '') {
   const facts = await f.facts(taskId);
   const session = f.sessions.get(facts.nativeSessionId);
   assert.equal((await list()).length, 1);
-  if (!suffix.includes('question')) assert.equal(card.method, 'item/requestApproval');
+  if (suffix.includes('unsafe')) assert.equal(card.method, 'grok/desktop');
+  else if (!suffix.includes('question')) assert.equal(card.method, 'item/requestApproval');
   for (const [name, value] of Object.entries(pins(facts))) assert.equal(card[name], value);
   const respond = (decision, requestKey = key()) => f.call(path + '/' + card.inputRequestId + '/responses',
     { requestKey, response: { decision } });
@@ -651,5 +655,28 @@ test('Grok groups collect multiple selections and free text, then reply once wit
         { questionId: 'why', freeformText: '试一下' },
       ] } } } }]);
     await f.terminal(a.taskId);
+  } finally { await f.close(); }
+});
+
+test('Grok file decisions and desktop-only notices follow the original interaction', async () => {
+  const f = await fixture();
+  try {
+    const a = await approvalFixture(f, ' delete');
+    assert.equal(a.card.title, '删除文件\n/test/example.txt');
+    assert.deepEqual(a.card.options, ['允许', '拒绝']);
+    assert.equal((await a.respond('允许')).status, 200);
+    assert.equal(a.sent()[0].body.execApproval.approved, true);
+    await f.terminal(a.taskId);
+    for (const suffix of [' delete', ' unsafe delete']) {
+      const b = await approvalFixture(f, suffix);
+      if (suffix.includes('unsafe')) {
+        assert.equal(b.card.options, undefined);
+        assert.equal((await b.respond('允许')).status, 400);
+      }
+      b.session.resolveApproval();
+      await wait(async () => (await b.list())[0].state === 'EXPIRED');
+      assert.equal((await b.respond('允许')).status, 409);
+      assert.equal(b.sent().length, 0);
+    }
   } finally { await f.close(); }
 });
