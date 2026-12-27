@@ -1,11 +1,55 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { appendReviewChanges, reviewPathLabel } from './turn-review.mjs';
 
 export const desktopProjection = 'codex-desktop-timeline/1';
 const maxRollout = 96 * 1024 * 1024;
+const maxScan = 512 * 1024 * 1024;
+
+// Keep row ordinals stable across appends and image re-reads. Split the
+// snapshot on byte boundaries, decoding UTF-8 only after a complete line.
+function* records(file, stamp) {
+  const fd = openSync(file, 'r');
+  try {
+    const actual = fstatSync(fd, { bigint: true });
+    if (!actual.isFile() || actual.ino !== stamp.ino || actual.dev !== stamp.dev ||
+        actual.size < stamp.size) throw new Error('DESKTOP_TIMELINE_CHANGED');
+    let remaining = Number(stamp.size);
+    let fragments = [], length = 0;
+    while (remaining > 0) {
+      const chunk = Buffer.allocUnsafe(Math.min(remaining, 1024 * 1024));
+      const n = readSync(fd, chunk, 0, chunk.length, null);
+      if (!n) throw new Error('DESKTOP_TIMELINE_CHANGED');
+      remaining -= n;
+      let start = 0;
+      while (start < n) {
+        const newline = chunk.subarray(0, n).indexOf(10, start);
+        const end = newline < 0 ? n : newline;
+        length += end - start;
+        if (length > maxRollout) throw new Error('DESKTOP_TIMELINE_TOO_LARGE');
+        const part = chunk.subarray(start, end);
+        if (newline < 0) {
+          fragments.push(part);
+          break;
+        }
+        if (fragments.length) {
+          fragments.push(part);
+          yield Buffer.concat(fragments, length).toString('utf8');
+          fragments = [];
+        } else if (length) {
+          yield part.toString('utf8');
+        }
+        length = 0;
+        start = end + 1;
+      }
+    }
+    if (length) yield Buffer.concat(fragments, length).toString('utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
 const maxImage = 4 * 1024 * 1024;
 const maxCachedImages = 8 * 1024 * 1024;
 const imageChunkBytes = 96 * 1024;
@@ -131,7 +175,8 @@ export function projectDesktopTranscript(raw, cwd, requestedImage) {
       images.set(ref, null);
     }
   }
-  for (const line of raw.split('\n')) {
+  let retained = 0;
+  for (const line of typeof raw === 'string' ? raw.split('\n') : raw) {
     if (!line) continue;
     // Only the last record can disprove the recent-write hint. A new
     // turn, partial write or unrecognized event restores the fallback.
@@ -140,6 +185,13 @@ export function projectDesktopTranscript(raw, cwd, requestedImage) {
     try { row = JSON.parse(line); } catch { continue; }
     const p = row?.payload;
     if (!p) continue;
+    // Bound the retained projection even when the source is mostly text.
+    if (row.type === 'event_msg' || (row.type === 'response_item' && p.type === 'message')) {
+      if (row.type === 'event_msg' && (p.type === 'patch_apply_end' || p.item?.type === 'FileChange')) {
+        retained += Buffer.byteLength(line);
+      }
+      if (rows.length >= 250000 || retained > maxRollout) throw new Error('DESKTOP_TIMELINE_TOO_LARGE');
+    }
     if ((row.type === 'turn_context' || row.type === 'event_msg' && p.type === 'task_started')
         && typeof p.turn_id === 'string' && boundedID.test(p.turn_id) && p.turn_id !== turn) {
       turn = p.turn_id;
@@ -180,6 +232,8 @@ export function projectDesktopTranscript(raw, cwd, requestedImage) {
       }
       if (clean || userImages.length) {
         if (turn && p.role === 'user' && typeof row.timestamp === 'string') turnStartedAt = row.timestamp;
+        retained += Buffer.byteLength(text);
+        if (retained > maxRollout) throw new Error('DESKTOP_TIMELINE_TOO_LARGE');
         rows.push({ role: p.role, text,
           ...(userImages.length ? { userImages } : {}),
           ...(p.role === 'assistant' && turnStartedAt ? { turnStartedAt } : {}),
@@ -259,15 +313,21 @@ export function projectDesktopTranscript(raw, cwd, requestedImage) {
 
 export function readDesktopTranscript(file, cwd, requestedImage) {
   const stamp = statSync(file, { bigint: true });
-  if (stamp.size > BigInt(maxRollout)) throw new Error('DESKTOP_TIMELINE_TOO_LARGE');
+  const compressed = file.endsWith('.zst');
+  if (stamp.size > BigInt(compressed ? maxRollout : maxScan)) throw new Error('DESKTOP_TIMELINE_TOO_LARGE');
   const key = JSON.stringify([file, cwd]);
   const fingerprint = [stamp.ino, stamp.size, stamp.mtimeNs, stamp.ctimeNs].join(':');
   const existing = cache.get(key);
   if (existing?.fingerprint === fingerprint && existing.value.images.get(requestedImage) !== null) return existing.value;
-  const raw = readFileSync(file);
-  if (raw.length > maxRollout) throw new Error('DESKTOP_TIMELINE_TOO_LARGE');
-  const data = file.endsWith('.zst') ? zstdDecompressSync(raw, { maxOutputLength: maxRollout }) : raw;
-  const value = projectDesktopTranscript(data.toString('utf8'), cwd, requestedImage);
+  let source;
+  if (compressed) {
+    const raw = readFileSync(file);
+    if (raw.length > maxRollout) throw new Error('DESKTOP_TIMELINE_TOO_LARGE');
+    source = zstdDecompressSync(raw, { maxOutputLength: maxRollout }).toString('utf8');
+  } else {
+    source = records(file, stamp);
+  }
+  const value = projectDesktopTranscript(source, cwd, requestedImage);
   cache.delete(key);
   cache.set(key, { fingerprint, value });
   if (cache.size > 4) cache.delete(cache.keys().next().value);

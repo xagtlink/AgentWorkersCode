@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -60,4 +60,26 @@ test('Codex input image wrappers stay out of user text without changing image re
   assert.equal(timeline.rows[1].text, '');
   assert.equal(timeline.rows[1].userImages.length, 1);
   assert.match(timeline.rows[2].text, /<image name=/);
+});
+
+test('large JSONL preserves early and late image references across chunk boundaries and appends', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-stream-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const file = join(dir, 'session.jsonl');
+  const message = text => JSON.stringify({type:'response_item', payload:{type:'message', role:'user',
+    content:[{type:'input_text', text}, {type:'input_image', image_url:uri(header)}]}});
+  const first = message('initial');
+  writeFileSync(file, first + '\n');
+  const ref = readDesktopTranscript(file, dir).rows[0].userImages[0];
+  const unit = 1024 * 1024;
+  const padding = Buffer.from('{"ignored":"' + 'x'.repeat(unit - 15) + '"}\n');
+  for (let i = 0; i < 100; i++) appendFileSync(file, padding);
+  const end = message('照片');
+  const prefix = unit - 1 - Buffer.byteLength(first + '\n') - end.indexOf('照');
+  appendFileSync(file, ' '.repeat(prefix) + end);
+  const value = readDesktopTranscript(file, dir);
+  assert.deepEqual(value.rows.map(r => r.text), ['initial', '照片']);
+  assert.equal(value.rows[0].userImages[0], ref);
+  assert.notEqual(value.rows[1].userImages[0], ref);
+  for (const row of value.rows) assert.equal(desktopImage(value, row.userImages[0], 0).data, header.toString('base64'));
 });
