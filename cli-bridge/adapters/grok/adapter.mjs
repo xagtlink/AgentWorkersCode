@@ -68,7 +68,8 @@ async function sessions({ id, limit, before, acceptCwd } = {}) {
       if (row.status === 'AGENT_HOST_SESSION_STATUS_AWAITING_INPUT') waiting.add(row.sessionId);
       const at = row.updatedAt || row.createdAt || '';
       return { id: row.sessionId, title: row.title || '', cwd: row.workspace?.workspacePaths?.[0] || '', at,
-        rawAt: Date.parse(at) || 0, ...(id ? { queueRevision: row.queueRevision } : {}),
+        rawAt: Date.parse(at) || 0, ...(id ? { queueRevision: row.queueRevision,
+          desktopWaiting: waiting.has(id), desktopTurn: row.runningTurnId } : {}),
         ...(row.status === 'AGENT_HOST_SESSION_STATUS_RUNNING' ? { runState: 'RUNNING' } : {}),
         ...(row.requestedModel?.modelId && row.requestedModel.modelId !== 'default' ? { actualModel: row.requestedModel.modelId } : {}) };
     }).filter(row => workspacePresent(row.cwd) && (!acceptCwd || acceptCwd(row.cwd)) && !row.title.startsWith(mark));
@@ -83,6 +84,29 @@ async function sessions({ id, limit, before, acceptCwd } = {}) {
     catch { /* A session may be removed between listing and attaching. */ }
   }
   return page.filter(row => !row.title.startsWith(mark));
+}
+
+// An external desktop turn has no task-owned response channel. The session
+// status establishes the wait, and a matching live snapshot may describe it.
+export function pendingDesktopTool(state, turn) {
+  if (!turn || state?.lastRun?.runId !== turn || !Array.isArray(state.pendingToolCalls)) return;
+  const calls = [];
+  for (const value of state.pendingToolCalls) {
+    let message;
+    try { message = JSON.parse(value); } catch { return; }
+    if (!Array.isArray(message?.content)) return;
+    calls.push(...message.content.filter(c => c?.type === 'tool-call'));
+  }
+  if (calls.length !== 1) return;
+  const { toolName, args } = calls[0];
+  const line = s => typeof s === 'string' && s.trim() && s.length <= 400 &&
+    !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(s) ? s : undefined;
+  if (toolName === 'AskQuestion') return { kind: 'question', detail: line(args?.questions?.[0]?.prompt) };
+  if (toolName === 'WebSearch' || toolName === 'WebFetch') return { automatic: true };
+  if (toolName === 'Shell') return { kind: 'approval', detail: line(args?.command) };
+  if (['Delete', 'Read', 'Write'].includes(toolName) && line(args?.path)) {
+    return { kind: 'approval', detail: toolName + ' · ' + args.path };
+  }
 }
 
 async function respond(sessionId, interactionId, answer) {
@@ -155,7 +179,7 @@ export default {
       if (row.type === 'interaction_closed') ctx.closeNativeInput(task, row.id);
       if (row.type === 'question') askQuestions(task, ctx, row);
       if (row.type === 'desktop_approval') {
-        ctx.nativeInput(task, row.id, { method: 'grok/desktop', title: row.title }, () => null);
+        ctx.nativeInput(task, row.id, { method: 'grok/desktop', interactionKind: row.kind, title: row.title }, () => null);
       }
       if (row.type === 'approval') {
         const sessionId = task.nativeSessionId;
@@ -180,6 +204,18 @@ export default {
   },
   store: {
     sessions, transcript,
+    async desktopApproval(id, row) {
+      if (row?.id !== id || !validId(id) || !row.desktopWaiting) return;
+      let hint;
+      if (row.desktopTurn) {
+        const state = await snapshot(id, AbortSignal.timeout(1200)).catch(() => null);
+        hint = pendingDesktopTool(state, row.desktopTurn);
+      }
+      if (hint?.automatic) return;
+      const fresh = (await nativeRows()).find(r => r.sessionId === id && !r.isArchived);
+      if (fresh?.status !== 'AGENT_HOST_SESSION_STATUS_AWAITING_INPUT' || fresh.runningTurnId !== row.desktopTurn) return;
+      return hint ?? { kind: 'confirmation' };
+    },
     row: async id => available() ? (await sessions({ id, limit: 1 }))[0] : undefined,
     generationModel: id => {
       const model = listCache.get(id)?.requestedModel?.modelId;

@@ -1,3 +1,4 @@
+import { desktopWait } from '../prompts.mjs';
 import { once } from 'node:events';
 import { realpathSync } from 'node:fs';
 import { WebSocket } from 'ws';
@@ -34,7 +35,7 @@ export async function connectShared(threadId, { observeOnly = false } = {}) {
     let timer;
     try {
       return await new Promise((resolve, reject) => {
-        timer = setTimeout(() => reject(fail('COMPACTION_UNAVAILABLE')), 15000);
+        timer = setTimeout(() => reject(fail('COMPACTION_UNAVAILABLE')), observeOnly ? 1500 : 15000);
         pending.set(id, { resolve, reject });
         socket.send(JSON.stringify({ id, method, params }));
       });
@@ -76,8 +77,7 @@ export async function desktopApproval(threadId) {
   const client = await connectShared(threadId, { observeOnly: true });
   try {
     const { thread } = await client.call('thread/read', { threadId, includeTurns: false });
-    if (thread?.id === threadId && thread.status?.type === 'active' &&
-        thread.status.activeFlags?.includes('waitingOnApproval')) return 'Codex';
+    return desktopWait(thread, threadId);
   } finally { client.close(); }
 }
 

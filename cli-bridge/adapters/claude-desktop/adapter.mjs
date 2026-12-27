@@ -104,7 +104,7 @@ const sessions = ({ id, limit, before, mine } = {}) => {
     if (!rows.has(sid) || (rows.get(sid).rawAt ?? 0) < at) {
       rows.set(sid, {
         id: sid,
-        ...(id && m.turnOpenAt ? { desktopTurnOpen: true } : {}),
+        ...(id && m.turnOpenAt ? { desktopTurnOpen: m.turnOpenAt, desktopSession: m.sessionId } : {}),
         title: String(m.title ?? '').slice(0, 512),
         cwd: String(m.cwd ?? m.originCwd ?? ''),
         at: at ? new Date(at).toISOString() : '',
@@ -403,7 +403,7 @@ export default {
     },
   },
   store: {
-    desktopApproval: (id, row) => desktopApproval(id, row, desktopRegistrations),
+    desktopApproval,
     sessions,
     transcript,
     sessionFile: transcriptFile,

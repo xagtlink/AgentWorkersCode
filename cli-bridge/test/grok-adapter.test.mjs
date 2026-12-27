@@ -168,6 +168,8 @@ async function fixture({ desktop = false, accept = true } = {}) {
             const questions = [{ id: 'plan', prompt: '请选择方案',
               options: ['一', '二', '三'].map((n, i) => ({ id: 'plan-' + i, label: '方案' + n })) }];
             request.interactionQuery = { askQuestionInteractionQuery: { args: { questions } } };
+            if (session.title.includes('admin')) request.interactionQuery.askQuestionInteractionQuery.adminSettingApproval = {};
+            if (session.title.includes('partial')) delete questions[0].id;
             if (session.title.endsWith('group')) {
               request.interactionQuery.id = 9;
               questions[0].allowMultiple = true;
@@ -677,6 +679,21 @@ test('Grok file decisions and desktop-only notices follow the original interacti
       await wait(async () => (await b.list())[0].state === 'EXPIRED');
       assert.equal((await b.respond('允许')).status, 409);
       assert.equal(b.sent().length, 0);
+    }
+  } finally { await f.close(); }
+});
+
+test('Grok admin and incomplete questions provide a single non-answerable notice until resolved', async () => {
+  const f = await fixture();
+  try {
+    for (const [suffix, kind] of [['admin', 'approval'], ['partial', 'question']]) {
+      const a = await approvalFixture(f, ' question ' + suffix);
+      assert.equal(a.card.method, 'grok/desktop');
+      assert.equal(a.card.interactionKind, kind);
+      assert.equal((await a.respond('允许')).status, 400);
+      a.session.resolveApproval();
+      await wait(async () => (await a.list())[0].state === 'EXPIRED');
+      assert.equal(a.sent().length, 0);
     }
   } finally { await f.close(); }
 });
