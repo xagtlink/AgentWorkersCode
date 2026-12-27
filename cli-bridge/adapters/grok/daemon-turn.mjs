@@ -40,8 +40,8 @@ const emit = row => console.log(JSON.stringify(row));
 let sessionId, turnId, stopped = false;
 const controller = new AbortController();
 const pending = new Set(), seen = new Set();
-// Only the authenticated desktop can service a web interaction. Give it a
-// chance to respond without letting repeated heartbeats extend the deadline.
+// Legacy detached questions cannot display approvals. Bound only that wait.
+// A task-owned web approval follows the same lifecycle as other interactions.
 const webRequests = new Map();
 function closeWeb(id) {
   if (!webRequests.has(id)) return;
@@ -93,9 +93,26 @@ function interactionEvent(event) {
     emit({ type: 'question', id, queryId: query.id ?? 0, questions: ask.args.questions, title: ask.args.title });
     return;
   }
+  const search = query?.webSearchRequestQuery;
+  const fetch = query?.webFetchRequestQuery;
+  if (search || fetch) {
+    const target = search ? search.args?.searchTerm : fetch.args?.url;
+    const title = (search ? '搜索网页' : '读取网页') + '\n' + target;
+    const safe = typeof target === 'string' && target.trim() === target && !!target &&
+      title.length <= 512 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(target) &&
+      (!fetch || /^https?:\/\/[^/\s@]+(?:[/?#]|$)/iu.test(target));
+    seen.add(id);
+    pending.add(id);
+    if (!safe || (search && fetch) || !Number.isSafeInteger(query.id ?? 0) || query.adminSettingApproval) {
+      emit({ type: 'desktop_approval', id, kind: 'approval', title: '请在 Grok Build 核对网页请求' });
+    } else {
+      emit({ type: 'web_approval', id, queryId: query.id ?? 0, title, operation: search ? 'search' : 'fetch' });
+    }
+    return;
+  }
   const operation = request.execApproval?.operation;
   if (!request.execApproval) {
-    if (!query || query.webSearchRequestQuery || query.webFetchRequestQuery || !Object.keys(query).some(k => k !== 'id')) return;
+    if (!query || !Object.keys(query).some(k => k !== 'id')) return;
     const kind = ask?.adminSettingApproval ? 'approval' : ask ? 'question' : 'confirmation';
     seen.add(id);
     pending.add(id);
@@ -226,7 +243,7 @@ try {
       const resolved = event.interactionResolved;
       if (resolved?.turnId === turnId) closeWeb(resolved.interactionId);
       if (event.turnInteractionsSuperseded?.turnId === turnId || event.turnSettled?.turnId === turnId) clearWeb();
-      if (waiting?.turnId === turnId && !stopped &&
+      if (input.sideQuestion && waiting?.turnId === turnId && !stopped &&
           (query?.webSearchRequestQuery || query?.webFetchRequestQuery)) {
         const id = waiting.interactionId;
         if (!webRequests.has(id)) {

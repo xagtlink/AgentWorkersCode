@@ -5,11 +5,13 @@
 import { createInterface } from 'node:readline';
 
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+let completePermission;
 let authenticated = false;
 
 createInterface({ input: process.stdin }).on('line', (line) => {
   let msg; try { msg = JSON.parse(line); } catch { return; }
   if (msg.id === undefined) return;
+  if (msg.id === 'permission' && completePermission) return completePermission(msg.result.outcome);
   const reply = (result) => send({ jsonrpc: '2.0', id: msg.id, result });
   const fail = (code, message) => send({ jsonrpc: '2.0', id: msg.id, error: { code, message } });
   if (msg.method === 'initialize') {
@@ -25,6 +27,20 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     reply({ sessionId: msg.params?.sessionId });
   } else if (msg.method === 'session/prompt') {
     const sid = msg.params?.sessionId;
+    if (process.env.FIXTURE_DEVIN_PERMISSION) {
+      completePermission = result => {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: result.optionId ?? result.outcome } } } });
+        reply({ stopReason: 'end_turn' });
+      };
+      return send({ jsonrpc: '2.0', method: 'session/request_permission', id: 'permission', params: {
+        sessionId: process.env.FIXTURE_DEVIN_PERMISSION === 'wrong' ? 'other' : sid,
+        toolCall: { title: 'Read example' }, options: [
+          { kind: 'allow_always', optionId: 'forever' }, { kind: 'allow_once', optionId: 'once' },
+          { kind: 'reject_once', optionId: 'deny' },
+        ],
+      } });
+    }
     for (const text of ['DEVIN-', 'FIXTURE-OK']) {
       send({ jsonrpc: '2.0', method: 'session/update', params: {
         sessionId: sid,
