@@ -4557,7 +4557,19 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       if (!sessionDirectoryAllowed(cwd, hostSession)) fail('SESSION_NOT_FOUND', 404);
       rememberMentionRoot(id, cwd);
     }
+    // A readable archive need not have a working directory any more. Explain
+    // a failed host continuation without exposing its path or inventing a cwd.
+    let unavailable;
+    if (projectId === null && engine === 'codex' && file && before === undefined) {
+      const original = sessionCwd(file, await sessionHead(file));
+      if (original && isAbsolute(original)) {
+        try {
+          if (!statSync(original).isDirectory()) unavailable = 'WORKSPACE_UNAVAILABLE';
+        } catch { unavailable = 'WORKSPACE_UNAVAILABLE'; }
+      }
+    }
     const envelope = { schemaVersion: 'worker-vendor-transcript/1', sessionId: id, engine,
+      ...(unavailable ? { continuationUnavailable: unavailable } : {}),
       ...(projectId !== null ? { projectId, ...(compactionBinary || grokCompaction ? { contextCompaction: true } : {}) } : {}),
       ...(mobileDesktop ? { projection: desktopProjection } : {}) };
     if (query.has('extensionsOnly')) {
@@ -4578,7 +4590,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     };
     let mobile;
     if (mobileDesktop) {
-      try { mobile = readMobile(); }
+      try { mobile = await readMobile(); }
       catch (err) {
         if (err.message === 'DESKTOP_TIMELINE_TOO_LARGE' || err.code === 'ERR_BUFFER_TOO_LARGE') fail('DESKTOP_TIMELINE_TOO_LARGE', 422);
         fail('LOCAL_SOURCE_UNAVAILABLE', 503);
@@ -4655,7 +4667,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
             if (now.mtimeMs !== stamp?.mtimeMs || now.size !== stamp?.size) {
               stamp = now;
               if (mobileDesktop) {
-                mobile = readMobile();
+                mobile = await readMobile();
                 messages = mobile.rows;
               } else {
                 const fresh = transcriptMessages(file, undefined, rich, true);

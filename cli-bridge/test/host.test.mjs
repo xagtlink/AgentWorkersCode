@@ -579,6 +579,16 @@ for (const mode of process.platform === 'win32' ? ['phone default', 'managed pro
           JSON.stringify({type: 'session_meta', payload: {cwd}}) + '\n');
         const path = '/local/v1/history/sessions/' + id + '?engine=codex&projectId=workspace&limit=1';
         assert.equal((await h.call(path + '&hostSession=1')).status, status);
+        if (cwd === join(h.home, 'missing')) {
+          const archive = '/local/v1/history/sessions/' + id + '?engine=codex';
+          const offline = await h.call(archive);
+          assert.equal(offline.status, 200);
+          assert.equal(offline.body.continuationUnavailable, 'WORKSPACE_UNAVAILABLE');
+          assert.equal(offline.text.includes(cwd), false);
+          mkdirSync(cwd);
+          assert.equal((await h.call(archive)).body.continuationUnavailable, undefined);
+          assert.equal((await h.call(path + '&hostSession=1')).status, 200);
+        }
         if (cwd === h.home) {
           const cwdLog = join(h.state, 'resumed-location');
           h.setConf({cwdLog, codex: true});
