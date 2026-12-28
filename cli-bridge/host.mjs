@@ -1319,7 +1319,16 @@ const filesMcpSupported = ['codex', 'claude', 'codex-desktop', 'claude-desktop']
 // must come from the native record, never a phone path or the bridge default.
 function sessionDirectoryAllowed(cwd, hostSession) {
   if (!hostSession) return inRegisteredProject(cwd);
-  try { return !!cwd && isAbsolute(cwd) && statSync(cwd).isDirectory(); }
+  try {
+    if (!cwd || !isAbsolute(cwd) || !statSync(cwd).isDirectory()) return false;
+    if (!isolatedPhoneWorkspace || inRegisteredProject(cwd)) return true;
+    // A host continuation can leave the default project, but cannot enter
+    // another phone's reserved Sessions tree, including through a junction.
+    const parent = join(homedir(), 'XAGT');
+    if (!existsSync(parent)) return true;
+    const [root] = relative(realpathSync(parent), realpathSync(cwd)).split(sep);
+    return !/^Sessions-[0-9a-f]{20}$/i.test(root);
+  }
   catch { return false; }
 }
 
