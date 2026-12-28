@@ -30,19 +30,19 @@ test('batch previews are bound to inline outputs, with unavailable slots left in
   assert.ok(timeline.rows.every(row => row.turnId === 'turn'));
 });
 
-test('a valid image past the session cache budget is still readable on demand', t => {
+test('a valid image past the session cache budget is still readable on demand', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'desktop-images-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const file = join(dir, 'session.jsonl');
   const images = [1, 2, 3].map(n => Buffer.concat([header, Buffer.alloc(3 * 1024 * 1024, n)]));
   writeFileSync(file, encode([call('a'), view('1'), view('2'), view('3'), output('a', images.map(uri))]));
-  const timeline = readDesktopTranscript(file, dir);
+  const timeline = await readDesktopTranscript(file, dir);
   const ref = timeline.rows[2].imageRef;
   assert.match(ref, /^[0-9a-f]{64}$/);
-  const read = readDesktopTranscript(file, dir, ref);
+  const read = await readDesktopTranscript(file, dir, ref);
   const first = desktopImage(read, ref, 0);
   assert.equal(first.sha256, createHash('sha256').update(images[2]).digest('hex'));
-  assert.equal(desktopImage(readDesktopTranscript(file, dir, ref), ref, 1).index, 1);
+  assert.equal(desktopImage(await readDesktopTranscript(file, dir, ref), ref, 1).index, 1);
 });
 
 test('Codex input image wrappers stay out of user text without changing image references', () => {
@@ -60,4 +60,28 @@ test('Codex input image wrappers stay out of user text without changing image re
   assert.equal(timeline.rows[1].text, '');
   assert.equal(timeline.rows[1].userImages.length, 1);
   assert.match(timeline.rows[2].text, /<image name=/);
+});
+
+test('stream large desktop archives without losing event ordinals or splitting UTF-8', async t => {
+  const { appendFileSync } = await import('node:fs');
+  const { zstdCompressSync } = await import('node:zlib');
+  const dir = mkdtempSync(join(tmpdir(), 'desktop-stream-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'session.jsonl');
+  const message = text => ({type:'response_item', payload:{type:'message', role:'assistant', content:[{text}]}});
+  const first = JSON.stringify(message('界'));
+  writeFileSync(file, ' '.repeat(256 * 1024 - first.indexOf('界') - 1) + first + '\n');
+  const noise = JSON.stringify({type:'ignored', payload:{text:'a'.repeat(1024 * 1024)}}) + '\n';
+  for (let i = 0; i < 97; i++) appendFileSync(file, noise);
+  const end = encode([message('last'), {type:'turn_context', payload:{turn_id:'t'}},
+    {type:'event_msg', payload:{type:'task_complete', turn_id:'t'}}]);
+  appendFileSync(file, end);
+  const [a,b] = await Promise.all([readDesktopTranscript(file,dir), readDesktopTranscript(file,dir)]);
+  assert.equal(a,b);
+  assert.deepEqual(a.rows.map(row => row.text), ['界','last']);
+  assert.equal(a.turnFinished,true);
+  appendFileSync(file, '\n' + JSON.stringify(message('new')));
+  assert.equal((await readDesktopTranscript(file,dir)).rows.length,3);
+  writeFileSync(file + '.zst',zstdCompressSync(Buffer.from(first + '\n' + noise + end)));
+  assert.deepEqual(await readDesktopTranscript(file + '.zst',dir),a);
 });

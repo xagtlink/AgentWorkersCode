@@ -1,11 +1,17 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { createReadStream, statSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
-import { zstdDecompressSync } from 'node:zlib';
+import { createZstdDecompress } from 'node:zlib';
+import { pipeline } from 'node:stream/promises';
 import { appendReviewChanges, reviewPathLabel } from './turn-review.mjs';
 
 export const desktopProjection = 'codex-desktop-timeline/1';
-const maxRollout = 96 * 1024 * 1024;
+// Bound individual records and retained output separately from discarded tool
+// traffic. Never restart ordinals midway through a session.
+const maxRecord = 96 * 1024 * 1024;
+const maxScan = 1024 * 1024 * 1024;
+const pendingReads = new Map();
+function tooLarge() { throw new Error('DESKTOP_TIMELINE_TOO_LARGE'); }
 const maxImage = 4 * 1024 * 1024;
 const maxCachedImages = 8 * 1024 * 1024;
 const imageChunkBytes = 96 * 1024;
@@ -110,6 +116,14 @@ function editPreview(changes, cwd, displayPath) {
 }
 
 export function projectDesktopTranscript(raw, cwd, requestedImage) {
+  const projection = desktopEvents(cwd, requestedImage);
+  projection.next();
+  for (const line of raw.split('\n')) projection.next(line);
+  return projection.next().value;
+}
+
+// One projection per file, including across stream and compression boundaries.
+function* desktopEvents(cwd, requestedImage) {
   // The selected session's native events already contain the patches. The
   // recorded path is a label, including for files in another workspace.
   const displayPath = file => {
@@ -131,7 +145,14 @@ export function projectDesktopTranscript(raw, cwd, requestedImage) {
       images.set(ref, null);
     }
   }
-  for (const line of raw.split('\n')) {
+  let retained = 0, counted = 0;
+  while (true) {
+    while (counted < rows.length) {
+      retained += 256 + Buffer.byteLength(JSON.stringify(rows[counted++]));
+      if (retained > maxRecord) tooLarge();
+    }
+    const line = yield;
+    if (line === undefined) break;
     if (!line) continue;
     // Only the last record can disprove the recent-write hint. A new
     // turn, partial write or unrecognized event restores the fallback.
@@ -257,21 +278,59 @@ export function projectDesktopTranscript(raw, cwd, requestedImage) {
   return { rows, reviews, images, turnFinished };
 }
 
-export function readDesktopTranscript(file, cwd, requestedImage) {
+async function scanTranscript(file, size, cwd, requestedImage) {
+  const projection = desktopEvents(cwd, requestedImage);
+  projection.next();
+  const input = createReadStream(file, { end: Math.max(0, size - 1), highWaterMark: 256 * 1024 });
+  const transforms = file.endsWith('.zst') ? [createZstdDecompress()] : [];
+  await pipeline(input, ...transforms, async chunks => {
+    let scanned = 0, length = 0;
+    const parts = [];
+    function push(part) {
+      if (!part.length) return;
+      length += part.length;
+      if (length > maxRecord) tooLarge();
+      parts.push(part);
+    }
+    function emit() {
+      if (length) projection.next((parts.length === 1 ? parts[0] : Buffer.concat(parts, length)).toString('utf8'));
+      parts.length = length = 0;
+    }
+    for await (const chunk of chunks) {
+      scanned += chunk.length;
+      if (scanned > maxScan) tooLarge();
+      let start = 0;
+      for (let end; (end = chunk.indexOf(10, start)) !== -1; start = end + 1) {
+        push(chunk.subarray(start, end));
+        emit();
+      }
+      push(chunk.subarray(start));
+    }
+    emit();
+  });
+  return projection.next().value;
+}
+
+export async function readDesktopTranscript(file, cwd, requestedImage) {
   const stamp = statSync(file, { bigint: true });
-  if (stamp.size > BigInt(maxRollout)) throw new Error('DESKTOP_TIMELINE_TOO_LARGE');
+  if (stamp.size > BigInt(maxScan)) tooLarge();
   const key = JSON.stringify([file, cwd]);
   const fingerprint = [stamp.ino, stamp.size, stamp.mtimeNs, stamp.ctimeNs].join(':');
   const existing = cache.get(key);
   if (existing?.fingerprint === fingerprint && existing.value.images.get(requestedImage) !== null) return existing.value;
-  const raw = readFileSync(file);
-  if (raw.length > maxRollout) throw new Error('DESKTOP_TIMELINE_TOO_LARGE');
-  const data = file.endsWith('.zst') ? zstdDecompressSync(raw, { maxOutputLength: maxRollout }) : raw;
-  const value = projectDesktopTranscript(data.toString('utf8'), cwd, requestedImage);
-  cache.delete(key);
-  cache.set(key, { fingerprint, value });
-  if (cache.size > 4) cache.delete(cache.keys().next().value);
-  return value;
+  const flight = JSON.stringify([key, fingerprint, requestedImage]);
+  if (pendingReads.has(flight)) return pendingReads.get(flight);
+  const read = scanTranscript(file, Number(stamp.size), cwd, requestedImage);
+  pendingReads.set(flight, read);
+  try {
+    const value = await read;
+    cache.delete(key);
+    cache.set(key, { fingerprint, value });
+    if (cache.size > 4) cache.delete(cache.keys().next().value);
+    return value;
+  } finally {
+    pendingReads.delete(flight);
+  }
 }
 
 export function desktopReview(value, id) {
