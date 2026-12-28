@@ -1321,13 +1321,13 @@ function sessionDirectoryAllowed(cwd, hostSession) {
   if (!hostSession) return inRegisteredProject(cwd);
   try {
     if (!cwd || !isAbsolute(cwd) || !statSync(cwd).isDirectory()) return false;
-    if (!isolatedPhoneWorkspace || inRegisteredProject(cwd)) return true;
+    if (!isolatedPhoneWorkspace && process.platform !== 'win32') return true;
     // A host continuation can leave the default project, but cannot enter
     // another phone's reserved Sessions tree, including through a junction.
     const parent = join(homedir(), 'XAGT');
     if (!existsSync(parent)) return true;
     const [root] = relative(realpathSync(parent), realpathSync(cwd)).split(sep);
-    return !/^Sessions-[0-9a-f]{20}$/i.test(root);
+    return !/^Sessions-[0-9a-f]{20}$/i.test(root) || (isolatedPhoneWorkspace && inRegisteredProject(cwd));
   }
   catch { return false; }
 }

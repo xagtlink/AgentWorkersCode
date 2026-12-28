@@ -565,31 +565,33 @@ test('OpenCode history reads assistant models across both SQLite schemas', async
   } finally { h.close(); }
 });
 
-test('phone default resumes host sessions but excludes other phones and missing directories', async () => {
-  const h = await serve({}, null, 'codex', null, ['--phone-default', '1']);
-  try {
-    const sessions = join(h.home, '.codex', 'sessions');
-    const other = join(h.home, 'XAGT', 'Sessions-' + 'A'.repeat(20), 'task');
-    mkdirSync(sessions, { recursive: true });
-    mkdirSync(other, { recursive: true });
-    for (const [cwd, status] of [[h.project, 200], [h.home, 200], [other, 404], [join(h.home, 'missing'), 404]]) {
-      const id = randomUUID();
-      writeFileSync(join(sessions, 'rollout-' + id + '.jsonl'),
-        JSON.stringify({type: 'session_meta', payload: {cwd}}) + '\n');
-      const path = '/local/v1/history/sessions/' + id + '?engine=codex&projectId=workspace&limit=1';
-      assert.equal((await h.call(path + '&hostSession=1')).status, status);
-      if (cwd === h.home) {
-        const cwdLog = join(h.state, 'resumed-location');
-        h.setConf({cwdLog, codex: true});
-        const result = await h.launch('continue', {sharedSession: true, adoptSessionId: id, hostSession: true});
-        assert.equal(result.status, 200, result.text);
-        await h.terminal(result.body.taskId);
-        assert.equal(readFileSync(cwdLog, 'utf8').trim(), realpathSync(cwd));
+for (const mode of process.platform === 'win32' ? ['phone default', 'managed project'] : ['phone default']) {
+  test(mode + ' resumes host sessions but excludes other phones and missing directories', async () => {
+    const h = await serve({}, null, 'codex', null, mode === 'phone default' ? ['--phone-default', '1'] : []);
+    try {
+      const sessions = join(h.home, '.codex', 'sessions');
+      const other = join(h.home, 'XAGT', 'Sessions-' + 'A'.repeat(20), 'task');
+      mkdirSync(sessions, { recursive: true });
+      mkdirSync(other, { recursive: true });
+      for (const [cwd, status] of [[h.project, 200], [h.home, 200], [other, 404], [join(h.home, 'missing'), 404]]) {
+        const id = randomUUID();
+        writeFileSync(join(sessions, 'rollout-' + id + '.jsonl'),
+          JSON.stringify({type: 'session_meta', payload: {cwd}}) + '\n');
+        const path = '/local/v1/history/sessions/' + id + '?engine=codex&projectId=workspace&limit=1';
+        assert.equal((await h.call(path + '&hostSession=1')).status, status);
+        if (cwd === h.home) {
+          const cwdLog = join(h.state, 'resumed-location');
+          h.setConf({cwdLog, codex: true});
+          const result = await h.launch('continue', {sharedSession: true, adoptSessionId: id, hostSession: true});
+          assert.equal(result.status, 200, result.text);
+          await h.terminal(result.body.taskId);
+          assert.equal(readFileSync(cwdLog, 'utf8').trim(), realpathSync(cwd));
+        }
+        if (cwd !== h.project) assert.equal((await h.call(path)).status, 404);
       }
-      if (cwd !== h.project) assert.equal((await h.call(path)).status, 404);
-    }
-  } finally { h.close(); }
-});
+    } finally { h.close(); }
+  });
+}
 
 test('shared Codex history stays in the registered workspace and supports incremental messages', async () => {
   const h = await serve({}, null, 'codex');
