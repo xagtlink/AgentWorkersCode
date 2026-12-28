@@ -2995,6 +2995,7 @@ test('Claude Bot binds its MCP to the launched session and keeps phone approvals
   try {
     const spec = await h.call('/local/v1/task-preflights', {projectId:'workspace',engineId:'claude'});
     assert.equal(spec.body.botMcp, true);
+    assert.ok(Array.isArray(spec.body.botSkills));
     const script = join(h.project, 'xagt-collab-mcp.mjs');
     writeFileSync(script, '');
     const token = 'xbot-' + 'z'.repeat(43);
