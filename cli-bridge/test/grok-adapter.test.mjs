@@ -212,7 +212,15 @@ async function fixture({ desktop = false, accept = true, settings = {} } = {}) {
           session.supersede = () => stream.write(frame({ turnInteractionsSuperseded: { turnId } }));
           return;
         }
+        if (body.turnId && session.title === 'web trace') {
+          const start = { callId: 'web-1', toolCall: { webSearchToolCall: { args: { query: 'private-query' } } } };
+          stream.write(frame({ interactionUpdate: { toolCallStarted: start } }));
+          await delay(400);
+          stream.write(frame({ interactionUpdate: { toolCallCompleted: start } }));
+        }
         if (body.turnId && session.title === 'trace fixture') {
+          const partial = savedTurn('partial', 'before', { requestId: body.turnId });
+          stream.write(frame({ conversationState: { turns: [partial] } }));
           const start = { callId: 'shell-1', toolCall: { shellToolCall: { args: { command: 'python3 hello.py' } } } };
           stream.write(frame({ interactionUpdate: { toolCallStarted: start } }));
           await delay(550);
@@ -533,6 +541,20 @@ test('rejected workspace handshake never sends a prompt', async () => {
   } finally { await f.close(); }
 });
 
+test('Grok web activity has one public lifecycle without request payloads', async () => {
+  const f = await fixture();
+  try {
+    const { body: { taskId } } = await f.launch('web trace');
+    const feed = async () => (await f.call('/tasks/' + taskId + '/messages')).body.items;
+    const live = await wait(async () => (await feed()).find(m => m.toolStatus === 'RUNNING'));
+    assert.equal(live.toolName, 'WebSearch');
+    await f.terminal(taskId);
+    const tools = (await feed()).filter(m => m.role === 'tool');
+    assert.deepEqual(tools.map(m => [m.messageId, m.toolStatus]), [[live.messageId, 'COMPLETED']]);
+    assert.ok(!JSON.stringify(tools).includes('private-query'));
+  } finally { await f.close(); }
+});
+
 test('Grok shell start, repeated snapshots and history share one result per call', async () => {
   const f = await fixture();
   try {
@@ -540,6 +562,10 @@ test('Grok shell start, repeated snapshots and history share one result per call
     const feed = async () => (await f.call('/tasks/' + taskId + '/messages')).body.items;
     const running = await wait(async () => (await feed()).find(m => m.toolStatus === 'RUNNING'));
     assert.equal(running.toolInputJson.command, 'python3 hello.py');
+    const first = (await feed()).find(m => m.role === 'assistant');
+    assert.equal(first.text, 'before');
+    assert.equal(first.textComplete, true);
+    assert.equal(first.status, 'COMPLETED');
     const path = '/history/sessions/' + (await f.facts(taskId)).nativeSessionId + '?engine=grok&projectId=workspace';
     const live = (await f.call(path)).body.items.at(-1);
     assert.deepEqual([live.id, live.kind, live.text], ['live', 'tool_use', 'Bash python3 hello.py']);

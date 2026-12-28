@@ -278,7 +278,7 @@ try {
     if (stopped) { stopped = false; await stop(); throw new Error('Grok Build request cancelled'); }
     const getBlobs = blobReader(sessionId);
     let reply = '', settled = false, reportedBlock = false;
-    const calls = new Map(), messages = [];
+    const calls = new Map(), messages = [], webTools = new Map();
     function reportShell({ id, command, output, failed, blocked }) {
       if (blocked && !reportedBlock) { emit({ type: 'command_blocked' }); reportedBlock = true; }
       if (!id || !command || calls.get(id) || (calls.has(id) && output === undefined)) return;
@@ -288,12 +288,12 @@ try {
     async function publish(state) {
       const rows = await decodeTurns(state, getBlobs, turnId, true);
       let index = 0;
-      for (const row of rows) {
+      for (const [position, row] of rows.entries()) {
         if (row.shell) reportShell(row.shell);
         if (row.role !== 'assistant') continue;
         if (messages[index] !== row.text) {
           messages[index] = row.text;
-          emit({ type: 'progress', index, text: row.text });
+          emit({ type: 'progress', index, text: row.text, complete: position < rows.length - 1 });
         }
         index++;
       }
@@ -329,6 +329,19 @@ try {
       const args = start?.toolCall?.shellToolCall?.args;
       if (args?.command) reportShell({ id: start.callId || args.toolCallId, command: args.command });
       const finished = event.interactionUpdate?.toolCallCompleted;
+      // Report only actual tool calls, never approvals, query text or URLs.
+      const web = start?.toolCall?.webSearchToolCall ? 'WebSearch'
+        : start?.toolCall?.webFetchToolCall ? 'WebFetch' : undefined;
+      if (web && start.callId && !webTools.has(start.callId)) {
+        webTools.set(start.callId, web);
+        emit({ type: 'web_tool', id: start.callId, name: web, status: 'RUNNING' });
+      }
+      if (finished && webTools.has(finished.callId)) {
+        const result = (finished.toolCall?.webSearchToolCall ?? finished.toolCall?.webFetchToolCall)?.result;
+        emit({ type: 'web_tool', id: finished.callId, name: webTools.get(finished.callId),
+          status: result?.rejected || result?.error || result?.failure ? 'FAILED' : 'COMPLETED' });
+        webTools.delete(finished.callId);
+      }
       const rejected = finished?.toolCall?.shellToolCall?.result?.rejected;
       if (rejected?.command) reportShell({ id: finished.callId, command: rejected.command,
         output: ['rejected', rejected.reason].filter(Boolean).join(': ').slice(0, 4000), failed: true });

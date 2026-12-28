@@ -191,8 +191,9 @@ export default {
       }
       if (row.type === 'workspace_confirmed') task.grokWorkspaceConfirmed = true;
       if (row.type === 'command_blocked') task.commandBlocked = true;
+      if (row.type === 'web_tool') ctx.grokWebEvent(task, row);
       if (row.type === 'shell') ctx.shellEvent(task, row);
-      if (row.type === 'progress' && typeof row.text === 'string' && row.text) ctx.updateLiveText(task, row.text, row.index);
+      if (row.type === 'progress' && typeof row.text === 'string' && row.text) ctx.updateLiveText(task, row.text, row.index, row.complete);
       if (row.type !== 'result') return null;
       if (row.subtype === 'success') {
         task.output = row.result || '';
