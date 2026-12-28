@@ -3967,7 +3967,7 @@ const preflight = () => {
     executionModes: ['WORKSPACE_TASK'], policyPreset: null,
     models: modelCatalog(desktop),
     ...(engine?.nativeTransport ? { supportsAccessMode: false } : {}),
-    ...(botController ? { botMcp: true, botWorkspaceApproval: true } : {}),
+    ...(botController ? { botMcp: true, botWorkspaceApproval: true, botSkills: sessionExtensions(ENGINE, PROJECT_DIR, homedir()).skills } : {}),
     botExecutionModes, botSharedSessions: sharedSessionsSupported,
     botWorkspaces: projects().filter(inRegisteredProject),
     // Workspace dirs the create form offers for the session's cwd pick.
