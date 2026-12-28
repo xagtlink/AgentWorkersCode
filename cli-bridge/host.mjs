@@ -1701,12 +1701,32 @@ const SPAWN_CTX = {
   },
   model: MODEL, stateDir: STATE_DIR, projectDir: PROJECT_DIR, skip: SKIP, botClaudePermissions,
   claudeEvent: ENGINES.claude.onEvent,
-  updateLiveText: (task, text, index) => {
+  updateLiveText: (task, text, index, complete) => {
+    const key = 'grok-text:' + index;
+    const prior = task._liveRows?.[key];
     task.liveSeq = ++liveSeqCounter;
-    keyedRow(task, 'grok-text:' + index, 'assistant', { text });
+    // Snapshots can correct an earlier paragraph after a tool or another
+    // paragraph has started. Revise that row without reopening or duplicating it.
+    if (prior?.textComplete) {
+      prior.text = text.slice(0, 8192);
+      revisePublicRow(prior);
+      return;
+    }
+    if (!prior) sealLive(task);
+    (complete ? sealKeyedRow : keyedRow)(task, key, 'assistant', { text });
+  },
+  grokWebEvent: (task, { id, name, status }) => {
+    const key = 'grok-web:' + id;
+    const prior = task._liveRows?.[key];
+    if (prior?.textComplete || (prior && status === 'RUNNING')) return;
+    if (!prior) sealLive(task);
+    task.liveSeq = ++liveSeqCounter;
+    const update = status === 'RUNNING' ? keyedRow : sealKeyedRow;
+    update(task, key, 'tool', { toolName: name, toolUseId: id, toolStatus: status });
   },
   shellEvent: (task, { id, command, output, failed }) => {
     const key = 'shell:' + id;
+    if (!task._liveRows?.[key]) sealLive(task);
     task.liveSeq = ++liveSeqCounter;
     const update = output === undefined ? keyedRow : sealKeyedRow;
     update(task, key, 'tool', { toolName: 'Bash', toolUseId: id, toolInputJson: { command },
@@ -2048,8 +2068,8 @@ const liveTail = (sessionId) => {
   const m = acp ? acpActivity.get(t) : t?.publicMessages[t.publicMessages.length - 1];
   if (acp && (!m || m.nativeTurnId !== t.nativeTurnId)) return null;
   if (ENGINE === 'grok' && m?.role === 'tool' && m.toolStatus === 'RUNNING') {
-    return { seq: t.liveSeq ?? 0, text: 'Bash ' + m.toolInputJson.command, done: false,
-      kind: 'tool_use', tool: 'Bash', callId: m.toolUseId };
+    return { seq: t.liveSeq ?? 0, text: toolLine(m), done: false,
+      kind: 'tool_use', tool: m.toolName, callId: m.toolUseId };
   }
   if (acp && m.role === 'tool' && m.toolName) {
     return { seq: t.liveSeq ?? 0, text: m.toolName, done: m.textComplete === true,
