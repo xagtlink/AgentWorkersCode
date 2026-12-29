@@ -39,7 +39,7 @@ const devin = opt.devin || (existsSync('/Applications/Devin.app/Contents/Resourc
   ? '/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin' : 'devin');
 const cwd = process.cwd();
 
-const child = spawn(devin, ['acp'], { cwd, env, stdio: ['pipe', 'pipe', 'inherit'] });
+const child = spawn(devin, ['acp'], { cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
 child.on('error', (e) => { done('error', `devin acp 启动失败：${e.message}`); process.exit(0); });
 // The host stops a turn by killing THIS process — forward the signal so the
 // acp child dies with us instead of orphaned holding the session lock.
