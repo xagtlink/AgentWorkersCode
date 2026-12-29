@@ -242,12 +242,18 @@ test('claude-desktop argv wires files mcp-config and the default native permissi
 
 // ---- devin acp-turn wrapper -------------------------------------------------
 
-const FAKE_DEVIN = join(ROOT, process.platform === 'win32' ? 'fixture-devin.cmd' : 'fixture-devin.mjs');
+// Node cannot spawn .cmd directly on Windows. Let the wrapper invoke
+// "node acp" in a private fixture directory, without a command shell.
+const devinCwd = () => {
+  const cwd = fixtureDir(join(tmpdir(), 'devin-acp-'));
+  writeFileSync(join(cwd, 'acp'), "import(" + JSON.stringify(pathToFileURL(join(ROOT, 'fixture-devin.mjs')).href) + ");");
+  return cwd;
+};
 const runAcpTurn = (env = {}, argv = []) => new Promise((resolve) => {
   const rows = [];
   const child = spawnFixture(process.execPath,
-    [join(ADAPTERS, 'devin', 'acp-turn.mjs'), '--devin', FAKE_DEVIN, ...argv],
-    { env: { ...process.env, ...env }, cwd: tmpdir() });
+    [join(ADAPTERS, 'devin', 'acp-turn.mjs'), '--devin', process.execPath, ...argv],
+    { env: { ...process.env, ...env }, cwd: devinCwd() });
   child.stdout.on('data', (d) => {
     for (const line of d.toString().split('\n')) {
       if (line.trim()) { try { rows.push(JSON.parse(line)); } catch {} }
@@ -285,8 +291,8 @@ test('devin acp-turn: locked session reports an honest error row', async () => {
 test('devin forwards only the bound ACP request and answers once without persistent grants', { timeout: 15000 }, async () => {
   for (const [mode, decision, expected] of [['same', '允许', 'once'], ['same', '拒绝', 'deny'], ['wrong', '允许', 'cancelled']]) {
     const child = spawnFixture(process.execPath, [join(ADAPTERS, 'devin', 'acp-turn.mjs'),
-      '--devin', FAKE_DEVIN, '--session', 'current', '--prompt', 'read'],
-    { cwd: tmpdir(), env: { ...process.env, FIXTURE_DEVIN_PERMISSION: mode }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+      '--devin', process.execPath, '--session', 'current', '--prompt', 'read'],
+    { cwd: devinCwd(), env: { ...process.env, FIXTURE_DEVIN_PERMISSION: mode }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     const rows = [];
     const done = new Promise(resolve => child.once('close', resolve));
     const lines = (await import('node:readline')).createInterface({ input: child.stdout });
@@ -326,6 +332,22 @@ test('devin adapter spawn argv targets the acp-turn wrapper', async () => {
   assert.equal(verdict, 'SUCCEEDED');
   assert.equal(task.output, 'part');
   assert.equal(task.publicMessages.at(-1).textComplete, true);
+});
+
+test('Windows Devin resumes through the exact bundled executable supplied by Link', { skip: process.platform !== 'win32' }, async () => {
+  const old = process.env.XAGT_DEVIN_DESKTOP_BIN;
+  try {
+    process.env.XAGT_DEVIN_DESKTOP_BIN = process.execPath;
+    const ad = await loadAdapter('devin', fakeHome());
+    assert.equal(ad.spawn.sharedSessions, true);
+    assert.deepEqual(ad.spawn.argv('continue', 'native-123', {}, {}).slice(1, 5),
+      ['--devin', process.execPath, '--session', 'native-123']);
+    delete process.env.XAGT_DEVIN_DESKTOP_BIN;
+    assert.equal((await loadAdapter('devin', fakeHome())).spawn.sharedSessions, false);
+  } finally {
+    if (old === undefined) delete process.env.XAGT_DEVIN_DESKTOP_BIN;
+    else process.env.XAGT_DEVIN_DESKTOP_BIN = old;
+  }
 });
 
 // ---- bridge-level partitioning ----------------------------------------------

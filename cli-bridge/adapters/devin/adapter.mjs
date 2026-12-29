@@ -93,8 +93,9 @@ const sealLive = (task) => {
 };
 
 const WRAPPER = join(dirname(fileURLToPath(import.meta.url)), 'acp-turn.mjs');
-const DEVIN_BIN = existsSync('/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin')
-  ? '/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin' : 'devin';
+const desktopBin = process.platform === 'win32' ? process.env.XAGT_DEVIN_DESKTOP_BIN : undefined;
+const DEVIN_BIN = desktopBin || (existsSync('/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin')
+  ? '/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin' : 'devin');
 
 export default {
   manifest: {
@@ -133,6 +134,7 @@ export default {
   // devin binary itself speaks JSON-RPC on stdin, which the host's
   // spawn model (argv in, JSONL out, stdin ignored) cannot drive.
   spawn: {
+    sharedSessions: !!desktopBin && existsSync(desktopBin),
     bin: process.execPath,
     argv: (instruction, sessionId, task, ctx) => {
       const files = task?.taskId && task.phoneTools !== false && !task.sideQuestion && ctx?.files;
