@@ -558,6 +558,13 @@ test('OpenCode history reads assistant models across both SQLite schemas', async
       const detail = (await h.call('/local/v1/history/sessions/' + id)).body;
       assert.equal(detail.actualModel, 'next-model');
       assert.equal(detail.actualEffort, 'max');
+      db.prepare('INSERT INTO message VALUES (?,?,?,?)').run('user-files', id, 3, JSON.stringify({role:'user'}));
+      db.prepare('INSERT INTO part VALUES (?,?,?,?,?)').run('img',id,'user-files',3,JSON.stringify({
+        type:'file',filename:'demo.png',mime:'image/png',url:'data:image/png;base64,cGhvdG8=' }));
+      const page = await h.call('/local/v1/history/sessions/' + id + '?engine=opencode&handoffCount=20&handoffFiles=1');
+      assert.equal(page.status, 200, page.text);
+      const zip = Buffer.from(page.body.handoff.dataBase64, 'base64');
+      assert.ok(zip.includes('photo') && zip.includes('images/1-demo.png'));
       insert.run('v4', id, 4, 4, 'assistant', JSON.stringify({ model: { id: 'next-model', variant: 'default' } }));
       assert.equal((await h.call('/local/v1/history?limit=5')).body.items[0].actualEffort, undefined);
     } finally { db.close(); }
@@ -3119,5 +3126,72 @@ test('private session inherits launch mode, preserves changed mode and seals onl
     assert.equal(last.status, 200, last.text);
     await h.terminal(last.body.taskId);
     assert.equal((await h.facts(last.body.taskId)).accessMode, 'phone');
+  } finally { h.close(); }
+});
+
+test('ordinary handoff snapshots one session, survives live appends and launches with local files', async () => {
+  const source = await serve(), target = await serve();
+  try {
+    const id = randomUUID();
+    writeClaudeSession(source.home, id, source.project);
+    const file = join(source.home, '.claude', 'projects', 'proj-a', 'session-' + id + '.jsonl');
+    const append = (type, content) => appendFileSync(file, JSON.stringify({ type, message: { content } }) + '\n');
+    const image = Buffer.alloc(145000, 7);
+    append('user', [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: image.toString('base64') } }]);
+    append('assistant', [{ type: 'thinking', thinking: 'private' }, { type: 'tool_use', name: 'Read', input: { path: 'private' } }]);
+    append('user', [{ type: 'tool_result', content: 'private' }]);
+    append('assistant', 'done');
+    const url = '/local/v1/history/sessions/' + id + '?engine=claude&handoffCount=20&handoffFiles=';
+    const text = await source.call(url + '0');
+    assert.equal(text.status, 200, text.text);
+    assert.deepEqual(Object.keys(text.body.handoff), ['preview']);
+    assert.match(text.body.handoff.preview, /done/);
+    assert.doesNotMatch(text.body.handoff.preview, /private/);
+    const first = (await source.call(url + '1')).body.handoff;
+    append('assistant', 'late');
+    const tail = '&handoffIndex=1&handoffRef=' + first.sha256;
+    assert.equal((await source.call(url + '0' + tail)).status, 400);
+    assert.equal((await source.call(url.replace('20','10') + '1' + tail)).status, 409);
+    const last = (await source.call(url + '1' + tail)).body.handoff;
+    const bytes = Buffer.concat([first,last].map(r => Buffer.from(r.dataBase64, 'base64')));
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), first.sha256);
+    const path = '/local/v1/material-uploads', uploadKey = randomUUID(), sha256 = first.sha256;
+    const begin = await target.call(path, { uploadKey, name:'session.zip', sha256, sizeBytes: bytes.length,
+      mediaType: 'application/vnd.xagt.session+zip', target: {engineId:'claude', projectId:'workspace'} });
+    assert.equal(begin.status, 200, begin.text);
+    const up = path + '/' + uploadKey;
+    assert.equal((await target.call(up + '/chunks/0', {dataBase64: bytes.toString('base64'), chunkDigest:sha256})).status, 200);
+    const sealed = await target.call(up + '/seal', {sha256});
+    assert.equal(sealed.body.handoffReady, true, sealed.text);
+    const result = await target.launch('continue', {materials:[{materialRef: sealed.body.materialRef, sha256}]});
+    assert.equal(result.status, 200, result.text);
+    await target.quiescent(result.body.taskId);
+    const prompt = target.argvLines()[0].join('\n');
+    const md = prompt.match(/links before continuing: (.*conversation\.md)/)?.[1];
+    assert.ok(md, prompt);
+    const body = readFileSync(md, 'utf8');
+    assert.match(body, /操作 · Read/);
+    assert.doesNotMatch(body, /late|private/);
+    assert.deepEqual(readFileSync(join(dirname(md), 'images/1-session.png')), image);
+  } finally { source.close(); target.close(); }
+});
+
+test('Devin handoff reads only the selected chain, including an image-only message', async () => {
+  const h = await serve();
+  try {
+    const id = randomUUID(), folder = join(h.home,'.local','share','devin','cli');
+    mkdirSync(folder,{recursive:true});
+    const db = new DatabaseSync(join(folder,'sessions.db'));
+    db.exec('CREATE TABLE sessions (id,title,working_directory,last_activity_at,hidden,main_chain_id); CREATE TABLE message_nodes(session_id,node_id,parent_node_id,chat_message,created_at)');
+    db.prepare('INSERT INTO sessions VALUES (?,?,?,1,0,3)').run(id,'demo',h.project);
+    const insert = db.prepare('INSERT INTO message_nodes VALUES (?,?,?,?,1)');
+    insert.run(id,1,null,JSON.stringify({role:'user',images:[{base64_data:'cGhvdG8=',mime_type:'image/png'}]}));
+    insert.run(id,2,1,JSON.stringify({role:'assistant',content:'abandoned'}));
+    insert.run(id,3,1,JSON.stringify({role:'assistant',content:'current'}));
+    db.close();
+    const page = await h.call('/local/v1/history/sessions/' + id + '?engine=devin&handoffCount=10&handoffFiles=1');
+    assert.equal(page.status, 200, page.text);
+    const zip = Buffer.from(page.body.handoff.dataBase64,'base64');
+    assert.ok(zip.includes('current') && zip.includes('photo') && !zip.includes('abandoned'));
   } finally { h.close(); }
 });

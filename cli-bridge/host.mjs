@@ -40,6 +40,8 @@ SOFTWARE.
  */
 import http from 'node:http';
 import { opendir, lstat, realpath } from 'node:fs/promises';
+import { handoffPage, handoffQuery, logRows } from './adapters/session-handoff.mjs';
+import { handoffType, unpack } from './adapters/handoff-zip.mjs';
 import { spawn } from 'node:child_process';
 import { compactClaude } from './adapters/claude-compact.mjs';
 import { compactContext } from './adapters/codex/compact.mjs';
@@ -840,11 +842,23 @@ const MAT_DIR = join(STATE_DIR, 'materials');
 const MAT_MAX_BYTES = 20 << 20;   // headroom over the phone's 5MiB cap
 const MAT_CHUNK_MAX = 256 << 10;
 
+// Pin the original digest to the exact request. A cancelled upload key can
+// later be reused, so the current ledger entry alone is not evidence.
+const rememberMaterials = (task, key, materials) => {
+  const refs = materials.filter(u => !u.handoffDir).map(u => ({
+    key: u.uploadKey, name: u.name, mime: u.mediaType, sha256: u.sha256, size: u.sizeBytes,
+  }));
+  if (refs.length) (task.materialTurns ??= []).push({ key, refs });
+};
+const materialLine = u => u.handoffDir
+  ? '- Session history for reference only. Read conversation.md and its relative links before continuing: ' + join(u.handoffDir, 'conversation.md')
+  : `- ${u.name} (${u.mediaType}, ${u.sizeBytes} bytes): ${u.path}`;
 const materialReceipt = (u) => ({
   schemaVersion: 'material-upload/1', uploadKey: u.uploadKey, name: u.name,
   mediaType: u.mediaType, sizeBytes: u.sizeBytes, sha256: u.sha256,
   nextOffset: u.received, state: u.state,
   ...(u.target ? { target: u.target } : {}),
+  ...(u.handoffDir ? { handoffReady: true } : {}),
   ...(u.state === 'SEALED' ? { materialRef: u.materialRef } : {}),
 });
 
@@ -1226,6 +1240,7 @@ const loadAdapters = async () => {
             transcript: (sessionId, dated = false, display = false) => raw.transcript(sessionId, ownSpawnedIds(), dated, display),
             ...(raw.generationFacts ? { generationFacts: (id) => raw.generationFacts(id) } : {}),
             ...(raw.generationModel ? { generationModel: (id) => raw.generationModel(id) } : {}),
+            handoffRows: raw.handoffRows,
             desktopApproval: raw.desktopApproval,
             row: (sessionId) => raw.row(sessionId, ownSpawnedIds()),
             ...(typeof raw.sessionFile === 'function' ? { sessionFile: (sessionId) => raw.sessionFile(sessionId, ownSpawnedIds()) } : {}),
@@ -2401,6 +2416,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
   claudeStreamBlocks.delete(t);
   t.updatedAt = now();
   addMessage(t, 'user', displayText ?? instruction, requestKey);
+  rememberMaterials(t, requestKey, materials);
   // §2 callbacks outlive their spawn: a close/stdout/timer landing after a
   // newer dispatch (pause→resume raced the old exit) must observe only —
   // never rewrite the new round's tracking, messages or terminal state.
@@ -4649,6 +4665,27 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       const usage = sessionContext(file ?? stored?.transcriptPath, engine, decodeSession);
       return { ...envelope, items: [], contextOnly: true, ...(usage ? { contextUsage: usage } : {}) };
     }
+    const handoff = handoffQuery(query, fail);
+    if (handoff) {
+      const page = await handoffPage(handoff, envelope, async () => {
+        const source = file ?? (engine === 'codex-desktop' ? stored?.transcriptPath : undefined);
+        let rows;
+        if (source) rows = logRows(decodeSession(source), handoff.files, source.endsWith('.json'));
+        else if (STORES[engine]?.handoffRows) rows = await STORES[engine].handoffRows(id, handoff.files);
+        else rows = (activeHistory()?.messages ?? await STORES[engine]?.transcript(id, true, true))
+          ?.map(({role, text, kind, tool, occurredAt}) => ({ role, text, kind, tool, occurredAt }));
+        if (!rows) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
+        const tail = engine === ENGINE ? liveTail(id) : undefined;
+        if (tail?.kind === 'live' && tail.text && rows.at(-1)?.text !== tail.text) rows.push({ ...tail, role: 'assistant' });
+        if (!handoff.files) return { rows };
+        const tasks = engine === ENGINE ? Object.values(ledger.tasks).filter(t => t.nativeSessionId === id) : [];
+        const deliveries = Object.values(ledger.files).filter(f => tasks.some(t => t.taskId === f.taskId))
+          .map(f => fileExpired(f) ? { ...f, staged: undefined } : f);
+        return { rows, tasks, deliveries, uploads: ledger.materialUploads, artifactRoot: ART_DIR,
+          generatedDir: GENERATED_HARVEST_ENGINES.has(engine) ? join(homedir(), '.codex', 'generated_images', id) : undefined };
+      }, fail);
+      return { ...envelope, items: [], handoff: page };
+    }
     const readMobile = () => {
       if (!file) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
       return readDesktopTranscript(file, cwd, imageRef);
@@ -5119,8 +5156,14 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       // trust a phone-supplied filename to determine a filesystem path.
       const suffix = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif',
         'image/webp': '.webp', 'application/pdf': '.pdf', 'text/plain': '.txt' }[u.mediaType] ?? '.bin';
-      const done = join(MAT_DIR, u.uploadKey + suffix);
-      renameSync(u.path, done);
+      const handoff = u.mediaType === handoffType;
+      const done = join(MAT_DIR, u.uploadKey + (handoff ? '.zip' : suffix));
+      const folder = handoff ? unpack(readFileSync(u.path), MAT_DIR) : undefined;
+      try { renameSync(u.path, done); } catch (e) {
+        if (folder) rmSync(folder, { recursive: true, force: true });
+        throw e;
+      }
+      if (folder) u.handoffDir = folder;
       u.path = done;
       u.state = 'SEALED';
       u.materialRef = `material://${u.uploadKey}`;
@@ -5130,6 +5173,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     if (method === 'POST' && rest[2] === 'cancel' && rest.length === 3) {
       if (u.state === 'CONSUMED') fail('MATERIAL_ALREADY_CONSUMED', 409);
       try { rmSync(u.path, { force: true }); } catch {}
+      if (u.handoffDir) rmSync(u.handoffDir, { recursive: true, force: true });
       const out = materialReceipt({ ...u, state: 'CANCELLED' });
       delete ledger.materialUploads[u.uploadKey];
       save();
@@ -5621,13 +5665,14 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       // on purpose: this CLI was not spawned with our MCP servers.
       const typed = mats.length
         ? `The user attached ${mats.length} file(s) to this message, staged locally — `
-          + `open them with your file tools:\n${mats.map((u) => `- ${u.name} (${u.mediaType}, ${u.sizeBytes} bytes): ${u.path}`).join('\n')}\n\n${body.instruction}`
+          + `open them with your file tools:\n${mats.map(materialLine).join('\n')}\n\n${body.instruction}`
         : body.instruction;
       let delivered = false;
       try { injectTui(tuiTarget, typed); delivered = true; }
       catch { /* tmux died between probe and paste — fall through to spawn */ }
       if (delivered) {
         addMessage(t, 'user', body.instruction, body.requestKey);
+        rememberMaterials(t, body.requestKey, mats);
         t.state = 'SUCCEEDED'; t.launchState = 'SUCCEEDED';
         t.quiescent = true; t.tuiDelivered = true;
         t.output = 'Delivered to the open terminal session.';
@@ -5647,7 +5692,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       // paths inside the spawn instruction.
       const spawned = withToolNote(t, mats.length
         ? `The user attached ${mats.length} file(s) to this message, staged locally — `
-          + `open them with your file tools:\n${mats.map((u) => `- ${u.name} (${u.mediaType}, ${u.sizeBytes} bytes): ${u.path}`).join('\n')}\n\n${launched}`
+          + `open them with your file tools:\n${mats.map(materialLine).join('\n')}\n\n${launched}`
         : launched);
       dispatch(t, spawned, body.requestKey, spawned !== body.instruction ? body.instruction : undefined, mats, route);
     }
@@ -5950,11 +5995,12 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       if (msgTui) {
         const typed = mats.length
           ? `The user attached ${mats.length} file(s) to this message, staged locally — `
-            + `open them with your file tools:\n${mats.map((u) => `- ${u.name} (${u.mediaType}, ${u.sizeBytes} bytes): ${u.path}`).join('\n')}\n\n${body.content}`
+            + `open them with your file tools:\n${mats.map(materialLine).join('\n')}\n\n${body.content}`
           : body.content;
         try {
           injectTui(msgTui, typed);
           addMessage(t, 'user', body.content, body.requestKey);
+          rememberMaterials(t, body.requestKey, mats);
           ledger.requests[body.requestKey].state = 'SUCCEEDED';
           ledger.requests[body.requestKey].result = { delivered: 'tui' };
           save();
@@ -5967,7 +6013,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       // Attached materials: the files are staged on this machine — give the
       // CLI their paths so its file tools can read them this turn.
       if (mats.length) {
-        const lines = mats.map((u) => `- ${u.name} (${u.mediaType}, ${u.sizeBytes} bytes): ${u.path}`).join('\n');
+        const lines = mats.map(materialLine).join('\n');
         spawned = `The user attached ${mats.length} file(s) to this message, staged locally — `
           + `open them with your file tools:\n${lines}\n\n${spawned}`;
       }
