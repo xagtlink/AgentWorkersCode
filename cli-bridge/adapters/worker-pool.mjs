@@ -76,6 +76,7 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
     }
     const ledger = join(state, 'ledger.json');
     const snapshot = join(state, 'idle-catalog.json');
+    let parkedSignature;
     const signature = () => JSON.stringify([args, fingerprint, stamp(script), stamp(ledger),
       args.includes('--executable') ? stamp(args[args.indexOf('--executable')+1]) : null]);
     const checkPath = () => {
@@ -87,7 +88,10 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
       const saved = JSON.parse(readFileSync(snapshot, 'utf8'));
       if (saved.signature === signature() && saved.catalog?.length === 3 &&
           saved.catalog[0]?.engine?.id === engine && saved.catalog[0]?.storeId &&
-          saved.catalog.every(x => x.storeId === saved.catalog[0].storeId)) manifest = saved.catalog;
+          saved.catalog.every(x => x.storeId === saved.catalog[0].storeId)) {
+        manifest = saved.catalog;
+        parkedSignature = saved.signature;
+      }
     } catch { /* First registration or a changed ledger needs a fresh probe. */ }
 
     async function probe(path, body) {
@@ -172,6 +176,12 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
       const index = req.method === 'GET' ? catalog.indexOf(path) : -1;
       if (index >= 0 && manifest && (!child || ready || sleeping)) {
         checkPath();
+        // A changed ledger or an in-flight restart cannot validate a
+        // previous inbox result. Keep discovery but force a real task read.
+        if (index === 0 && manifest[0].inboxRevision &&
+            (child || ready || sleeping || recovering || parkedSignature !== signature())) {
+          return send(res,200,{...manifest[0],inboxRevision:undefined});
+        }
         return send(res,200,manifest[index]);
       }
       // Attention lists only live execution requests. A dormant store has
@@ -208,7 +218,8 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
         });
       } finally {
         users--;
-        if (index < 0 && child && !path.startsWith('/local/v1/update-reservation')) {
+        if (index < 0 && child && !path.startsWith('/local/v1/update-reservation') &&
+            !(req.method === 'GET' && path.startsWith('/local/v1/workbench/attention?'))) {
           const read = req.method === 'GET' || path === '/local/v1/task-preflights';
           const now = Date.now();
           if (!read) writtenUntil = now + idleMs;
@@ -262,7 +273,8 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
         await owned.ended;
         try {
           const tmp = snapshot + '.' + randomUUID();
-          writeFileSync(tmp, JSON.stringify({signature:signature(),catalog:manifest}), {mode:0o600});
+          parkedSignature = signature();
+          writeFileSync(tmp, JSON.stringify({signature:parkedSignature,catalog:manifest}), {mode:0o600});
           renameSync(tmp, snapshot);
         } catch { /* Invalid or missing cache will be probed on restart. */ }
         return true;

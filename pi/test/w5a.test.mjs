@@ -71,6 +71,7 @@ test('context packages: create/get/list, frozen digest survives later workspace 
     assert.equal((await s.call(`/tasks/${c.taskId}/context-packages`, { requestKey: 'nofields', sources: [{ kind: 'text', text: 'x' }], extra: 1 })).body.code, 'UNEXPECTED_FIELD');
     // engines surface advertises the new capabilities
     const caps = (await s.call('/engines')).body.items[0].capabilities;
+    assert.equal(caps.vendorHistory, false);
     assert.equal(caps.contextPackages, true); assert.equal(caps.auxiliarySessions, true);
     assert.deepEqual(caps.transitions, { sameEngine: true, crossEngine: false });
     for (const pid of ['P11', 'P12', 'P13']) {
