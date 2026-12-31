@@ -2954,6 +2954,39 @@ for (const engine of ['codex','claude','codex-desktop','claude-desktop']) {
   });
 }
 
+test('Codex uses the account catalog after a configured model becomes unavailable', async () => {
+  const h = await serve({}, null, 'codex');
+  try {
+    const dir = join(h.home, '.codex');
+    mkdirSync(dir, { recursive: true });
+    const config = join(dir, 'config.toml');
+    writeFileSync(config, 'model = "previous"\n[model_providers.inactive]\nbase_url = "http://localhost:8888"\n');
+    const row = {slug:'available', visibility:'list', supported_in_api:true,
+      supported_reasoning_levels:[{effort:'medium'}]};
+    h.setConf({vendorModels:[row, {...row, slug:'previous', supported_in_api:false}]});
+    const catalog = async () => (await h.call('/local/v1/task-preflights',
+      {projectId:'workspace', engineId:'codex'})).body.models;
+    assert.deepEqual((await catalog()).map(m => m.modelRef), ['available']);
+    const preflight = await h.call('/local/v1/task-preflights', {projectId:'workspace', engineId:'codex'});
+    assert.notEqual(preflight.body.provider, 'localhost:8888');
+    const menu = await h.call('/local/v1/workbench/capabilities?engine=codex&projectId=workspace');
+    assert.deepEqual(menu.body.models.map(m => m.modelRef), ['available']);
+    assert.equal((await h.launch('explicit', {model:'previous'})).body.code, 'MODEL_REF_UNKNOWN');
+    assert.equal(h.argvLines().length, 0);
+    const launched = await h.launch('implicit');
+    assert.equal(launched.status, 200);
+    await h.terminal(launched.body.taskId);
+    const argv = h.argvLines().at(-1);
+    assert.equal(argv[argv.indexOf('--model') + 1], 'available');
+
+    writeFileSync(config, 'model = "external"\nmodel_provider = "custom"\n');
+    assert.equal((await catalog())[0].modelRef, 'external');
+    h.setConf({vendorModels:[]});
+    writeFileSync(config, 'model = "offline-default"\n');
+    assert.equal((await catalog())[0].modelRef, 'offline-default');
+  } finally { h.close(); }
+});
+
 test('Codex probes strip worker bearer and preserve only explicit hidden API model capabilities', async () => {
   const dir = fixtureDir(join(tmpdir(),'cb-probes-'));
   const log = join(dir,'events');
@@ -3160,7 +3193,7 @@ test('ordinary handoff snapshots one session, survives live appends and launches
     append('assistant', 'late');
     const tail = '&handoffIndex=1&handoffRef=' + first.sha256;
     assert.equal((await source.call(url + '0' + tail)).status, 400);
-    assert.equal((await source.call(url.replace('20','10') + '1' + tail)).status, 409);
+    assert.equal((await source.call(url.replace('handoffCount=20','handoffCount=10') + '1' + tail)).status, 409);
     const last = (await source.call(url + '1' + tail)).body.handoff;
     const bytes = Buffer.concat([first,last].map(r => Buffer.from(r.dataBase64, 'base64')));
     assert.equal(createHash('sha256').update(bytes).digest('hex'), first.sha256);
