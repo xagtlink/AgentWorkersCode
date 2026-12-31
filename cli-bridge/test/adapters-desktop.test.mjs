@@ -181,6 +181,26 @@ test('claude-desktop lists app metadata + claims marked transcripts', async () =
   assert.equal(ad.store.transcript('dddddddd-0000-4000-8000-000000000004'), null);
 });
 
+test('desktop recency follows completed transcript rows before pagination without reviving archives', async () => {
+  const home = fakeHome();
+  const ad = await loadAdapter('claude-desktop', home);
+  const sid = 'cccccccc-0000-4000-8000-000000000003';
+  const file = join(home, '.claude', 'projects', '-w', sid + '.jsonl');
+  const meta = join(home, 'Library', 'Application Support', 'Claude-3p', 'claude-code-sessions', 'env1', 'proj1');
+  const date = '2022-03-01T12:00:00Z';
+  writeFileSync(join(meta,'local_meta1.json'), JSON.stringify({cliSessionId:sid, cwd:'/w/desk', lastActivityAt:100}));
+  writeFileSync(join(meta,'local_other.json'), JSON.stringify({cliSessionId:'other', cwd:'/w/b', lastActivityAt:200}));
+  assert.equal(ad.store.sessions({limit:1})[0].id, 'other');
+  const row = { type:'assistant', timestamp:date, entrypoint:'claude-desktop' };
+  writeFileSync(file, [JSON.stringify(row),JSON.stringify({...row,isSidechain:true,timestamp:'2023-01-01'}),'{'].join('\n'));
+  const latest = ad.store.sessions({limit:1})[0];
+  assert.equal(latest.id, sid);
+  assert.equal(latest.rawAt, Date.parse(date));
+  assert.equal(ad.store.sessions({before:{id:sid,at:latest.rawAt}})[0].id, 'other');
+  writeFileSync(join(meta,'local_meta1.json'), JSON.stringify({cliSessionId:sid,isArchived:true}));
+  assert.deepEqual(ad.store.sessions({}).map(x => x.id), ['other']);
+});
+
 test('claude-desktop spawn argv: -p stream-json + --resume', async () => {
   const ad = await loadAdapter('claude-desktop', fakeHome());
   const fresh = ad.spawn.argv('go', null, {}, { model: '', skip: '' });
@@ -448,4 +468,144 @@ test('Claude Desktop metadata claims a CLI-marked transcript even with the same 
     assert.equal(transcript.status, 200);
     assert.deepEqual(transcript.body.items.map(row => row.text), ['shell first', 'ack shell first']);
   } finally { cli.kill(); desktop.kill(); }
+});
+
+test('pooled catalog survives retirement, cold concurrent reads start one writer, updates fence sleep', async t => {
+  const {createWorkerPool} = await import('../adapters/worker-pool.mjs');
+  const {realpathSync} = await import('node:fs');
+  const state = realpathSync(fixtureDir(join(tmpdir(), 'cb-state-')));
+  const home = fakeHome();
+  const project = realpathSync(fixtureDir(join(tmpdir(), 'cb-project-')));
+  const engine = 'claude-desktop';
+  const options = {engine, project, state, cwd:state, script:HOST,
+    args:['serve','--engine',engine,'--state',state,'--project',project,'--executable',process.execPath],
+    env:{HOME:home, USERPROFILE:home, PATH:process.env.PATH, WORKER_LOCAL_TOKEN:TOKEN}};
+  let starts = 0;
+  const pool = await createWorkerPool({idleMs:0,onChild:()=>{ starts++; }});
+  t.after(()=>pool.close());
+  const slot = await pool.add(options);
+  const get = async (path,headers={},body) => {
+    const response = await fetch(pool.url + '/local/v1/' + path, {headers:{authorization:'Bearer '+TOKEN,...headers},
+      method:body?'POST':'GET',body:body && JSON.stringify(body)});
+    return response.json();
+  };
+  const id = await get('identity');
+  assert.ok(id.storeId);
+  assert.deepEqual(await pool.sweep(), [true]);
+  assert.equal(slot.status,'sleeping');
+  assert.equal((await get('identity')).storeId,id.storeId);
+  assert.equal((await get('engines')).items[0].engineId,engine);
+  assert.equal((await get('projects')).items[0].projectId,'workspace');
+  assert.equal((await get('history',{authorization:'Bearer wrong'})).code,'LOCAL_AUTH_REQUIRED');
+  assert.equal((await get('history',{'x-worker-local-store':'other'})).code,'LOCAL_SOURCE_IDENTITY_CHANGED');
+  const lock = await get('update-reservation',{}, {operationId:'idle-update'});
+  assert.equal(lock.state, 'held');
+  assert.equal(lock.bootId, id.bootId);
+  assert.equal((await get('history')).code,'UPDATE_RESERVED');
+  assert.equal(await slot.retire(), false);
+  await get('update-reservation/release',{}, {operationId:'idle-update'});
+  assert.deepEqual(await get('workbench/attention?engine=claude-desktop&projectId=workspace'),{items:[]});
+  await assert.rejects(pool.add({...options,env:{...options.env,WORKER_LOCAL_TOKEN:TOKEN+'2'}}),/INVALID_WORKER_BINDING/);
+  assert.equal(starts,1);
+  const results = await Promise.all(Array.from({length:5},()=>get('history?limit=10')));
+  for (const r of results) assert.equal(r.items[0].title,'App 会话标题');
+  assert.equal(starts,2);
+  assert.equal((await get('identity')).storeId,id.storeId);
+  assert.notEqual((await get('identity')).bootId,id.bootId);
+  assert.equal((await get('update-reservation',{}, {operationId:'update'})).state,'held');
+  assert.deepEqual(await pool.sweep(), [false]);
+  assert.equal(slot.status,'running');
+  await get('update-reservation/release',{}, {operationId:'update'});
+  assert.ok(await slot.retire());
+  assert.equal((await get('identity')).code,'LOCAL_AUTH_REQUIRED');
+  assert.equal((await pool.add(options)).status,'sleeping');
+  assert.equal(starts,2);
+});
+
+
+test('stdio supervisor isolates stores, respects a held lease and refuses a changed ledger', async t => {
+  const {realpathSync, copyFileSync} = await import('node:fs');
+  const {createInterface} = await import('node:readline');
+  const root = realpathSync(fixtureDir(join(tmpdir(),'pool-stdio-')));
+  const adapters = join(root,'adapters');
+  mkdirSync(adapters);
+  for (const name of ['pool-stdio.mjs','worker-pool.mjs'])
+    copyFileSync(join(ADAPTERS,name),join(adapters,name));
+  // Import the fixture host with its real adapter tree.
+  writeFileSync(join(root,'cli-bridge.mjs'), 'import '+JSON.stringify(pathToFileURL(HOST).href));
+  const proc = spawnFixture(process.execPath,[join(adapters,'pool-stdio.mjs')],{stdio:['pipe','pipe','inherit']});
+  t.after(()=>proc.kill());
+  const lines = createInterface({input:proc.stdout})[Symbol.asyncIterator]();
+  let id = 0;
+  async function control(key, add, lease) {
+    proc.stdin.write(JSON.stringify({id:++id,key,add,lease})+'\n');
+    const reply = JSON.parse((await lines.next()).value);
+    assert.equal(reply.id,id);
+    return reply;
+  }
+  const home = fakeHome();
+  const config = key => {
+    const state = join(root,key), engine = 'claude-desktop';
+    return {state,engine,project:root,cwd:root,
+      args:['serve','--engine',engine,'--state',state,'--project',root,'--executable',process.execPath],
+      env:{HOME:home,USERPROFILE:home,PATH:process.env.PATH,WORKER_LOCAL_TOKEN:TOKEN+key}};
+  };
+  const a = await control('a',config('a'));
+  const b = await control('b',config('b'));
+  assert.ok(a.ok && b.ok);
+  assert.equal(a.port,b.port);
+  const call = async (key,path='identity',body) => {
+    const res = await fetch('http://127.0.0.1:'+a.port+'/local/v1/'+path,{
+      method:body?'POST':'GET',headers:{authorization:'Bearer '+TOKEN+key},
+      body:body && JSON.stringify(body)});
+    return res.json();
+  };
+  const first = await call('a'), second = await call('b');
+  assert.notEqual(first.storeId,second.storeId);
+  assert.equal((await call('a','update-reservation',{operationId:'refresh'})).state,'held');
+  assert.equal((await control('a')).ok,false);
+  assert.equal((await control('a',null,'refresh')).ok,true);
+  assert.equal((await call('a')).code,'LOCAL_AUTH_REQUIRED');
+  assert.equal((await call('b')).storeId,second.storeId);
+  const file = join(root,'b','ledger.json');
+  const swapped = JSON.stringify({storeId:first.storeId});
+  writeFileSync(file,swapped);
+  assert.equal((await call('b','history')).code,'LOCAL_SOURCE_UNAVAILABLE');
+  assert.equal(readFileSync(file,'utf8'),swapped);
+  proc.stdin.end();
+});
+
+
+test('many read-only workspaces keep a bounded warm set and recover a crashed reader', async t => {
+  const {createWorkerPool} = await import('../adapters/worker-pool.mjs');
+  const {realpathSync} = await import('node:fs');
+  const {once} = await import('node:events');
+  const root = realpathSync(fixtureDir(join(tmpdir(),'pool-reads-')));
+  const home = fakeHome();
+  let latest;
+  const pool = await createWorkerPool({warmReaders:1,onChild:child=>{latest=child;}});
+  t.after(()=>pool.close());
+  const slots = [];
+  const get = async i => {
+    const response = await fetch(pool.url+'/local/v1/history',{headers:{authorization:'Bearer '+TOKEN+i}});
+    assert.equal(response.status,200);
+    return response.json();
+  };
+  for (let i=0;i<3;i++) {
+    const state = join(root,String(i));
+    mkdirSync(state);
+    const engine = 'claude-desktop';
+    slots.push(await pool.add({script:HOST,engine,state,project:root,cwd:root,
+      args:['serve','--engine',engine,'--state',state,'--project',root,'--executable',process.execPath],
+      env:{HOME:home,USERPROFILE:home,PATH:process.env.PATH,WORKER_LOCAL_TOKEN:TOKEN+i}}));
+    await get(i);
+  }
+  await pool.sweep();
+  assert.deepEqual(slots.map(s=>s.status),['sleeping','sleeping','running']);
+  const crashed = latest;
+  const exited = once(crashed,'exit');
+  crashed.kill();
+  await exited;
+  assert.equal((await get(2)).items[0].title,'App 会话标题');
+  assert.notEqual(latest,crashed);
 });

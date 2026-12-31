@@ -69,7 +69,9 @@ for (let i = 1; i < args.length; i += 2) opt[args[i].replace(/^--/, '')] = args[
 
 const ENGINE = opt.engine ?? '';
 const STATE_DIR = opt.state ?? '';
-const PORT = Number(opt.port ?? 0);
+// Only an owned IPC child may ask the kernel for an ephemeral port.
+const managed = opt['managed-ipc'] === '1' && typeof process.send === 'function';
+let PORT = Number(opt.port ?? 0);
 const PROJECT_DIR = opt.project ? resolve(opt.project) : '';
 const PROJECT_ID = opt['project-id'] ?? 'workspace';
 const TOKEN = process.env.WORKER_LOCAL_TOKEN ?? '';
@@ -1631,7 +1633,7 @@ if (cmd === 'history') {
 // listing/transcripts/adoption and answers side questions through whichever
 // real engine the asker picks.
 if (!ENGINES[ENGINE] && !STORES[ENGINE]) { console.error(`unknown --engine ${ENGINE}`); process.exit(2); }
-if (!STATE_DIR || !PORT || !PROJECT_DIR) { console.error('serve requires --state --port --project'); process.exit(2); }
+if (!STATE_DIR || (!PORT && !managed) || !PROJECT_DIR) { console.error('serve requires --state --port --project'); process.exit(2); }
 if (TOKEN.length < 24) { console.error('WORKER_LOCAL_TOKEN must be at least 24 chars'); process.exit(2); }
 if (cmd !== 'serve') { console.error('usage: host.mjs serve ...'); process.exit(2); }
 
@@ -1797,6 +1799,9 @@ const LEDGER = join(STATE_DIR, 'ledger.json');
 const ledger = existsSync(LEDGER)
   ? JSON.parse(readFileSync(LEDGER, 'utf8'))
   : { storeId: randomUUID(), tasks: {}, requests: {} };
+// A sleeping binding is pinned to its original ledger. A missing or swapped
+// volume must never cause recovery writes into a different workspace.
+if (managed && opt['expected-store'] && ledger.storeId !== opt['expected-store']) process.exit(2);
 if (!ledger.storeId) ledger.storeId = randomUUID();
 if (!ledger.tasks) ledger.tasks = {};
 if (!ledger.requests) ledger.requests = {};
@@ -4091,7 +4096,7 @@ function reserveUpdate(path, body) {
     updateReservation = undefined;
     return { ...response, state: 'released' };
   }
-  const occupied = live.size > 0 || liveQuestions.size > 0 || activeCompactions.size > 0 || terminals.busy() || Object.values(ledger.tasks).some(task =>
+  const occupied = inFlight > 1 || live.size > 0 || liveQuestions.size > 0 || activeCompactions.size > 0 || terminals.busy() || Object.values(ledger.tasks).some(task =>
     task.quiescent !== true || (!TERMINAL.has(task.state) && task.state !== 'PAUSED' && !idleDraft(task)));
   if (occupied) {
     updateReservation = undefined;
@@ -6171,7 +6176,12 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
   fail('NOT_FOUND', 404);
 };
 
-http.createServer((req, res) => {
+// A retirement fence must not race an earlier read, upload or async dispatch.
+let inFlight = 0;
+const listener = http.createServer((req, res) => {
+  const tracked = req.method !== 'GET' ||
+    !['/local/v1/identity','/local/v1/projects','/local/v1/engines'].includes(req.url);
+  if (tracked) inFlight++;
   const send = (status, obj) => {
     const data = JSON.stringify(obj);
     res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) });
@@ -6221,7 +6231,13 @@ http.createServer((req, res) => {
   })().catch((e) => {
     if (!e.status) console.error('route error:', e);
     send(e.status ?? 500, { code: e.code ?? 'LOCAL_SOURCE_UNAVAILABLE' });
-  });
+  }).finally(() => { if (tracked) inFlight--; });
 }).listen(PORT, '127.0.0.1', () => {
+  if (managed) {
+    PORT = listener.address().port;
+    process.on('disconnect', () => process.exit(0));
+    process.send({ ready: true, port: PORT, storeId: ledger.storeId, bootId: BOOT_ID });
+    return;
+  }
   console.log(`cli-bridge ${ENGINE} store=${ledger.storeId} on 127.0.0.1:${PORT} project=${PROJECT_DIR}`);
 });
