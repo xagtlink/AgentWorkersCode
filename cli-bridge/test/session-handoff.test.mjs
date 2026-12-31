@@ -1,0 +1,84 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { fixtureDir } from './fixture-resources.mjs';
+import { archive, unpack } from '../adapters/handoff-zip.mjs';
+import { handoffPage, logRows } from '../adapters/session-handoff.mjs';
+
+const envelope = { engine: 'codex', sessionId: 'demo-01' };
+const request = { count: 10, files: true, index: 0 };
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+const payload = row => JSON.stringify({ type: 'response_item', payload: row });
+const message = (role, text) => payload({ type: 'message', role, content: [{ type: 'input_text', text }] });
+
+test('links only bound originals, embedded user images and delivered copies, preserving referenced earlier files', async () => {
+  const root = fixtureDir('handoff-');
+  const input = join(root, 'input'), output = join(root, 'output'), code = join(root, 'code');
+  writeFileSync(input, 'table');
+  writeFileSync(output, 'report');
+  writeFileSync(code, 'secret');
+  const rows = logRows([
+    message('user', 'old request'),
+    message('assistant', 'discard me'),
+    ...Array.from({length: 7}, (_, i) => message('user', 'task ' + i)),
+    payload({ type: 'message', role: 'user', content: [
+      { type:'input_text', text:'<image name=[Image #1] path="local.png">' },
+      { type:'input_image', image_url:'data:image/png;base64,aWNvbg==' },
+      { type:'input_text', text:'</image>' },
+    ] }),
+    message('user', 'use 表.xlsx and read ' + code),
+    payload({ type: 'function_call', name: 'Read', arguments: 'private raw input' }),
+    payload({ type: 'function_call_output', output: 'private raw output' }),
+    message('assistant', 'done'),
+  ].join('\n'), true);
+  const context = {
+    rows, tasks: [{ publicMessages: [{role:'user',text:'old request',sourceRequestKey:'start'}],
+      materialTurns: [{key:'start', refs:[{key:'first',name:'表.xlsx',size:5,sha256:digest('table')}]}] }],
+    uploads: { first: { state:'SEALED', path:input, name:'表.xlsx', sizeBytes:5, sha256:digest('table') },
+      other: { state:'SEALED', path:code, name:'private', sizeBytes:6, sha256:digest('secret') } },
+    deliveries: [{name:'report.pdf', staged:output, size:6, sha256:digest('report')},
+      {name:'lost.pdf', staged:code, size:6, sha256:digest('changed')}],
+  };
+  const page = await handoffPage(request, envelope, () => context, assert.fail);
+  assert.equal(page.missing, 1);
+  const dir = unpack(Buffer.from(page.dataBase64, 'base64'), root);
+  const md = readFileSync(join(dir, 'conversation.md'), 'utf8');
+  assert.doesNotMatch(md, /old request|discard me|private raw|local.png/);
+  assert.match(md, /原件不可用 · lost.pdf/);
+  assert.match(md, /操作 · Read/);
+  assert.deepEqual([...md.matchAll(/\]\(([^)]+)\)/g)].map(m => readFileSync(join(dir,m[1]),'utf8')),
+    ['table','icon','report']);
+});
+
+test('document snapshots, generated images, empty and oversized materials are explicit', async () => {
+  const lines = [{ type:'user', message:{ content:'see attachment' } },
+    { type:'attachment', attachment:{ type:'file', filename:'sample.txt',
+      content:{file:{content:'a line',startLine:1,numLines:1,totalLines:5}} } },
+    { payload:{type:'image_generation_call',result:'ZmlsZQ=='} },
+    { type:'user', message:{content:[{type:'document',source:{type:'url',url:'https://example.invalid'}}]} }];
+  const rows = logRows(lines.map(row => JSON.stringify(row)).join('\n'), true);
+  const context = {rows, tasks:[], deliveries:[]};
+  const page = await handoffPage(request, envelope, () => context, assert.fail);
+  const dir = unpack(Buffer.from(page.dataBase64, 'base64'), fixtureDir('docs-'));
+  const md = readFileSync(join(dir, 'conversation.md'), 'utf8');
+  assert.match(md, /仅保留会话片段/);
+  assert.equal(readFileSync(join(dir, 'outputs/2-generated.png'),'utf8'), 'file');
+  assert.equal(page.missing, 1);
+  assert.throws(() => archive([['conversation.md', Buffer.alloc(20 << 20)]]), /MATERIAL_TOO_LARGE/);
+});
+
+test('unpack rejects unexpected paths, altered content, extra records and truncated archives before writing', () => {
+  const root = fixtureDir('safe-');
+  const md = ['conversation.md', Buffer.from('message')];
+  for (const path of ['../bad','C:\\bad','images/../bad','images/1-bad.exe:stream','other/1-abc','images/2-bad.png']) {
+    assert.throws(() => unpack(archive([md, [path, Buffer.from('x')]]), root), /INVALID_MATERIAL/);
+  }
+  const bytes = archive([md]);
+  assert.throws(() => unpack(bytes.subarray(0,-1), root), /INVALID_MATERIAL/);
+  assert.throws(() => unpack(Buffer.concat([bytes,bytes]), root), /INVALID_MATERIAL/);
+  bytes[bytes.indexOf('message')] ^= 1;
+  assert.throws(() => unpack(bytes, root), /INVALID_MATERIAL/);
+  assert.deepEqual(readdirSync(root), []);
+});

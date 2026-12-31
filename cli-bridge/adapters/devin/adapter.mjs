@@ -53,6 +53,37 @@ const sessions = ({ id, limit, before } = {}) => {
   finally { try { handle.close(); } catch {} }
 };
 
+// The current chain, including image-only messages. Never attach images from
+// abandoned alternatives or tool nodes merely because the session id matches.
+const handoffRows = (id, files) => {
+  const handle = db();
+  if (!handle) return null;
+  try {
+    if (!handle.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name='main_chain_id'").get()) {
+      return transcript(id, false, true);
+    }
+    let node = handle.prepare('SELECT main_chain_id FROM sessions WHERE id=? AND hidden=0').get(id)?.main_chain_id;
+    const read = handle.prepare('SELECT chat_message, created_at, parent_node_id FROM message_nodes WHERE session_id=? AND node_id=?');
+    const rows = [], seen = new Set();
+    while (node && !seen.has(node)) {
+      seen.add(node);
+      const row = read.get(id, node);
+      if (!row) break;
+      node = row.parent_node_id;
+      const m = JSON.parse(row.chat_message);
+      if (!['user','assistant'].includes(m.role)) continue;
+      const images = m.role === 'user' && Array.isArray(m.images) ? m.images : [];
+      const text = String(m.content ?? '').trim();
+      if (!text && !images.length) continue;
+      rows.push({ role: m.role, text, occurredAt: at(row.created_at), hasFiles: !!images.length,
+        parts: files ? images.map(i => ({ data: i.base64_data, mime: i.mime_type,
+          name: 'session.' + ({ 'image/jpeg':'jpg', 'image/webp':'webp' }[i.mime_type] ?? 'png'), copy: true })) : [] });
+    }
+    return rows.reverse();
+  } catch { return null; }
+  finally { handle.close(); }
+};
+
 const transcript = (id, _mine, dated = false) => {
   const handle = db();
   if (!handle) return null;
@@ -208,6 +239,7 @@ export default {
       finally { handle.close(); }
     },
     sessions,
+    handoffRows,
     transcript,
     row: (id) => sessions({ id, limit: 1 })[0],
   },

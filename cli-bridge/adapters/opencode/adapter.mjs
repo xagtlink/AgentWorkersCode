@@ -64,7 +64,14 @@ const sessions = ({ id, limit, before } = {}) => {
   finally { try { handle.close(); } catch {} }
 };
 
-const transcript = (id) => {
+const inlinePart = p => {
+  const url = typeof p.url === 'string' ? p.url : '';
+  const mime = p.mime || url.split(';',1)[0].slice(5);
+  return { name: p.filename || 'session.' + ({'image/jpeg':'jpg','image/png':'png','image/webp':'webp'}[mime] ?? 'bin'),
+    mime, copy: true, data: url.startsWith('data:') ? url.split(';base64,')[1] : undefined };
+};
+
+const transcript = (id, handoff = false, files = false) => {
   const handle = db();
   if (!handle) return null;
   try {
@@ -72,7 +79,24 @@ const transcript = (id) => {
     // v1: message.data carries role; part.data carries typed blocks — text
     // parts only. part.session_id denormalizes the join key.
     if (tableExists(handle, 'message') && tableExists(handle, 'part')) {
-      for (const r of handle.prepare(
+      if (handoff) {
+        const byMessage = new Map();
+        const parts = handle.prepare(`SELECT m.id, p.time_created AS t, json_extract(m.data, '$.role') AS role, p.data
+          FROM part p JOIN message m ON m.id = p.message_id AND m.session_id=p.session_id
+          WHERE p.session_id = ? AND json_extract(p.data, '$.type') IN ('text','file') ORDER BY p.time_created, p.id`);
+        for (const r of parts.iterate(id)) {
+          if (!['user','assistant'].includes(r.role)) continue;
+          const p = JSON.parse(r.data);
+          if (p.synthetic || p.ignored) continue;
+          const row = byMessage.get(r.id) ?? { t: r.t, role: r.role, text: '', parts: [] };
+          if (p.type === 'file') {
+            row.hasFiles = true;
+            if (files) row.parts.push(inlinePart(p));
+          } else if (typeof p.text === 'string') row.text += (row.text ? '\n' : '') + p.text;
+          byMessage.set(r.id, row);
+        }
+        items.push(...byMessage.values());
+      } else for (const r of handle.prepare(
         `SELECT p.time_created AS t,
                 json_extract(m.data, '$.role') AS role,
                 json_extract(p.data, '$.text') AS text
@@ -94,7 +118,10 @@ const transcript = (id) => {
          ORDER BY COALESCE(seq, time_created), id`).all(id)) {
         let d;
         try { d = JSON.parse(r.data); } catch { continue; }
-        if (r.type === 'user' && typeof d.text === 'string' && d.text.trim()) {
+        if (handoff && r.type === 'user' && Array.isArray(d.files) && d.files.length) {
+          items.push({ t: r.t ?? 0, role: 'user', text: String(d.text ?? ''), hasFiles: true,
+            parts: files ? d.files.map(inlinePart) : [] });
+        } else if (r.type === 'user' && typeof d.text === 'string' && d.text.trim()) {
           items.push({ t: r.t ?? 0, role: 'user', text: d.text });
         } else if (r.type === 'assistant') {
           for (const c of d.content ?? []) {
@@ -105,7 +132,7 @@ const transcript = (id) => {
       }
     }
     items.sort((a, b) => a.t - b.t);
-    return items.map(({ role, text }) => ({ role, text }));
+    return handoff ? items : items.map(({ role, text }) => ({ role, text }));
   } catch { return null; }
   finally { try { handle.close(); } catch {} }
 };
@@ -233,7 +260,8 @@ export default {
       finally { handle.close(); }
     },
     sessions,
-    transcript,
+    transcript: id => transcript(id),
+    handoffRows: (id, files) => transcript(id, true, files),
     row: (id) => sessions({ id, limit: 1 })[0],
   },
 };
