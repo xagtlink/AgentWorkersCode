@@ -49,6 +49,13 @@ test('a source produces one bounded preview, reusable across calls', {
     assert.equal(dimensions(a.bytes).width, 440);
     assert.deepEqual(await thumbnail(root, original), a);
     assert.equal((await readdir(join(root, 'image-previews-v1'))).length, 1);
+    // At native resolution a square of random pixels exceeds 96 KiB
+    // with the default encoder on macOS. A smaller second pass must fit.
+    const dense = await thumbnail(root, png(440,440));
+    assert.ok(dense && dense.bytes.length <= 96 * 1024);
+    assert.ok(dimensions(dense.bytes).width <= 440);
+    const narrow = await thumbnail(root, png(225,220));
+    assert.ok(narrow && dimensions(narrow.bytes).width <= 225);
   } finally {
     await rm(root, {recursive:true,force:true});
   }
