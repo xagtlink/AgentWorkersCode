@@ -767,6 +767,15 @@ test('phone Codex Desktop shows recorded user images on their own message', asyn
     const image = await h.call(endpoint + '&imageRef=' + refs[1] + '&imageIndex=0');
     assert.equal(image.status, 200, image.text);
     assert.equal(image.body.image.data, png);
+    const version = page.body.items[1].imageVersions[refs[1]];
+    assert.equal(version.width, 1);
+    assert.equal(version.sha256, image.body.image.sha256);
+    const preview = endpoint + '&imageRef=' + refs[1] + '&imageVariant=thumbnail&imageIndex=';
+    assert.equal((await h.call(preview + '1')).status, 400);
+    const small = (await h.call(preview + '0')).body.image;
+    assert.equal(small.variant, 'original');
+    assert.equal(small.sourceSHA256, version.sha256);
+    assert.equal(small.data, png);
   } finally { h.close(); }
 });
 

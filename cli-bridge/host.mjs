@@ -56,6 +56,7 @@ import { nativeImages } from './adapters/workbench-images.mjs';
 import { workbenchExtensions, sessionExtensions } from './adapters/workbench-extensions.mjs';
 import { readTurnReview } from './adapters/turn-review.mjs';
 import { turnStatus } from './adapters/turn-status.mjs';
+import { thumbnail } from './adapters/image-preview.mjs';
 import { desktopProjection, readDesktopTranscript, desktopReview, desktopImage } from './adapters/desktop-transcript.mjs';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
@@ -4614,6 +4615,9 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         fail('INVALID_REQUEST', 400);
       }
     }
+    const variant = query.get('imageVariant');
+    if (variant !== null && (variant !== 'thumbnail' || imageIndex !== '0' || !imageRef ||
+        query.getAll('imageVariant').length !== 1)) fail('INVALID_REQUEST', 400);
     const detail = reviewTurn !== null || imageRef !== null || imageIndex !== null;
     if (detail && (!mobileDesktop || before !== undefined || after !== undefined || wait !== undefined
         || (reviewTurn !== null && (!/^[\w.-]{1,128}$/.test(reviewTurn) || imageRef !== null || imageIndex !== null))
@@ -4703,6 +4707,15 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         const review = desktopReview(mobile, reviewTurn);
         if (!review) fail('DESKTOP_REVIEW_UNAVAILABLE', 404);
         return { ...envelope, items: [], review };
+      }
+      const source = mobile.images.get(imageRef);
+      if (variant && source) {
+        const result = await thumbnail(STATE_DIR, source);
+        if (!result) fail('DESKTOP_IMAGE_UNAVAILABLE', 404);
+        return { ...envelope, items: [], image: {
+          ...desktopImage(mobile, imageRef, 0, result),
+          variant: result === source ? 'original' : 'thumbnail', sourceSHA256: source.digest,
+        } };
       }
       const image = desktopImage(mobile, imageRef, Number(imageIndex));
       if (!image) fail('DESKTOP_IMAGE_UNAVAILABLE', 404);
@@ -4832,6 +4845,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         ...(typeof m.occurredAt === 'string' ? {occurredAt:m.occurredAt} : {}),
         ...(mobileDesktop && typeof m.turnStartedAt === 'string' ? {turnStartedAt:m.turnStartedAt} : {}),
         ...(mobileDesktop && m.userImages ? {userImages:m.userImages} : {}),
+        ...(mobileDesktop && m.imageVersions ? {imageVersions:m.imageVersions} : {}),
         ...(mobileDesktop && m.final ? {final:true} : {}),
         ...(mobileDesktop && m.kind === 'command' ? {action:m.action, status:m.status, exitCode:m.exitCode,
           commandName:m.commandName, commandArguments:m.commandArguments} : {}),
