@@ -104,16 +104,28 @@ const PI_DEFAULT_MODEL = 'deepseek-v4.1-flash';
 // The model the wrapped CLI is ACTUALLY configured with — the catalog must
 // show what the vendor CLI will really run, not a hardcoded guess.
 const isClaudeEngine = ENGINE === "claude" || ENGINE === "claude-desktop";
+// Read only the active root settings. An unused provider table (or a
+// project's model) is not evidence that the CLI is using a custom route.
+function codexPreferences() {
+  try {
+    const toml = readFileSync(cliSettingsPath('codex'), 'utf8');
+    const root = toml.split(/^\s*\[/m, 1)[0];
+    const value = key => root.match(new RegExp(`^\\s*${key}\\s*=\\s*(["'])([^"']+)\\1`, 'm'))?.[2];
+    const provider = value('model_provider');
+    const baseURL = value('openai_base_url') || value('chatgpt_base_url');
+    const custom = (provider && provider !== 'openai') || !!baseURL || process.env.XAGT_CC_MODE === 'proxy';
+    return { model: value('model'), provider, custom, baseURL, toml };
+  } catch { return {}; }
+}
 const cliConfiguredModel = () => {
   try {
     if (isClaudeEngine)
       return JSON.parse(readFileSync(cliSettingsPath('claude'), 'utf8'))?.model || null;
-    if (ENGINE === 'codex')
-      return readFileSync(cliSettingsPath('codex'), 'utf8')
-        .match(/^model\s*=\s*"([^"]+)"/m)?.[1] ?? null;
+    if (ENGINE === 'codex') return codexPreferences().model ?? null;
   } catch { /* unreadable config — caller falls back */ }
   return null;
 };
+
 // Live catalogs — what the CLI's own model pickers actually offer on this
 // machine. codex: `codex debug models` renders the account catalog (the same
 // source the TUI /model picker uses). claude: the configured endpoint's
@@ -175,7 +187,8 @@ const liveModels = () => {
 const modelCatalog = (desktop = ENGINE === 'claude-desktop' ? ccDesktopCatalog() : undefined) => {
   if (desktop) return desktop.models;
   if (ENGINES[ENGINE]?.modelCatalog) return ENGINES[ENGINE].modelCatalog(PROJECT_DIR);
-  const configured = cliConfiguredModel();
+  const codex = ENGINE === 'codex' ? codexPreferences() : null;
+  const configured = codex ? codex.model : cliConfiguredModel();
   const live = liveModels();
   let entries = live?.length ? [...live] : (() => {
     const defaults = { codex: [configured ?? CODEX_DEFAULT_MODEL], pi: [MODEL || PI_DEFAULT_MODEL],
@@ -189,7 +202,9 @@ const modelCatalog = (desktop = ENGINE === 'claude-desktop' ? ccDesktopCatalog()
   try { const parsed = JSON.parse(process.env.CLI_BRIDGE_MODELS ?? '[]'); if (Array.isArray(parsed)) extra = parsed; } catch { /* malformed catalog ignored */ }
   for (const n of extra.filter(n => typeof n === 'string' && !entries.some(e => e.modelRef === n)))
     entries.push({ modelRef: n, displayName: n, imageInput: false });
-  if(ENGINE==='codex' && configured && !entries.some(m=>m.modelRef===configured))
+  // A successful account probe supersedes a stale config.toml default.
+  // Custom endpoints may offer private models outside the account catalog.
+  if (codex?.custom && configured && !entries.some(m => m.modelRef === configured))
     entries.unshift({modelRef:configured,displayName:configured,efforts:['minimal','low','medium','high','xhigh']});
   if (MODEL && !entries.some(e => e.modelRef === MODEL))
     entries.unshift({ modelRef: MODEL, displayName: MODEL, imageInput: false });
@@ -197,6 +212,10 @@ const modelCatalog = (desktop = ENGINE === 'claude-desktop' ? ccDesktopCatalog()
   if (configured) entries.sort((a, b) => (a.modelRef === configured ? -1 : b.modelRef === configured ? 1 : 0));
   return entries;
 };
+
+// Use the same choice for an implicit new turn and the phone picker.
+// Explicit requests are checked against the catalog before dispatch.
+const codexDefault = () => MODEL || modelCatalog()[0]?.modelRef || CODEX_DEFAULT_MODEL;
 
 // ~/.agent-gateway/agent-hooks.json records what install.py registered —
 // OUR record, read-only here. The bridge never writes the engine's global
@@ -575,7 +594,7 @@ const ENGINES = {
       const inj = sessionHook('codex');
       const sandbox = mode === 'open' ? 'danger-full-access' : 'workspace-write';
       const model = task?.model ?? (task?.sharedSession && sessionId ? undefined
-        : MODEL || cliConfiguredModel() || CODEX_DEFAULT_MODEL);
+        : codexDefault());
       return [
         ...(sessionId
           ? ['exec', 'resume', sessionId, instruction, '--json', '--skip-git-repo-check',
@@ -2393,7 +2412,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
       ...(route?.modelProvider ? { modelProvider:route.modelProvider } : {}),
       ...(route?.chatgpt ? { chatgptPin:t.workbenchProvider, fullAccess:t.accessMode === 'open' } : {}),
       ...(executionApproval ? { executionCard: { module: mcpFilesEntry(), env: SPAWN_CTX.files.env(t.taskId) } } : {}),
-      cwd, prompt, images, extraPaths, hookStates: botGlobalHookStates(), sessionId: t.nativeSessionId, effort: t.effort, model: t.model ?? (MODEL || cliConfiguredModel() || CODEX_DEFAULT_MODEL) }));
+      cwd, prompt, images, extraPaths, hookStates: botGlobalHookStates(), sessionId: t.nativeSessionId, effort: t.effort, model: t.model ?? codexDefault() }));
   }
   live.set(t.taskId, child);
   t.state = 'RUNNING';
@@ -3969,12 +3988,11 @@ const currentProvider = cc => {
         return 'Anthropic 官方';
       }
       if (ENGINE === 'codex') {
-        const toml = readFileSync(cliSettingsPath('codex'), 'utf8');
-        const active = toml.match(/model_provider\s*=\s*"([^"]+)"/)?.[1];
+        const { toml = '', provider: active, baseURL } = codexPreferences();
         const section = active && toml.match(new RegExp(`\\[model_providers\\.${active.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\][^\\[]*`))?.[0];
-        const url = (section ?? toml).match(/base_url\s*=\s*"([^"]+)"/)?.[1];
+        const url = section?.match(/base_url\s*=\s*"([^"]+)"/)?.[1] ?? baseURL;
         if (url) return new URL(url).host;
-        const mode = JSON.parse(readFileSync(join(homedir(), '.codex', 'auth.json'), 'utf8'))?.auth_mode;
+        const mode = JSON.parse(readFileSync(join(dirname(cliSettingsPath('codex')), 'auth.json'), 'utf8'))?.auth_mode;
         if (mode === 'chatgpt') return 'ChatGPT 账户';
         if (mode === 'apikey') return 'OpenAI API';
       }
@@ -5574,7 +5592,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     const previousModel = sharedSession && resumeId && !tuiTarget && !engine?.nativeTransport ? recordedSessionModel(originalFile, ENGINE) : {};
     // Only explicit overrides should change a resumed desktop thread.
     const chosenModel = body.model ?? (sharedSession && resumeId && ENGINE === 'codex-desktop' ? undefined
-      : body.workbenchProvider ? (ENGINE === 'codex' ? cliConfiguredModel() : undefined) : previousModel.actualModel);
+      : body.workbenchProvider ? (ENGINE === 'codex' ? codexDefault() : undefined) : previousModel.actualModel);
     // An idle Codex resume launches another process. Carry the recorded effort
     // across that boundary when the caller keeps the same model.
     const chosenEffort = body.effort ?? (!body.workbenchProvider && ENGINE === 'codex' && chosenModel === previousModel.actualModel
