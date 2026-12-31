@@ -159,7 +159,7 @@ export default {
   },
   supported: () => true,
   spawn: {
-    bin: process.execPath, nativeTransport: true, available,
+    bin: process.execPath, nativeTransport: true, cancelOverIpc: true, available,
     version: () => execFileSync(process.execPath, [WRAPPER, '--version'], { encoding: 'utf8', timeout: 20000 }).trim(),
     modelCatalog: catalog, compact: compactGrok,
     argv: (instruction, sessionId, task, ctx) => [WRAPPER, JSON.stringify({

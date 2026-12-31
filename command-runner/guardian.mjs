@@ -3,7 +3,9 @@ import {spawn, spawnSync} from 'node:child_process';
 let child, configured = false, stopping = false, escaped = false, observationFailed = false;
 const known = new Map([[process.pid,null]]);
 const pgid = process.pid;
+const windows = process.platform === 'win32';
 function census() {
+  if (windows) return; // The parent holds and queries the Job for this guardian.
   const result = spawnSync('/bin/ps', ['-axo', 'pid=,ppid=,pgid=,stat=,lstart='], {encoding: 'utf8', env: {PATH: '/usr/bin:/bin'}, timeout: 2000});
   if (result.status !== 0) {observationFailed=true;return;}
   const rows = result.stdout.trim().split('\n').map(line => {
@@ -23,6 +25,7 @@ function census() {
 function message(value) { if (process.connected) process.send(value, () => {}); }
 function terminate() {
   if (stopping) return; stopping = true;
+  if (windows) process.exit(1); // Parent exit closes the non-inherited Job handle.
   census();
   // This process retains the group's identity until the kill, avoiding PID reuse.
   const kill=()=>{try { process.kill(-pgid, 'SIGKILL'); } catch { process.exit(1); }};
@@ -35,7 +38,7 @@ process.on('message', m => {
   if (m.type !== 'run' || configured || stopping) return;
   configured = true;
   try {
-    child = spawn(m.argv[0], m.argv.slice(1), {cwd: m.cwd, env: m.environment, stdio: ['ignore', 'pipe', 'pipe']});
+    child = spawn(m.argv[0], m.argv.slice(1), {cwd: m.cwd, env: m.environment, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']});
     if(child.pid)known.set(child.pid,null);
     child.stdout.on('data', b => message({type: 'output', stream: 'stdout', bytes: b.toString('base64')}));
     child.stderr.on('data', b => message({type: 'output', stream: 'stderr', bytes: b.toString('base64')}));
@@ -43,5 +46,5 @@ process.on('message', m => {
     child.once('close', (exitCode, signal) => { census(); message({type: 'result', exitCode, signal, escaped, observationFailed}); });
   } catch { message({type: 'result', exitCode: null, signal: null, escaped, observationFailed, launchFailed: true}); }
 });
-setInterval(census, 100).unref();
+if (!windows) setInterval(census, 100).unref();
 message({type: 'ready', pgid});

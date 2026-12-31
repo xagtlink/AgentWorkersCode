@@ -3,7 +3,7 @@ import {createServer} from 'node:http';
 import {fork} from 'node:child_process';
 import {randomUUID, timingSafeEqual, createHash} from 'node:crypto';
 import {mkdirSync, realpathSync, statSync} from 'node:fs';
-import {join, resolve, relative, isAbsolute} from 'node:path';
+import {join, resolve, relative, isAbsolute, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {StringDecoder} from 'node:string_decoder';
 
@@ -17,7 +17,23 @@ function canonical(v) {
   if (v && typeof v === 'object') return '{' + Object.keys(v).sort().map(k => JSON.stringify(k)+':'+canonical(v[k])).join(',') + '}';
   return JSON.stringify(v);
 }
-const inside = (root, path) => { const r = relative(root, path); return r === '' || (!isAbsolute(r) && r !== '..' && !r.startsWith('../')); };
+const windows = process.platform === 'win32';
+// Use the same non-inheritable, kill-on-close Job as the Windows Pi host.
+// POSIX runners remain standalone. Never fall back to PID-only tracking.
+const WindowsJob = windows ? (await import('../pi/dist/control/ownership.js')).WindowsJob : null;
+const inside = (root, path) => { const r = relative(root, path); return r === '' || (!isAbsolute(r) && r !== '..' && !r.startsWith('..' + sep)); };
+function shellArgs(shell) {
+  if (!shell || typeof shell.script !== 'string' || !shell.script.trim() ||
+      shell.script.length > 32768 || shell.script.includes('\0')) fail('INVALID_SHELL');
+  if (windows) {
+    if ((shell.executable ?? 'powershell.exe') !== 'powershell.exe') fail('INVALID_SHELL');
+    const exe = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    return [exe, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', shell.script];
+  }
+  const exe = shell.executable ?? '/bin/bash';
+  if (!['/bin/bash','/bin/zsh','/bin/sh'].includes(exe)) fail('INVALID_SHELL');
+  return [exe, '-c', shell.script];
+}
 const secretName = k => /KEY|TOKEN|PASSWORD|SECRET|CREDENTIAL|AUTH/i.test(k) || /^(MODEL_|LLM_|WORKER_|PAC_|ACS_|DYLD_|LD_|GIT_CONFIG|NODE_OPTIONS$|BASH_ENV$|ENV$)/i.test(k);
 const internalKey=(...parts)=>createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 const neverDispatchedProof=()=>({scope:'REGISTERED_PROCESS_GROUP',groupExited:true,neverDispatched:true,arbitraryEscapedProcesses:'NOT_PROVEN'});
@@ -84,7 +100,7 @@ export class CommandRunner {
     const kind=b.kind??'command';if(!['command','build','test'].includes(kind))fail('INVALID_COMMAND_KIND');
     let argv;if(b.argv!==undefined&&b.shell!==undefined)fail('COMMAND_SHAPE_CONFLICT');
     if(b.argv!==undefined){if(!Array.isArray(b.argv)||!b.argv.length||b.argv.length>256||b.argv.some(s=>typeof s!=='string'||s.includes('\0')||s.length>32768)||!b.argv[0])fail('INVALID_ARGV');argv=b.argv;}
-    else {const s=b.shell;if(!s||typeof s.script!=='string'||!s.script.trim()||s.script.length>32768||s.script.includes('\0')||!['/bin/bash','/bin/zsh','/bin/sh'].includes(s.executable??'/bin/bash'))fail('INVALID_SHELL');argv=[s.executable??'/bin/bash','-c',s.script];}
+    else argv=shellArgs(b.shell);
     const cwd=realpathSync(resolve(context.workspace,b.cwd??'.'));if(!inside(context.workspace,cwd)||!statSync(cwd).isDirectory())fail('CWD_OUTSIDE_WORKSPACE');
     const timeoutMs=b.timeoutMs??120000;if(!Number.isSafeInteger(timeoutMs)||timeoutMs<100||timeoutMs>600000)fail('INVALID_TIMEOUT');
     const commandId='command-'+randomUUID(),c={commandId,requestKey:b.requestKey,contextId:b.contextId,kind,status:'ACCEPTED',argv,cwd,timeoutMs,binding:context.binding,
@@ -95,6 +111,8 @@ export class CommandRunner {
   environment(context) {
     const env={};for(const k of ['PATH','LANG','LC_ALL','DEVELOPER_DIR','JAVA_HOME','RUSTUP_HOME','CARGO_HOME',...context.envAllowlist])if(!secretName(k)&&process.env[k])env[k]=process.env[k];
     const root=join(this.state,'contexts',context.contextId);Object.assign(env,{HOME:join(root,'home'),TMPDIR:join(root,'tmp'),TMP:join(root,'tmp'),TEMP:join(root,'tmp'),XDG_CACHE_HOME:join(root,'cache'),GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null'});
+    if (windows) Object.assign(env, {USERPROFILE: env.HOME, APPDATA: join(env.HOME,'AppData','Roaming'),
+      LOCALAPPDATA: join(env.HOME,'AppData','Local'), SystemRoot: process.env.SystemRoot, GIT_CONFIG_GLOBAL: 'NUL'});
     return env;
   }
   async dispatch(id) {
@@ -102,7 +120,7 @@ export class CommandRunner {
     if(this.shuttingDown||this.rawContext(c.contextId).closed){c.status='CANCELLED';c.reasonCode='CLOSED_BEFORE_DISPATCH';c.stopProof=neverDispatchedProof();this.save(c);return;}
     c.status='DISPATCHING';this.save(c);
     let guardian;
-    try{guardian=fork(fileURLToPath(new URL('./guardian.mjs',import.meta.url)),[],{detached:true,execArgv:[],env:{},stdio:['ignore','ignore','ignore','ipc']});}
+    try{guardian=fork(fileURLToPath(new URL('./guardian.mjs',import.meta.url)),[],{detached:!windows,windowsHide:true,execArgv:[],env:{},stdio:['ignore','ignore','ignore','ipc']});}
     catch{c.status='UNKNOWN';c.reasonCode='GUARDIAN_START_UNCONFIRMED';this.save(c);return;}
     let done;const completion=new Promise(r=>done=r);
     const live={guardian,done,completion,finishing:false,result:null,cancel:null,seq:0,decoders:{stdout:new StringDecoder('utf8'),stderr:new StringDecoder('utf8')}};this.live.set(id,live);
@@ -113,6 +131,18 @@ export class CommandRunner {
       if(m.type==='ready'){
         c=this.command(id);c.pgid=guardian.pid;
         if(this.shuttingDown||this.rawContext(c.contextId).closed||live.cancel){live.cancel??='CANCELLED';this.save(c);return finish();}
+        if(windows) {
+          // No tool can start until this exact guardian has joined its own Job.
+          try {
+            live.job = new WindowsJob();
+            live.job.assign(guardian.pid);
+            if (live.job.active() !== 1) throw new Error('JOB_ASSIGN_UNCONFIRMED');
+          } catch {
+            live.observationFailed = true;
+            guardian.kill();
+            return finish();
+          }
+        }
         c.status='RUNNING';c.startedAt=new Date().toISOString();this.save(c);
         guardian.send({type:'run',argv:c.argv,cwd:c.cwd,environment:this.environment(this.rawContext(c.contextId))},error=>{if(error)finish();});
         live.timer=setTimeout(()=>{live.cancel='TIMED_OUT';finish();},c.timeoutMs);
@@ -128,18 +158,40 @@ export class CommandRunner {
     const live=this.live.get(id);if(!live||live.finishing)return live?.completion;
     live.finishing=true;clearTimeout(live.timer);
     const child=live.guardian;
-    if(child.connected)try{child.send({type:'stop'},()=>{});}catch{}
     let zero=false;
-    for(let n=0;n<500;n++){
-      if(child.pid){try{process.kill(-child.pid,0);}catch(e){if(e.code==='ESRCH'){zero=true;break;}}}
-      if(n===100&&child.pid)try{process.kill(-child.pid,'SIGKILL');}catch{}
-      await sleep(10);
+    if (windows) {
+      if (live.job) {
+        try {
+          // A child close notification can precede Windows' final Job accounting.
+          // Wait briefly for natural teardown. STOP skips the grace period.
+          if (live.result) {
+            for (let n=0; n<25 && !live.cancel && live.job.active()>1; n++) await sleep(10);
+            if (live.job.active() > 1) live.unsettled = true;
+          }
+          zero = await live.job.stop();
+        } catch { live.observationFailed = true; }
+        finally { live.job.close(); }
+      } else {
+        // The input gate was never opened.
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
+          child.kill();
+          for (let n=0; n<200 && child.exitCode === null && child.signalCode === null; n++) await sleep(10);
+        }
+        zero = !child.pid || child.exitCode !== null || child.signalCode !== null;
+      }
+    } else {
+      if(child.connected)try{child.send({type:'stop'},()=>{});}catch{}
+      for(let n=0;n<500;n++){
+        if(child.pid){try{process.kill(-child.pid,0);}catch(e){if(e.code==='ESRCH'){zero=true;break;}}}
+        if(n===100&&child.pid)try{process.kill(-child.pid,'SIGKILL');}catch{}
+        await sleep(10);
+      }
     }
     const c=this.command(id),result=live.result;c.exitCode=result?.exitCode??null;c.signal=result?.signal??null;
     const detached=live.observedDetached??result?.escaped??false;
     const observationFailed=live.observationFailed||result?.observationFailed||false;
     c.stopProof={scope:'REGISTERED_PROCESS_GROUP',groupExited:zero,observedDetached:detached,observationFailed,arbitraryEscapedProcesses:'NOT_PROVEN'};
-    if(!zero||detached||observationFailed||(!result&&!live.cancel)){c.status='UNKNOWN';c.reasonCode=detached?'DETACHED_PROCESS_OBSERVED':observationFailed?'PROCESS_OBSERVATION_FAILED':'COMMAND_OUTCOME_UNCONFIRMED';}
+    if(!zero||detached||live.unsettled||observationFailed||(!result&&!live.cancel)){c.status='UNKNOWN';c.reasonCode=detached?'DETACHED_PROCESS_OBSERVED':observationFailed?'PROCESS_OBSERVATION_FAILED':'COMMAND_OUTCOME_UNCONFIRMED';}
     else if(live.cancel)c.status=live.cancel;
     else c.status=result.launchFailed?'FAILED':result.exitCode===0?'SUCCEEDED':'FAILED';
     c.finishedAt=new Date().toISOString();this.save(c);this.live.delete(id);live.done(c);return c;

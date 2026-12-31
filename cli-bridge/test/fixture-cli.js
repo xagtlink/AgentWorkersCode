@@ -56,7 +56,9 @@ if (conf.turnEnvLog) appendFileSync(conf.turnEnvLog, JSON.stringify({
 }) + '\n');
 if (conf.pipeHoldMs) {
   spawn(process.execPath, ['-e', `setTimeout(() => {}, ${Number(conf.pipeHoldMs)})`],
-    { stdio: ['ignore', 1, 2], detached: true, windowsHide: true }).unref();
+    // Keep the inherited pipes, but do not pin the disposable project as the
+    // survivor's current directory on Windows.
+    { cwd: __dirname, stdio: ['ignore', 1, 2], detached: true, windowsHide: true }).unref();
 }
 const session = conf.sessionId || randomUUID();
 // noSession — emit init/result rows without session_id so the bridge never

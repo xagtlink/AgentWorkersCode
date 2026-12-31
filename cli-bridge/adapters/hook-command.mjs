@@ -5,20 +5,28 @@ import { fileURLToPath } from 'node:url';
 
 const bundle = fileURLToPath(new URL('../hooks/', import.meta.url));
 const staged = join(homedir(), '.agent-gateway', 'hooks');
-// Packaged Link apps keep their worker under <App>.app/Contents/Resources;
+// Packaged Link apps keep their worker under Contents/Resources or components/cli-bridge;
 // repository/test runs have no bundle. Only a packaged worker compares its
 // own bundle so a Beta/dev worker can never adopt production's global hooks
 // (they would card the production gateway while the task waits on Beta).
-const appBundle = (() => {
-  const match = /^(.*\.app)\/Contents\/Resources\//.exec(fileURLToPath(import.meta.url));
-  return match ? match[1] : null;
-})();
+const modulePath = fileURLToPath(import.meta.url);
+const appBundle = /^(.*\.app)\/Contents\/Resources\//.exec(modulePath)?.[1];
+const windowsRoot = process.platform === 'win32'
+  && /^(.*)\\components\\cli-bridge\\adapters\\hook-command\.mjs$/i.exec(modulePath)?.[1];
+const packaged = !!(appBundle || windowsRoot);
 
-const ownCommand = command => typeof command === 'string'
-  && (!appBundle || command.includes(appBundle + '/Contents/Resources/'));
+function ownCommand(command) {
+  if (typeof command !== 'string') return false;
+  if (windowsRoot) {
+    // The Windows installer records a quoted runtime followed by the shared script.
+    const runtime = /^"([^"]+)"\s/.exec(command)?.[1];
+    return runtime?.toLowerCase() === join(windowsRoot, 'runtime', 'gateway-node.exe').toLowerCase();
+  }
+  return !appBundle || command.includes(appBundle + '/Contents/Resources/');
+}
 
 export const hookRecordOwned = record => !!record && typeof record === 'object'
-  && (!appBundle || ownCommand(record.command));
+  && (!packaged || ownCommand(record.command));
 
 function preToolCommands(text) {
   try {
@@ -36,7 +44,7 @@ export const settingsHaveOwnHook = (text, expected) =>
   preToolCommands(text).some(command => ownCommand(command) && (!expected || command === expected));
 
 function foreignClaudeHook() {
-  if (!appBundle) return false;
+  if (!packaged) return false;
   try {
     const text = readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8');
     return preToolCommands(text).some(command => !ownCommand(command));

@@ -1,8 +1,23 @@
 # Shared local command and build Runner
 
 Pi and Codex use the same Node 24.16+ service for shell commands, builds and
-tests in their explicit `macos-runner-v1` profile. No npm dependencies or JVM
-are required by the service. A build may use its own registered toolchain.
+tests in their explicit `macos-runner-v1` profile. The POSIX service uses Node
+alone. A build may use its own registered toolchain.
+
+The standalone Windows x64 Runner uses Pi's compiled Windows Job helper and
+its pinned Koffi dependency. Prepare it from the repository root before
+running the command or bridge suites on Windows with Node 24.18+ (24.x).
+
+```powershell
+npm --prefix pi ci
+npm --prefix pi run build
+node --test command-runner/test/runner.test.mjs command-runner/test/windows-job.test.mjs
+```
+
+The Runner assigns its guardian to a kill-on-close Job before dispatch.
+An unconfirmed query or live descendants after normal command exit leave
+the outcome UNKNOWN. STOP checks for zero active Job processes, including
+detached console children. This keeps the existing host profile selection.
 
 The model process retains its no-fork configuration. Its tools call the owning
 Worker, which binds the request to task/generation/segment/native turn and

@@ -13,7 +13,8 @@ const marker = 'You are answering a side question';
 function providers() {
   const roots = [...new Set([...(process.env.PATH ?? '').split(delimiter).filter(isAbsolute),
     join(homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'])];
-  const find = bin => roots.map(root => join(root, bin)).find(executable);
+  const find = bin => roots.flatMap(root => process.platform === 'win32'
+    ? [join(root, bin + '.exe'), join(root, bin)] : [join(root, bin)]).find(executable);
   const grok = find('grok');
   const legacy = find('cursor-agent');
   const gemini = find('gemini');
@@ -24,7 +25,11 @@ function providers() {
   const enrolled = new Set((process.env.XAGT_ACP_REGISTERED_ENGINES ?? '').split(','));
   const engineArg = process.argv.indexOf('--engine');
   if (engineArg >= 0) enrolled.add(process.argv[engineArg + 1]);
-  const sameBinary = grok && legacy && realpathSync(grok) === realpathSync(legacy);
+  const sameBinary = grok && legacy && (() => {
+    if (realpathSync(grok) === realpathSync(legacy)) return true;
+    const a = statSync(grok, { bigint: true }), b = statSync(legacy, { bigint: true });
+    return a.ino !== 0n && a.ino === b.ino && a.dev === b.dev;
+  })();
   const variants = [];
   if (grok) {
     // The local managed launcher uses an isolated vendor profile so its
@@ -212,7 +217,7 @@ function adapter(provider) {
     manifest: { id: provider.id, kind: 'both', displayName: provider.displayName,
       detect: { present: available, providerCommand: provider.command, productId: provider.productId, providerFingerprint: () => { const info = statSync(provider.command); return [info.dev, info.ino, info.size, info.mtimeMs].join(":"); }, autoDiscovered: provider.discovered === true, configDirs: provider.discovered ? [] : [configuration()], workspace: provider.workspace } },
     spawn: {
-      bin: process.execPath, nativeTransport: true, protocolVersion: 'acp/1', sharedSessions: true, available,
+      bin: process.execPath, nativeTransport: true, cancelOverIpc: true, protocolVersion: 'acp/1', sharedSessions: true, available,
       unavailableReason: 'CLI_NOT_INSTALLED', modelCatalog, refreshModels,
       nativeCapabilities() { currentScope(); return capability; },
       nativeDiagnostic() { currentScope(); return diagnostic; },

@@ -1791,19 +1791,23 @@ test('packaged worker ignores another Link install hook record', async () => {
   const home = fixtureDir(join(tmpdir(), 'cb-beta-home-'));
   const root = fixtureDir(join(tmpdir(), 'cb-beta-app-'));
   const beta = join(realpathSync(root), 'xagt link Beta.app');
-  const adapters = join(beta, 'Contents', 'Resources', 'adapters');
+  const windows = process.platform === 'win32';
+  const adapters = windows ? join(root, 'Link Beta', 'components', 'cli-bridge', 'adapters')
+    : join(beta, 'Contents', 'Resources', 'adapters');
   mkdirSync(adapters, { recursive: true });
   copyFileSync(join(ROOT, '..', 'adapters', 'hook-command.mjs'), join(adapters, 'hook-command.mjs'));
   const mod = await import(pathToFileURL(join(adapters, 'hook-command.mjs')).href);
-  const prod = "'/Applications/xagt link.app/Contents/Resources/node' " +
+  const hook = name => [join(root, name, 'runtime', 'gateway-node.exe'),
+    join(home, '.agent-gateway', 'hooks', 'agent_pre_tool.mjs'), 'claude'].map(s => '"' + s + '"').join(' ');
+  const prod = windows ? hook('Link') : "'/Applications/xagt link.app/Contents/Resources/node' " +
     "'/Users/wuzf/.agent-gateway/hooks/agent_pre_tool.mjs' 'claude'";
-  const own = `'${join(beta, 'Contents', 'Resources', 'node')}' ` +
+  const own = windows ? hook('Link Beta') : `'${join(beta, 'Contents', 'Resources', 'node')}' ` +
     "'/Users/wuzf/.agent-gateway/hooks/agent_pre_tool.mjs' 'claude'";
   assert.equal(mod.hookRecordOwned({ command: prod }), false);
   assert.equal(mod.hookRecordOwned({ command: own }), true);
   assert.equal(mod.settingsHaveOwnHook(JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ command: prod }] }] } })), false);
   assert.equal(mod.settingsHaveOwnHook(JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ command: own }] }] } })), true);
-  const mixed = JSON.stringify({ other: beta, hooks: { PreToolUse: [{ hooks: [{ command: prod }] }] } });
+  const mixed = JSON.stringify({ other: windows ? own : beta, hooks: { PreToolUse: [{ hooks: [{ command: prod }] }] } });
   assert.equal(mod.settingsHaveOwnHook(mixed), false);
   assert.equal(mod.settingsHaveOwnHook(JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ command: own }] }] } }), prod), false);
   assert.equal(mod.settingsHaveOwnHook(own), false);
@@ -1811,8 +1815,9 @@ test('packaged worker ignores another Link install hook record', async () => {
   mkdirSync(gw, { recursive: true });
   writeFileSync(join(gw, 'agent-hooks.json'), JSON.stringify({
     claude: { enabled: true, channel: 'hook', command: prod } }));
-  const previous = process.env.HOME;
-  process.env.HOME = home;
+  const homeKey = windows ? 'USERPROFILE' : 'HOME';
+  const previous = process.env[homeKey];
+  process.env[homeKey] = home;
   try {
     assert.equal(mod.hookIntent('claude'), null);
     assert.equal(mod.hookIntent('claude-desktop'), null);
@@ -1827,8 +1832,8 @@ test('packaged worker ignores another Link install hook record', async () => {
       assert.equal(mod.hookIntent(engine)?.channel, 'protocol');
     }
   } finally {
-    if (previous === undefined) delete process.env.HOME;
-    else process.env.HOME = previous;
+    if (previous === undefined) delete process.env[homeKey];
+    else process.env[homeKey] = previous;
     rmSync(home, { recursive: true, force: true });
     rmSync(root, { recursive: true, force: true });
   }
