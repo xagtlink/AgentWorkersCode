@@ -4,13 +4,15 @@ import { randomUUID } from 'node:crypto';
 
 const [action, ...args] = process.argv.slice(2);
 const { values } = parseArgs({ args, options: {
-  url: { type: 'string' }, project: { type: 'string' }, task: { type: 'string' },
+  working:{type:'boolean'}, include:{type:'string',multiple:true}, also:{type:'string',multiple:true},
+  from:{type:'string'},before:{type:'boolean'},apply:{type:'string'},file:{type:'string',multiple:true},
+  approve:{type:'boolean'},url: { type: 'string' }, project: { type: 'string' }, task: { type: 'string' },
   prompt: { type: 'string' }, request: { type: 'string' }, turn: { type: 'string' }, json: { type: 'boolean' },
 } });
 const options = values;
 async function main() {
-  if (!action || !['start', 'status', 'review', 'receipt'].includes(action)) {
-    throw new Error('Usage: sage-pi start --project ID --prompt TEXT [--request ID] | status/review --task ID | receipt --task ID --request ID');
+  if (!action || !['start','status','review','receipt','undo'].includes(action)) {
+    throw new Error('Usage: sage-pi start --project ID --prompt TEXT [--request ID] [--approve] [--also PROJECT] [--working [--include PATH] | --from TASK --turn ID [--before]] | status/review --task ID | receipt --task ID --request ID | undo --task ID --turn ID [--file PATH] [--apply REVISION]');
   }
   const explicit=options.url || process.env.SAGE_PI_URL;
   const card=explicit?undefined:readDesktopEndpoint(process.env.WORKER_LOCAL_TOKEN||'');
@@ -39,11 +41,24 @@ async function main() {
     const requestKey = requireId(options.request || randomUUID());
     const identity = await call('identity');
     const preflight = await call('task-preflights', {projectId, engineId:'sage-pi'});
-    const operation = await call('tasks', {projectId, engineId:'sage-pi', optionsRevision:preflight.optionsRevision, requestKey, instruction:options.prompt});
+    const additionalWorkspaces=[];
+    for(const name of options.also??[]){
+      const projectId=requireId(name);
+      const p=await call('task-preflights',{projectId,engineId:'sage-pi'});
+      additionalWorkspaces.push({backendStoreId:identity.storeId,projectId,engineId:'sage-pi',path:p.workspaceRoot});
+    }
+    if(options.include&&!options.working)throw Error('--include requires --working');
+    if(options.before&&!options.from)throw Error('--before requires --from');
+    const operation = await call('tasks', {projectId, engineId:'sage-pi', optionsRevision:preflight.optionsRevision, requestKey, instruction:options.prompt,
+      ...(additionalWorkspaces.length?{additionalWorkspaces}:{}),
+      ...(options.working?{workingCopy:{include:options.include??[]}}:{}),
+      ...(options.from?{branchFrom:{taskId:requireId(options.from),turn:requireId(options.turn),side:options.before?'before':'after'}}:{}),
+      ...(options.approve?{accessMode:'phone'}:{})});
     result = {taskId:operation.taskId, storeId:identity.storeId, turn:requestKey, state:operation.state};
   } else {
     const base = 'tasks/' + requireId(options.task);
-    if (action === 'review') result = await call(base + '/workspace-review' + (options.turn ? '?turn='+requireId(options.turn) : ''));
+    if(action==='undo')result=await call(base+'/undo',{requestKey:requireId(options.request??randomUUID()),turn:requireId(options.turn),paths:options.file??[],revision:options.apply});
+    else if (action === 'review') result = await call(base + '/workspace-review' + (options.turn ? '?turn='+requireId(options.turn) : ''));
     else if (action === 'receipt') {
       const op = await call(base + '/interaction-requests/' + requireId(options.request));
       result = {taskId:op.taskId, requestKey:op.requestKey, kind:op.kind, state:op.state};

@@ -12,7 +12,7 @@ const ephemeral = randomBytes(32).toString('hex');
 export function ccSwitchModels(profile: string, secret = ephemeral) {
   const status = {version:1,state:'disabled',reason:'source', skipped:0};
   const entries: Array<{name:string, displayName:string, baseUrl:string, api:string,
-    providerName:string,providerRef:string,revision:string,efforts?:string[],apiKeyEnv:string, headerEnvKeys:string[], upstreamId:string, contextWindow:number, maxTokens:number}> = [];
+    imageInput?:boolean,providerName:string,providerRef:string,revision:string,efforts?:string[],apiKeyEnv:string, headerEnvKeys:string[], upstreamId:string, contextWindow:number, maxTokens:number}> = [];
   const keys = new Map<string,string>();
   if (profile !== 'native' || process.env.SAGE_PI_CC_SWITCH !== '1' ||
       process.env.SAGE_PI_MODEL_SOURCE === 'member' || process.env.SAGE_PI_CLOUD_DEV === '1') return {entries,keys,status};
@@ -53,7 +53,7 @@ export function ccSwitchModels(profile: string, secret = ephemeral) {
           typeof v==='string' && ['off','minimal','low','medium','high','xhigh'].includes(v)) : [];
         if (entries.length >= 512) throw Error();
         const revision = createHmac('sha256',secret).update(JSON.stringify([ref,key,m.contextWindow,m.maxTokens,efforts])).digest('hex');
-        entries.push({providerName:id,providerRef:createHash('sha256').update(id).digest('hex'),revision,
+        entries.push({...(Array.isArray(m.input) && m.input.includes('image') ? {imageInput:true}:{}),providerName:id,providerRef:createHash('sha256').update(id).digest('hex'),revision,
           ...(efforts.length ? {efforts} : {}),name:'cc-'+ref,displayName:'CC Switch · '+id+' / '+m.id, upstreamId:m.id,
           baseUrl:p.baseUrl, api, apiKeyEnv, headerEnvKeys:[],
           contextWindow:Number.isSafeInteger(m.contextWindow) && m.contextWindow>0 ? m.contextWindow : 131072,

@@ -27,6 +27,7 @@ export class Materials {
    *  to a chat message). Per-kind size ceilings are host-configured bounds. */
   media(mediaType: any): Row | null {
     const table: Record<string, Row> = {
+      'application/pdf': {role:'REFERENCE_TEXT', kind:'PDF', maxBytes:Math.min(this.totalMax(),12582912),messageAttach:true},
       'image/png': { role: 'IMAGE', kind: 'IMAGE', maxBytes: this.imageMax(), messageAttach: true },
       'image/jpeg': { role: 'IMAGE', kind: 'IMAGE', maxBytes: this.imageMax(), messageAttach: true },
       'text/plain': { role: 'REFERENCE_TEXT', kind: 'TEXT', maxBytes: this.textMax(), messageAttach: true },
@@ -40,10 +41,10 @@ export class Materials {
     };
     return table[String(mediaType)] ?? null;
   }
-  mediaLimits() { return { chunkBytes: this.chunkSize(), imageMaxBytes: this.imageMax(), textMaxBytes: this.textMax(), bundleMaxBytes: this.bundleMax(), perMessageMax: this.maxPerMessage(), perMessageTotalMaxBytes: this.totalMax(), ttlMs: this.ttlMs(), mediaTypes: ['image/png', 'image/jpeg', 'text/plain', 'text/markdown', 'text/x-markdown', 'text/x-log', 'text/json', 'application/json', 'application/x-git-bundle', 'application/x-binary-patch'] }; }
+  mediaLimits() { return { chunkBytes: this.chunkSize(), imageMaxBytes: this.imageMax(), textMaxBytes: this.textMax(), bundleMaxBytes: this.bundleMax(), perMessageMax: this.maxPerMessage(), perMessageTotalMaxBytes: this.totalMax(), ttlMs: this.ttlMs(), mediaTypes: ['application/pdf','image/png', 'image/jpeg', 'text/plain', 'text/markdown', 'text/x-markdown', 'text/x-log', 'text/json', 'application/json', 'application/x-git-bundle', 'application/x-binary-patch'] }; }
   private partPath(row: Row) { return join(this.directory, row.uploadKey + '.part'); }
   private sealedPath(row: Row) { return join(this.directory, row.uploadKey + '.sealed'); }
-  public(row: Row) { return { schemaVersion: 'material-upload/1', uploadKey: row.uploadKey, projectId: row.projectId, target: row.target, displayName: row.displayName, mediaType: row.mediaType, mediaRole: row.mediaRole, sizeBytes: row.sizeBytes, sha256: row.sha256, nextOffset: row.nextOffset, state: row.state, chunkSize: row.chunkSize, materialRef: row.materialRef ?? null, expiresAt: row.expiresAt, createdAt: row.createdAt, sealedAt: row.sealedAt ?? null, boundAt: row.boundAt ?? null, consumedAt: row.consumedAt ?? null }; }
+  public(row: Row) { return { schemaVersion: 'material-upload/1', uploadKey: row.uploadKey, projectId: row.projectId, target: row.target, ...(row.linkUpload ? {name:row.displayName}:{}), displayName: row.displayName, mediaType: row.mediaType, mediaRole: row.mediaRole, sizeBytes: row.sizeBytes, sha256: row.sha256, nextOffset: row.nextOffset, state: row.linkUpload && row.state==='UPLOADING' ? 'OPEN':row.state, chunkSize: row.chunkSize, materialRef: row.materialRef ?? null, expiresAt: row.expiresAt, createdAt: row.createdAt, sealedAt: row.sealedAt ?? null, boundAt: row.boundAt ?? null, consumedAt: row.consumedAt ?? null }; }
   private touch(row: Row): Row {
     if (['UPLOADING', 'SELECTED'].includes(row.state) && Date.parse(row.expiresAt) <= Date.now()) { row.state = 'EXPIRED'; this.store.saveMaterialUpload(row); }
     return row;
@@ -53,11 +54,16 @@ export class Materials {
    *  uploadKey). Knowing either grants nothing: project/task binding is still
    *  checked at consumption. */
   resolve(ref: any): Row {
+    if(typeof ref==='string' && ref.startsWith('material://')) {
+      const r=this.get(ref.slice(11));
+      if(!r.linkUpload || r.materialRef!==ref)throw Error('MATERIAL_NOT_FOUND');
+      return r;
+    }
     const row = typeof ref === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(ref) ? this.store.materialUploads().find(r => r.uploadKey === ref || r.materialRef === ref) : null;
     if (!row) throw new Error('MATERIAL_NOT_FOUND'); return this.touch(row);
   }
   list(projectId: string): Row[] { return this.store.materialUploads().filter(r => r.projectId === projectId).map(r => this.public(this.touch(r))); }
-  create(projectId: string, target: Row, body: Row) {
+  create(projectId: string, target: Row, body: Row, linkKey?:string) {
     exact(body, ['requestKey', 'target', 'displayName', 'mediaType', 'sizeBytes', 'sha256']);
     const previous = this.store.materialUploads().find(r => r.requestKey === body.requestKey);
     if (previous) { if (previous.bodyDigest !== digest(body)) throw new Error('IDEMPOTENCY_CONFLICT'); return this.public(this.touch(previous)); }
@@ -68,8 +74,9 @@ export class Materials {
     // Expired rows beyond the host cap are pruned before admitting a new upload.
     const live = this.store.materialUploads().filter(r => !['CANCELLED', 'EXPIRED', 'FAILED'].includes(this.touch(r).state));
     if (live.length >= this.maxUploads()) throw new Error('MATERIAL_UPLOAD_LIMIT');
-    const uploadKey = 'mat-' + randomUUID();
-    const row: Row = { schemaVersion: 'material-upload/1', uploadKey, projectId, target, requestKey: body.requestKey, bodyDigest: digest(body), displayName: body.displayName, mediaType: String(body.mediaType), mediaRole: media.role, mediaKind: media.kind, sizeBytes: body.sizeBytes, sha256: body.sha256, nextOffset: 0, state: 'UPLOADING', chunkSize: this.chunkSize(), chunks: {}, materialRef: null, expiresAt: new Date(Date.now() + this.ttlMs()).toISOString(), createdAt: now() };
+    const uploadKey = linkKey ?? ('mat-' + randomUUID());
+    if(this.store.materialUpload(uploadKey))throw Error('IDEMPOTENCY_CONFLICT');
+    const row: Row = { schemaVersion: 'material-upload/1', uploadKey, projectId, ...(linkKey?{linkUpload:true}:{}), target, requestKey: body.requestKey, bodyDigest: digest(body), displayName: body.displayName, mediaType: String(body.mediaType), mediaRole: media.role, mediaKind: media.kind, sizeBytes: body.sizeBytes, sha256: body.sha256, nextOffset: 0, state: 'UPLOADING', chunkSize: this.chunkSize(), chunks: {}, materialRef: null, expiresAt: new Date(Date.now() + this.ttlMs()).toISOString(), createdAt: now() };
     this.store.saveMaterialUpload(row);
     return this.public(row);
   }
@@ -109,7 +116,7 @@ export class Materials {
     const bytes = readFileSync(this.partPath(row));
     if (bytes.length !== row.sizeBytes || hash(bytes) !== row.sha256) throw new Error('MATERIAL_SHA256_MISMATCH');
     renameSync(this.partPath(row), this.sealedPath(row));
-    row.materialRef = 'matref-' + randomUUID();
+    row.materialRef = row.linkUpload ? 'material://'+row.uploadKey : 'matref-' + randomUUID();
     row.state = 'SEALED'; row.sealedAt = now(); row.sealRequestKey = body.requestKey; row.sealBodyDigest = digest(body);
     this.store.saveMaterialUpload(row);
     return this.public(row);
@@ -128,12 +135,8 @@ export class Materials {
     if (hash(bytes) !== row.sha256) throw new Error('MATERIAL_CHANGED');
     return bytes;
   }
-  /** Validate a message materials[] whitelist and assemble the honest first-
-   *  version consumption: REFERENCE_TEXT bytes are injected into the message
-   *  content as bounded text (materialRef kept on the receipt); IMAGE is
-   *  refused — the Pi SDK image-input mapping is unverified, so the host does
-   *  not claim multimodal assembly. */
-  attach(task: Row, materials: any, createKey: string | null) {
+  // Store only references in receipts. Re-verify sealed bytes at dispatch.
+  attach(task: Row, materials: any, createKey: string | null, model=task.modelBinding, launching=false) {
     if (!Array.isArray(materials) || !materials.length || materials.length > this.maxPerMessage()) throw new Error('MATERIALS_INVALID');
     const refs: Row[] = []; let injected = ''; let total = 0;
     for (const m of materials) {
@@ -141,21 +144,37 @@ export class Materials {
       exact(m, ['materialRef', 'sha256', 'role']);
       const row = this.resolve(m.materialRef);
       if (!sha(m.sha256) || m.sha256 !== row.sha256) throw new Error('MATERIAL_SHA256_MISMATCH');
-      if (!['IMAGE', 'REFERENCE_TEXT'].includes(m.role)) throw new Error('MATERIALS_INVALID');
+      if(row.projectId!==task.projectId || refs.some(r=>r.uploadKey===row.uploadKey))throw Error('MATERIAL_TARGET_MISMATCH');
+      const role = row.linkUpload && m.role==='ATTACHMENT' ? row.mediaRole : m.role;
+      if (!['IMAGE', 'REFERENCE_TEXT'].includes(role)) throw new Error('MATERIALS_INVALID');
       if (row.state !== 'SEALED') throw new Error('MATERIAL_NOT_SEALED');
-      const bound = row.target?.taskId === task.taskId || (row.target?.createKey !== undefined && row.target.createKey === createKey);
+      const bound = (launching && row.linkUpload && row.target?.projectId===task.projectId && row.target?.engineId==='sage-pi') || row.target?.taskId === task.taskId || (row.target?.createKey !== undefined && row.target.createKey === createKey);
       if (!bound) throw new Error('MATERIAL_TARGET_MISMATCH');
       const media = this.media(row.mediaType);
       if (!media || media.messageAttach === false) throw new Error('MATERIALS_UNSUPPORTED_INTENT');
-      if (m.role !== media.role) throw new Error('MATERIALS_ROLE_MISMATCH');
-      if (m.role === 'IMAGE') throw new Error('MODEL_IMAGE_INPUT_UNSUPPORTED');
+      if (role !== media.role) throw new Error('MATERIALS_ROLE_MISMATCH');
+      if (role==='IMAGE' && model?.imageInput!==true) throw new Error('MODEL_IMAGE_INPUT_UNSUPPORTED');
       total += row.sizeBytes; if (total > this.totalMax()) throw new Error('MATERIAL_TOO_LARGE');
-      const text = this.bytes(row).toString('utf8').slice(0, 65536);
+      const data=this.bytes(row);
+      if(role==='IMAGE'||row.mediaKind==='PDF'){
+        const signature=row.mediaKind==='PDF'?'255044462d':row.mediaType==='image/png'?'89504e470d0a1a0a':'ffd8ff';
+        if(!data.subarray(0,signature.length/2).equals(Buffer.from(signature,'hex')))throw Error('MATERIAL_CONTENT_INVALID');
+        refs.push({materialRef:row.materialRef,uploadKey:row.uploadKey,sha256:row.sha256,role,displayName:row.displayName,mediaType:row.mediaType,sizeBytes:row.sizeBytes,assembledAs:role==='IMAGE'?'NATIVE_IMAGE':'PDF_TEXT'});
+        continue;
+      }
+      const text = data.toString('utf8').slice(0, 65536);
       const name = String(row.displayName).replace(/[<>&"']/g, '_');
       injected += `\n\n<reference-material materialRef="${row.uploadKey}" sha256="${row.sha256}" name="${name}" mediaType="${row.mediaType}">\n${text}\n</reference-material>`;
-      refs.push({ materialRef: row.materialRef ?? row.uploadKey, uploadKey: row.uploadKey, sha256: row.sha256, role: m.role, displayName: row.displayName, mediaType: row.mediaType, sizeBytes: row.sizeBytes, assembledAs: 'REFERENCE_TEXT_INJECTED' });
+      refs.push({ materialRef: row.materialRef ?? row.uploadKey, uploadKey: row.uploadKey, sha256: row.sha256, role, displayName: row.displayName, mediaType: row.mediaType, sizeBytes: row.sizeBytes, assembledAs: 'REFERENCE_TEXT_INJECTED' });
     }
     return { refs, injectedText: injected };
+  }
+  content(refs:Row[] = []) {
+    return refs.filter(r=>['NATIVE_IMAGE','PDF_TEXT'].includes(r.assembledAs)).map(r=>{
+      const row=this.get(r.uploadKey);
+      if(row.sha256!==r.sha256 || !['BOUND','CONSUMED'].includes(row.state))throw Error('MATERIAL_CHANGED');
+      return {mimeType:r.mediaType,data:this.bytes(row).toString('base64')};
+    });
   }
   mark(refs: Row[], state: 'BOUND' | 'CONSUMED', fields: Row = {}) {
     for (const ref of refs) {
