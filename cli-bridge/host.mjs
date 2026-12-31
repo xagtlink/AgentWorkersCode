@@ -2964,7 +2964,8 @@ const MCP_FILES_SOURCE = `#!/usr/bin/env node
 // vendor CLI — offers files_stage(path) so an agent can hand a workspace file
 // to the user's phone and return immediately (delivery is the bridge's job).
 import { readFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PORT = Number(process.env.PAC_BRIDGE_PORT ?? 0);
@@ -3119,7 +3120,8 @@ const permTitle = (tool, input) => {
 // Posture mirror of agent_pre_tool.py: 'open' abstains, 'workspace' confines
 // writes to the project, anything else falls through to the phone card below.
 const SECRET_DIRS = new Set(['.ssh', '.gnupg', '.aws', '.azure', '.kube']);
-const HOME_DIR = process.env.HOME ?? '';
+const windows = process.platform === 'win32';
+const HOME_DIR = homedir();
 // A new file may not exist yet. Resolve the nearest existing ancestor
 // so symlinked parents and macOS /var aliases still compare consistently.
 const realish = (p) => {
@@ -3135,18 +3137,25 @@ const realish = (p) => {
     }
   }
 };
+const inside = (root, path) => {
+  const rel = relative(root, path);
+  return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
+};
 const violatesWorkspace = (p, root, home) => {
   if (!p || !root || !home) return true;
-  if (p === root || p.startsWith(root + '/')) return false;
-  if (!(p === home || p.startsWith(home + '/'))) return false;
-  const top = p.slice(home.length).replace(/^\\/+/, '').split('/')[0] ?? '';
-  if (SECRET_DIRS.has(top)) return true;
+  if (inside(root, p) || !inside(home, p)) return false;
+  const top = relative(home, p).split(sep)[0] ?? '';
+  if (SECRET_DIRS.has(windows ? top.toLowerCase() : top)) return true;
   return !top.startsWith('.');
 };
-const wsPath = (tok, root) => realish(tok.startsWith('/') ? tok : join(root, tok));
+const wsPath = (tok, root) => {
+  if (windows && /^[A-Za-z]:/.test(tok) && !isAbsolute(tok)) return null;
+  const path = windows ? tok.replace(/%USERPROFILE%/gi, HOME_DIR) : tok;
+  return realish(resolve(root, path));
+};
 const workspaceOk = (input) => {
   if (!WS_ROOT) return false;
-  const root = realish(WS_ROOT), home = realish(HOME_DIR || '/');
+  const root = realish(WS_ROOT), home = HOME_DIR && realish(HOME_DIR);
   if (!root || !home) return false;
   const bad = (v) => typeof v === 'string' && v.trim()
     && violatesWorkspace(wsPath(v.trim().replace(/^~/, HOME_DIR), root), root, home);
@@ -3161,7 +3170,8 @@ const workspaceOk = (input) => {
       while (/^\\d|^[><]/.test(tok)) tok = tok.slice(1);
       if (tok.includes('=') && !/^[/~.]/.test(tok)) tok = tok.split('=', 2)[1] ?? '';
       if (!tok || tok.includes('://') || tok.startsWith('/dev')) continue;
-      if (!(/^[/~.]|\\/|\\$\\{?HOME\\}?/.test(tok))) continue;
+      if (!(/^[/~.]|\\/|\\$\\{?HOME\\}?/.test(tok)) &&
+          !(windows && (tok.includes(sep) || /^(?:[A-Za-z]:|%USERPROFILE%)/i.test(tok)))) continue;
       const x = tok.replace(/\\$\\{?HOME\\}?/g, HOME_DIR).replace(/^~/, HOME_DIR);
       if (violatesWorkspace(wsPath(x, root), root, home)) return false;
     }

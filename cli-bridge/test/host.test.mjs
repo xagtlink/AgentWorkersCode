@@ -1857,7 +1857,8 @@ test('Claude Desktop phone sessions apply the picked mode to native permission p
       const config = JSON.parse(readFileSync(argv[argv.indexOf('--mcp-config') + 1], 'utf8')).mcpServers.files;
       assert.equal(config.env.PAC_ACCESS_MODE, accessMode);
       assert.ok(config.env.PAC_WORKSPACE_ROOT);
-      const proc = spawnFixture(config.command, [realpathSync(config.args[0])], { env: { ...process.env, HOME: h.home, ...config.env },
+      const proc = spawnFixture(config.command, [realpathSync(config.args[0])], { env: {
+        ...process.env, HOME: process.platform === 'win32' ? undefined : h.home, USERPROFILE: h.home, ...config.env },
         stdio: ['pipe', 'pipe', 'inherit'] });
       const responses = [];
       const lines = createInterface({ input: proc.stdout });
@@ -1898,6 +1899,8 @@ test('Claude Desktop phone sessions apply the picked mode to native permission p
           assert.equal((await read(0)).behavior, 'allow');
           send('Write', { file_path: join(h.home, '.ssh', 'outside') });
           assert.equal((await read(1)).behavior, 'deny');
+          send('Write', { file_path: join(config.env.PAC_WORKSPACE_ROOT, 'nested', 'fixture.txt') });
+          assert.equal((await read(2)).behavior, 'allow');
           assert.deepEqual((await h.call(route)).body.items, []);
         } else {
           assert.equal((await read(0)).behavior, 'allow');
@@ -3050,8 +3053,14 @@ for (const engine of ['codex','claude']) {
       await h.terminal(result.body.taskId);
       assert.deepEqual((await h.facts(result.body.taskId)).additionalWorkspaces,additionalWorkspaces);
       const argv=h.argvLines()[0];
-      assert.ok(JSON.stringify(argv).includes(engine==='codex'?'sandbox_workspace_write.writable_roots':'--add-dir'));
-      assert.ok(JSON.stringify(argv).includes(path));
+      if (engine === 'codex') {
+        const prefix = 'sandbox_workspace_write.writable_roots=';
+        const roots = argv.find(value => value.startsWith(prefix));
+        assert.deepEqual(JSON.parse(roots.slice(prefix.length)), [path]);
+      } else {
+        assert.ok(argv.includes('--add-dir'));
+        assert.equal(argv[argv.indexOf('--add-dir') + 1], path);
+      }
       const invalid=await h.launch('duplicate',{additionalWorkspaces:[...additionalWorkspaces,...additionalWorkspaces]});
       assert.equal(invalid.status,409);
     } finally { h.close(); }
