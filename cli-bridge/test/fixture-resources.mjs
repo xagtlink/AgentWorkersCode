@@ -14,7 +14,10 @@ export function fixtureDir(prefix) {
 }
 
 export function spawnFixture(...args) {
-  const child = spawn(...args);
+  return trackFixtureChild(spawn(...args));
+}
+
+export function trackFixtureChild(child) {
   children.add(child);
   child.once('close', () => children.delete(child));
   return child;

@@ -107,7 +107,7 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
         checkPath();
         const pin = manifest ? ['--expected-store', manifest[0].storeId] : [];
         const owned = spawn(process.execPath, [script, ...args, ...pin, '--managed-ipc', '1', '--port', '0'],
-          { cwd, env, stdio:['ignore','ignore','ignore','ipc'] });
+          { cwd, env, windowsHide:true, stdio:['ignore','ignore','ignore','ipc'] });
         child = owned;
         const exited = new Promise(resolve => {
           function gone() {
