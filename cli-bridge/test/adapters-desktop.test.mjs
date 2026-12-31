@@ -3,7 +3,7 @@
 // ACP turn wrapper driven against a fixture acp process.
 // Run: node --test cli-bridge/test/adapters-desktop.test.mjs
 import test from 'node:test';
-import { fixtureDir, spawnFixture } from './fixture-resources.mjs';
+import { fixtureDir, spawnFixture, trackFixtureChild } from './fixture-resources.mjs';
 import assert from 'node:assert/strict';
 import { writeFileSync, mkdirSync, chmodSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -481,7 +481,7 @@ test('pooled catalog survives retirement, cold concurrent reads start one writer
     args:['serve','--engine',engine,'--state',state,'--project',project,'--executable',process.execPath],
     env:{HOME:home, USERPROFILE:home, PATH:process.env.PATH, WORKER_LOCAL_TOKEN:TOKEN}};
   let starts = 0;
-  const pool = await createWorkerPool({idleMs:0,onChild:()=>{ starts++; }});
+  const pool = await createWorkerPool({idleMs:0,onChild:child=>{ trackFixtureChild(child); starts++; }});
   t.after(()=>pool.close());
   const slot = await pool.add(options);
   const get = async (path,headers={},body) => {
@@ -550,8 +550,16 @@ test('stdio supervisor isolates stores, respects a held lease and refuses a chan
       args:['serve','--engine',engine,'--state',state,'--project',root,'--executable',process.execPath],
       env:{HOME:home,USERPROFILE:home,PATH:process.env.PATH,WORKER_LOCAL_TOKEN:TOKEN+key}};
   };
-  const a = await control('a',config('a'));
-  const b = await control('b',config('b'));
+  const pending = ['a','invalid','b'].map(key => ({id:++id, key, add:config(key)}));
+  pending[1].add.project = join(root,'missing');
+  proc.stdin.write(pending.map(msg=>JSON.stringify(msg)+'\n').join(''));
+  const replies = new Map();
+  for (const _ of pending) {
+    const reply = JSON.parse((await lines.next()).value);
+    replies.set(reply.id,reply);
+  }
+  const [a,invalid,b] = pending.map(msg => replies.get(msg.id));
+  assert.equal(invalid.ok,false);
   assert.ok(a.ok && b.ok);
   assert.equal(a.port,b.port);
   const call = async (key,path='identity',body) => {
@@ -565,6 +573,27 @@ test('stdio supervisor isolates stores, respects a held lease and refuses a chan
   assert.equal((await call('a','update-reservation',{operationId:'refresh'})).state,'held');
   assert.equal((await control('a')).ok,false);
   assert.equal((await control('a',null,'refresh')).ok,true);
+  assert.equal((await call('a')).code,'LOCAL_AUTH_REQUIRED');
+  // Simulate a phone gaining and losing the same workspace. Pipe order
+  // matters within a key, and each new binding must reuse the idle snapshot.
+  for (let i=0; i<100; i++) {
+    const key = 'a-' + i;
+    const add = config('a');
+    add.env.WORKER_LOCAL_TOKEN = TOKEN + key;
+    assert.ok((await control('a',add)).ok);
+    const rebound = await call(key);
+    assert.equal(rebound.storeId,first.storeId);
+    assert.equal(rebound.bootId,first.bootId);
+    assert.ok((await control('a')).ok);
+    assert.equal((await call(key)).code,'LOCAL_AUTH_REQUIRED');
+  }
+  const pair = [{id:++id,key:'a',add:config('a')},{id:++id,key:'a'}];
+  proc.stdin.write(pair.map(msg=>JSON.stringify(msg)+'\n').join(''));
+  for (const msg of pair) {
+    const reply = JSON.parse((await lines.next()).value);
+    assert.equal(reply.id,msg.id);
+    assert.ok(reply.ok);
+  }
   assert.equal((await call('a')).code,'LOCAL_AUTH_REQUIRED');
   assert.equal((await call('b')).storeId,second.storeId);
   const file = join(root,'b','ledger.json');
@@ -583,7 +612,7 @@ test('many read-only workspaces keep a bounded warm set and recover a crashed re
   const root = realpathSync(fixtureDir(join(tmpdir(),'pool-reads-')));
   const home = fakeHome();
   let latest;
-  const pool = await createWorkerPool({warmReaders:1,onChild:child=>{latest=child;}});
+  const pool = await createWorkerPool({warmReaders:1,onChild:child=>{latest=trackFixtureChild(child);}});
   t.after(()=>pool.close());
   const slots = [];
   const get = async i => {
