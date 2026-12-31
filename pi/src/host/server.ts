@@ -7,6 +7,7 @@ import { resolve, join, dirname, basename, isAbsolute, relative } from 'node:pat
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { Store, type Row, id, digest, exact, now, hash, publicText } from './store.js';
+import { extraProjects, workingDelta, seedWorking, branchPlan, seedBranch, undo } from './workspace-history.js';
 import { git, gitBytes, inspectProject, artifacts, artifact } from './artifacts.js';
 import { workspaceReview, redact } from './workspace-review.js';
 import { reviewComment } from './review-comment.js';
@@ -92,7 +93,7 @@ export class PiHost {
   readonly executionProfile: string;
   get profileId() { return 'MANAGED'; }
   private get quiescenceMethod() { return this.executionProfile === RUNNER_PROFILE ? 'MODEL_NO_FORK_AND_REGISTERED_PROCESS_GROUP_ZERO' : quiescenceMethod; }
-  get executionTools() { return this.executionProfile === RUNNER_PROFILE ? ['read', 'write', 'edit', 'ask_user', 'bash', 'run_command', 'run_build', 'run_tests'] : this.executionProfile === IN_PROCESS_PROFILE ? ['read', 'write', 'edit', 'ask_user'] : ['read', 'write', 'edit', 'bash', 'ask_user']; }
+  get executionTools() { return [...(this.executionProfile==='native' && process.env.SAGE_PI_CLOUD_DEV!=='1'?['search_code','find_files','read_pdf',...(process.env.SAGE_PI_WEB_DISABLED==='1'?[]:['web_fetch',...(process.env.SAGE_PI_SEARCH_URL?['web_search']:[])])]:[]),...(this.executionProfile === RUNNER_PROFILE ? ['read', 'write', 'edit', 'ask_user', 'bash', 'run_command', 'run_build', 'run_tests'] : this.executionProfile === IN_PROCESS_PROFILE ? ['read', 'write', 'edit', 'ask_user'] : ['read', 'write', 'edit', 'bash', 'ask_user'])]; }
   readonly server = createServer((req, res) => { void this.http(req, res); });
   // Execution deadlines belong to admitted turns. An idle child has already
   // released its slot, so track only live sessions, never scan task history.
@@ -289,7 +290,7 @@ export class PiHost {
       baseUrl: process.env.MODEL_BASE_URL ?? 'http://127.0.0.1:1',
       apiKeyEnv: 'MODEL_API_KEY',
       headerEnvKeys: Object.keys(process.env).filter(k => k.startsWith('LLM_HEADER_')),
-      api: 'openai-completions', contextWindow: 131072, maxTokens: 8192,
+      imageInput: process.env.SAGE_PI_IMAGE_INPUT === '1', api: 'openai-completions', contextWindow: 131072, maxTokens: 8192,
     };
     let extra: Row[] = [];
     try { const parsed = JSON.parse(process.env.PI_MODELS ?? '[]'); if (Array.isArray(parsed)) extra = parsed; } catch { /* malformed catalog ignored */ }
@@ -298,7 +299,7 @@ export class PiHost {
       name: e.name, displayName: e.displayName ?? e.name,
       baseUrl: e.baseUrl ?? fallback.baseUrl, apiKeyEnv: e.apiKeyEnv ?? fallback.apiKeyEnv,
       headerEnvKeys: e.headerEnvKeys ?? fallback.headerEnvKeys,
-      api: e.api ?? fallback.api, contextWindow: e.contextWindow ?? fallback.contextWindow,
+      ...(e.imageInput === true ? {imageInput:true}:{}), api: e.api ?? fallback.api, contextWindow: e.contextWindow ?? fallback.contextWindow,
       maxTokens: e.maxTokens ?? fallback.maxTokens,
       ...(Array.isArray(e.efforts) ? { efforts: e.efforts } : {}),
       ...(Array.isArray(e.contexts) ? { contexts: e.contexts.filter((c: unknown) => typeof c === 'number' && Number.isInteger(c) && c > 0) } : {}),
@@ -314,7 +315,7 @@ export class PiHost {
     return { name: entry.name, ...(entry.upstreamId ?
         {upstreamId:entry.upstreamId,providerName:entry.providerName,revision:entry.revision} :
         {baseUrl: entry.baseUrl,...(funding ? {funding} : {})}), apiKeyEnv: entry.apiKeyEnv, headerEnvKeys: entry.headerEnvKeys,
-      api: entry.api, contextWindow: entry.contextWindow, maxTokens: entry.maxTokens,
+      ...(entry.imageInput === true ? {imageInput:true}:{}), api: entry.api, contextWindow: entry.contextWindow, maxTokens: entry.maxTokens,
       parameterQualification: 'OPERATOR_CONFIGURED_COMPATIBILITY_ASSUMPTIONS' };
   }
   /** The task binding still resolves against the current catalog — a renamed
@@ -322,10 +323,10 @@ export class PiHost {
   private modelBindingCurrent(task: Row): boolean {
     if (task.modelBinding.upstreamId) {
       this.ccSwitch=this.readCC();
-      return this.ccSwitch.entries.some(e=>e.name===task.modelBinding.name && e.revision===task.modelBinding.revision);
+      return this.ccSwitch.entries.some(e=>e.name===task.modelBinding.name && e.revision===task.modelBinding.revision && (!task.modelBinding.imageInput || e.imageInput));
     }
     const entry = this.models().find(e => e.name === task.modelBinding.name);
-    return entry !== undefined && (!task.modelBinding.funding || task.modelBinding.funding === process.env.SAGE_PI_MODEL_SOURCE)
+    return entry !== undefined && (!task.modelBinding.imageInput || entry.imageInput) && (!task.modelBinding.funding || task.modelBinding.funding === process.env.SAGE_PI_MODEL_SOURCE)
       && entry.baseUrl === task.modelBinding.baseUrl
       && (entry.apiKeyEnv ?? 'MODEL_API_KEY') === (task.modelBinding.apiKeyEnv ?? 'MODEL_API_KEY')
       && JSON.stringify(entry.headerEnvKeys ?? []) === JSON.stringify(task.modelBinding.headerEnvKeys ?? []);
@@ -352,7 +353,7 @@ export class PiHost {
     return model;
   }
   capabilities() { return { schemaVersion: 'worker-capabilities/1', items: [
-    { id: 'P01', implementation: 'GAP', qualification: 'PARTIAL', availability: 'AVAILABLE', semantics: 'Persistent native SDK session; explicit completed-session reopen after proven STOP/restart; public finalized history; fork remains GAP', evidenceRef: 'workers/pi/test/host.test.mjs', reasonCode: 'SESSION_FORK_GAP' },
+    { id: 'P01', implementation: 'GAP', qualification: 'PARTIAL', availability: 'AVAILABLE', semantics: 'Persistent native SDK session; explicit completed-session reopen after proven STOP/restart; public finalized history. Local reviewed turns can seed an independent workspace and conversation. Native SDK journal fork remains unavailable.', evidenceRef: 'workers/pi/test/host.test.mjs', reasonCode: 'SESSION_FORK_GAP' },
     { id: 'P05', implementation: 'IMPLEMENTED', qualification: 'PARTIAL', availability: 'AVAILABLE', semantics: 'SQLite full-sync acceptance; original-key replay, conflict, unknown dispatch never reissued', evidenceRef: 'workers/pi/test/host.test.mjs', reasonCode: null },
     { id: 'P06', implementation: 'IMPLEMENTED', qualification: 'PARTIAL', availability: 'AVAILABLE', semantics: this.executionProfile === RUNNER_PROFILE ? 'STOP first closes all command contexts and proves activeCommands=0 and unknownCommands=0 for registered process groups, then proves the model process no-fork/exit/group-zero. Normal command forks are supported. Proof scope is MODEL_NO_FORK_AND_REGISTERED_PROCESS_GROUPS; arbitrary escaped processes and remote effects remain NOT_PROVEN. Unknown commands prevent sealing/reopen. PAUSE uses the existing awaited provider/tool boundary and does not interrupt in-flight commands.' : 'STOP proves Windows Job ActiveProcesses=0; macOS uses a pre-dispatch Darwin kqueue guardian and proves quiescence only if no fork was observed and the root exited with its process group absent. Any fork permanently vetoes whole-tree proof (UNKNOWN); group cleanup alone does not prove escaped writers stopped. PAUSE is BOUNDARY_CHECKPOINT: an inline SDK extension holds the next provider request inside awaited before_provider_request and holds new tool admission inside awaited tool_call (no synthetic error enters model context), and cancels session_before_compact; a durable checkpoint manifest (session-file sha256, bindings, pending inputs/effects, last event seq) is sealed only after a quiet boundary, else the receipt stays REQUESTED/BOUNDARY_NOT_REACHED. In-flight requests/tools finish before the boundary; network-level provider internals are not gated', evidenceRef: 'workers/pi/test/pause.test.mjs', reasonCode: null },
     { id: 'P07', implementation: 'IMPLEMENTED', qualification: 'PARTIAL', availability: 'AVAILABLE', semantics: 'PAUSED plus a valid checkpoint and platform-qualified writer teardown survives host restart as resumable; an abrupt macOS crash without a durable teardown proof stays UNKNOWN. RESUME releases a held gate in place (same native session, new segment) or reopens the sealed session file and dispatches a durable continuation prompt (INTERRUPT_CONTINUATION for the resume-after-restart path). Interrupted/unknown dispatch is never replayed; explicit completed-session follow-up is retained', evidenceRef: 'workers/pi/test/pause.test.mjs', reasonCode: null },
@@ -373,7 +374,7 @@ export class PiHost {
     { id: 'P25', implementation: 'IMPLEMENTED', qualification: 'PARTIAL', availability: 'AVAILABLE', semantics: 'Collaboration preflight: POST .../collaborations/preflight runs the full create-validation segment (ids, goals, dependency DAG, per-task/host limits, packages, budget, writeScope) without creating a collaboration row or spawning a child; returns preflightId + planDigest + sourceBindings + allowedScopes + budgetTerms + expiresAt. Final create may bind expectedPreflightId/expectedPlanDigest — stale/divergent plans conflict PREFLIGHT_STALE; unbound create stays allowed for legacy clients. Records are capped (32/task, TTL-pruned)', evidenceRef: 'workers/pi/test/w5c.test.mjs', reasonCode: null },
     { id: 'P26', implementation: 'IMPLEMENTED', qualification: 'PARTIAL', availability: 'AVAILABLE', semantics: 'Read-only adoption preview: POST .../collaborations/{id}/previews runs the identical candidate/plan/conflict classification as apply (per-path candidate/baseline/parent sha256, write/delete/noop/conflict actions) and freezes it under previewId + planDigest with a TTL — nothing is written to the parent workspace. Adopt may bind expectedPreviewId/expectedPreviewDigest; stale or divergent previews conflict PREVIEW_STALE and apply still re-verifies candidate bytes against the live parent immediately before writing', evidenceRef: 'workers/pi/test/w5c.test.mjs', reasonCode: null },
     { id: 'P27', implementation: 'IMPLEMENTED', qualification: 'PARTIAL', availability: 'AVAILABLE', semantics: 'Source seal + handoff export: POST .../source-seals verifies the stopped main task or requests teardown of its idle session, then drains collaboration children and aux sessions and raises a durable write fence (every mutation path rejects SOURCE_SEALED; STOP and reads stay open; seal proof binds taskId/generation/segmentId/ownerEpoch/target/material sha256). GET .../handoff-export is a paginated read-only projection (messages, aux answers, collaboration report refs, artifact manifest, factual events) with exportDigest and body textRefs readable via .../handoff-export/{part}/chunks/{sha256}/{offset} — part is a closed whitelist, never a path. targetStart is reported NOT_STARTED: export acceptance is not handoff completion', evidenceRef: 'workers/pi/test/w5c.test.mjs', reasonCode: null },
-    { id: 'P29', implementation: 'IMPLEMENTED', qualification: 'PARTIAL', availability: 'AVAILABLE', semantics: 'Project-scoped material uploads: POST /projects/{p}/material-uploads registers an upload (allowlisted image/png|jpeg and UTF-8 text/markdown/log/json plus GIT_BUNDLE/PATCH_BINARY for handoff delivery, per-kind size ceilings); raw 256KiB-bounded PUT chunks are idempotent by offset+digest and contiguous at nextOffset; seal verifies byte count + whole sha256 and issues materialRef; delete revokes only unbound uploads (BOUND/CONSUMED refuse). messages[] materials requires a SEALED ref with matching sha256 and task/createKey binding; REFERENCE_TEXT bytes are injected into the model input; IMAGE is refused MODEL_IMAGE_INPUT_UNSUPPORTED because the Pi image-input path is unverified; attachments on non-prompt intents refuse MATERIALS_UNSUPPORTED_INTENT', evidenceRef: 'workers/pi/test/w5c.test.mjs', reasonCode: 'MODEL_IMAGE_INPUT_UNVERIFIED' },
+    { id: 'P29', implementation: 'IMPLEMENTED', qualification: 'PARTIAL', availability: 'AVAILABLE', semantics: 'Project-scoped material uploads: POST /projects/{p}/material-uploads registers an upload (allowlisted image/png|jpeg and UTF-8 text/markdown/log/json plus GIT_BUNDLE/PATCH_BINARY for handoff delivery, per-kind size ceilings); raw 256KiB-bounded PUT chunks are idempotent by offset+digest and contiguous at nextOffset; seal verifies byte count + whole sha256 and issues materialRef; delete revokes only unbound uploads (BOUND/CONSUMED refuse). messages[] materials requires a SEALED ref with matching sha256 and task/createKey binding; Text and extracted PDF text are included in the prompt. Images require explicit input capability on the selected model for launch and subsequent prompts. Non-prompt intents refuse attachments.', evidenceRef: 'workers/pi/test/workspace-tools.test.mjs', reasonCode: 'MODEL_IMAGE_INPUT_REQUIRES_CAPABILITY' },
     { id: 'P30', implementation: 'IMPLEMENTED', qualification: 'PARTIAL', availability: 'AVAILABLE', semantics: 'Frozen execution-policy projection (executionPolicy on task detail + engines): profile, honest sandbox scope (native host = UNDECLARED, never an OS sandbox), approval/tool-admission facts, effective writeScope, environment binding, selected policyPreset, frozen:true. Preflight/create accept policyPresetId from the managed preset table (unknown ids refuse POLICY_PRESET_UNKNOWN); presets narrow the declared toolAllowlist at launch and never widen it; running-task policy changes are not implemented', evidenceRef: 'workers/pi/test/w5c.test.mjs', reasonCode: 'RUNNING_POLICY_IMMUTABLE' },
   ].map(item => ({ schemaVersion: 'worker-capability/1', ...item, ...(!this.executionAvailability().available && item.availability === 'AVAILABLE' && item.id !== 'P05' ? { availability: 'UNCONFIGURED', reasonCode: this.executionAvailability().reasonCode } : {}) })) }; }
   manifest() {
@@ -392,7 +393,7 @@ export class PiHost {
    *  set. They only affect tasks created with them — a running task never
    *  mutates its frozen policy (§10.3: "下个任务生效"). */
   private policyPresets(): Record<string, Row> {
-    const readOnly = this.executionTools.filter(t => ['read', 'ls', 'grep', 'glob', 'ask_user'].includes(t));
+    const readOnly = this.executionTools.filter(t => ['read', 'ls', 'grep', 'glob', 'ask_user', 'search_code', 'find_files', 'read_pdf'].includes(t));
     return {
       'standard': { presetId: 'standard', revision: 'pi-policy-preset/1', engine: ENGINE_ID, projectScope: 'ANY', effectiveRange: 'NEW_TASKS', escalationNote: 'Managed default toolset for the execution profile; human approval via ask_user; explicit writeScope gates file-mutating tools; shell command paths are not statically attributed and the host is not an OS sandbox', revocable: false, frozenParameters: { toolAllowlist: null } },
       'read-only': { presetId: 'read-only', revision: 'pi-policy-preset/1', engine: ENGINE_ID, projectScope: 'ANY', effectiveRange: 'NEW_TASKS', escalationNote: 'Model-visible tools narrowed at session init to non-mutating tools only (' + readOnly.join(',') + '); the gate still enforces declared tools and this is not an OS sandbox', revocable: false, frozenParameters: { toolAllowlist: readOnly } },
@@ -408,10 +409,15 @@ export class PiHost {
     this.ccSwitch=this.readCC();
     exact(body, ['projectId', 'engineId', 'policyPresetId']); if (body.engineId !== ENGINE_ID) throw new Error('ENGINE_NOT_REGISTERED'); const p = this.project(body.projectId);
     const policyPreset = this.policyPreset(body.policyPresetId);
+    let workingRevision:string|undefined;
+    if(p.hasUncommittedChanges && process.env.SAGE_PI_ALLOW_WORKING_COPY==='1' && process.env.SAGE_PI_CLOUD_DEV!=='1'){
+      try{workingRevision=workingDelta(p.path,p.headRevision,[]).revision;}catch{/* no opt-in for an unrepresentable checkout */}
+    }
     const result = { projectId: p.projectId, engineId: ENGINE_ID, engineVersion: PI_VERSION, executableDigest: this.engineBinding.digest, engineBindingDigest: this.engineBinding.digest, engineProvenanceKind: this.engineBinding.provenance.kind, profileId: this.profileId, executionProfile: this.executionProfile, profileHome: null, loadsUserExtensions: false, headRevision: p.headRevision, hasUncommittedChanges: p.hasUncommittedChanges, workingCopyPolicy: 'COMMITTED_BASE_ONLY', executionModes: ['WORKSPACE_TASK', 'CONTEXT_ONLY'], policyPreset,
+      ...(process.env.SAGE_PI_CLOUD_DEV==='1'?{}:{workspaceRoot:p.path,multiWorkspace:true,supportsAccessMode:true,sageTaskInputs:1,requiresToolApproval:process.env.SAGE_PI_REQUIRE_APPROVAL==='1',...(workingRevision?{workingRevision}:{})}),
       ccSwitch:this.ccSwitch.status,
       models: this.models().map(m => ({ ...(m.upstreamId ? {source:'cc-switch',providerName:m.providerName,providerRef:m.providerRef,upstreamId:m.upstreamId}
-        : {source:process.env.SAGE_PI_MODEL_SOURCE ?? 'environment'}), modelRef: m.name, displayName: m.displayName, imageInput: false, ...(m.efforts ? { efforts: m.efforts } : {}), ...(m.contexts?.length ? { contexts: m.contexts } : {}) })) };
+        : {source:process.env.SAGE_PI_MODEL_SOURCE ?? 'environment'}), modelRef: m.name, displayName: m.displayName, imageInput: m.imageInput === true, ...(m.efforts ? { efforts: m.efforts } : {}), ...(m.contexts?.length ? { contexts: m.contexts } : {}) })) };
     return { ...result, optionsRevision: digest([result,this.ccSwitch.entries.map(e=>e.revision)]) };
   }
   detail(task: Row) {
@@ -443,7 +449,7 @@ export class PiHost {
       'handoff.export': a('AVAILABLE', null, { limits: { defaultLimit: 50, maxLimit: HANDOFF_EXPORT_MAX_LIMIT, chunkBytes: HANDOFF_EXPORT_CHUNK_MAX }, semantics: 'READ_ONLY_PUBLIC_PROJECTION_NO_ARBITRARY_PATHS' }),
       'handoff.seal': task.sealedFor ? a('BLOCKED_BY_STATE', 'SOURCE_ALREADY_SEALED') : this.canRequestSourceSeal(task) ? a('AVAILABLE', null, { semantics: 'VERIFIES_STOPPED_MAIN_AND_DRAINS_CHILDREN' }) : a('BLOCKED_BY_STATE', 'TASK_NOT_QUIESCENT'),
       'materials.upload': blocked ? a('BLOCKED_BY_STATE', blocked) : a('AVAILABLE', null, { limits: this.materials.mediaLimits(), semantics: 'PROJECT_SCOPED_CHUNKED_SEAL' }),
-      'message.materials': a('AVAILABLE', null, { limits: { maxPerMessage: this.materials.maxPerMessage(), roles: ['IMAGE', 'REFERENCE_TEXT'] }, semantics: 'REFERENCE_TEXT_INJECTED_IMAGE_REJECTED_MODEL_INPUT_UNVERIFIED' }),
+      'message.materials': a('AVAILABLE', null, { limits: { maxPerMessage: this.materials.maxPerMessage(), roles: ['IMAGE', 'REFERENCE_TEXT'] }, semantics: task.modelBinding?.imageInput ? 'REFERENCE_TEXT_AND_NATIVE_IMAGES':'REFERENCE_TEXT_INJECTED_IMAGE_REJECTED_MODEL_INPUT_UNVERIFIED' }),
       'voice.transcribe': a('NOT_INTEGRATED', 'TRANSCRIPTION_OWNED_BY_PAC', { semantics: 'TRANSCRIPTION_IS_A_PAC_SERVICE_NOT_A_SOURCE_CAPABILITY' }),
       'policy.read': a('AVAILABLE', null, { semantics: 'FROZEN_EFFECTIVE_PROJECTION' }),
       'policy.presets': a('AVAILABLE', null, { limits: { presets: Object.keys(this.policyPresets()) }, semantics: 'NEW_TASK_PRESET_ONLY_RUNNING_TASK_IMMUTABLE' }),
@@ -455,7 +461,7 @@ export class PiHost {
    *  sandbox; only a bound no-fork execution profile claims process denial. */
   private executionPolicyProjection(task: Row) {
     const sandbox = this.executionProfile === RUNNER_PROFILE ? 'MODEL_NO_FORK_AND_REGISTERED_PROCESS_GROUPS' : isNoForkProfile(this.executionProfile) ? 'DENY_PROCESS_FORK' : 'UNDECLARED';
-    return { profile: this.executionProfile, profileId: this.profileId, sandbox, osSandboxClaimed: isNoForkProfile(this.executionProfile), approvalPolicy: 'HUMAN_VIA_ASK_USER_TOOL', toolAdmission: task.writeScope || task.budget ? 'AWAITED_GATE_CHECK' : 'NATIVE', writeScope: { effective: task.writeScope ?? null, default: 'UNDECLARED', enforcement: task.writeScope ? 'FILE_MUTATING_TOOLS_GATE_SHELL_PATHS_NOT_ATTRIBUTED' : 'UNDECLARED' }, environmentBinding: task.environmentBinding ?? null, toolAllowlist: task.toolAllowlist ?? null, policyPreset: task.policyPreset ?? null, frozen: true, semanticsNote: 'Frozen at launch; running-task policy changes are not implemented (new presets affect future tasks only)' };
+    return { profile: this.executionProfile, profileId: this.profileId, sandbox, osSandboxClaimed: isNoForkProfile(this.executionProfile), approvalPolicy: task.accessMode==='phone'||process.env.SAGE_PI_REQUIRE_APPROVAL==='1' ? 'REQUIRE_TOOL_CONFIRMATION':'HUMAN_VIA_ASK_USER_TOOL', toolAdmission: task.writeScope || task.budget ? 'AWAITED_GATE_CHECK' : 'NATIVE', writeScope: { effective: task.writeScope ?? null, default: 'UNDECLARED', enforcement: task.writeScope ? 'FILE_MUTATING_TOOLS_GATE_SHELL_PATHS_NOT_ATTRIBUTED' : 'UNDECLARED' }, environmentBinding: task.environmentBinding ?? null, toolAllowlist: task.toolAllowlist ?? null, policyPreset: task.policyPreset ?? null, frozen: true, semanticsNote: 'Frozen at launch; running-task policy changes are not implemented (new presets affect future tasks only)' };
   }
   private update(taskId: string, fn: (task: Row) => void) { const task = this.store.task(taskId); fn(task); this.store.save(task); return task; }
   /** Durable staged-file card: the <<FILE>> marker lands inline in the message
@@ -494,7 +500,7 @@ export class PiHost {
   }
   private replay(body: Row) { const previous = this.store.operation(id(body.requestKey)); if (previous && previous.bodyDigest !== digest(body)) throw new Error('IDEMPOTENCY_CONFLICT'); return previous; }
   create(body: Row) {
-    exact(body, ['requestKey', 'projectId', 'engineId', 'optionsRevision', 'instruction', 'budget', 'writeScope', 'environment', 'mcpServers', 'skills', 'extensions', 'executionMode', 'policyPresetId', 'deadlineMs', 'model', 'effort', 'context', ...(process.env.SAGE_PI_CLOUD_DEV === '1' ? ['cloudDevOperation'] : [])]); const prior = this.replay(body); if (prior) return prior;
+    exact(body, ['requestKey', 'projectId', 'engineId', 'optionsRevision', 'instruction', 'materials', 'accessMode', 'cwd','additionalWorkspaces','workingRevision','workingCopy','branchFrom','budget', 'writeScope', 'environment', 'mcpServers', 'skills', 'extensions', 'executionMode', 'policyPresetId', 'deadlineMs', 'model', 'effort', 'context', ...(process.env.SAGE_PI_CLOUD_DEV === '1' ? ['cloudDevOperation'] : [])]); const prior = this.replay(body); if (prior) return prior;
     const mode = body.executionMode ?? 'WORKSPACE_TASK';
     if (!['WORKSPACE_TASK', 'CONTEXT_ONLY'].includes(mode)) throw new Error('EXECUTION_MODE_UNSUPPORTED');
     if (mode === 'CONTEXT_ONLY' && ['writeScope','environment','mcpServers','skills','extensions','policyPresetId'].some(k => body[k] !== undefined)) throw new Error('CONTEXT_ONLY_RESOURCE_DENIED');
@@ -535,11 +541,17 @@ export class PiHost {
     // the task row so pauses/resumes keep the binding and it stays auditable;
     // a caller-declared 'files' server wins (never shadowed).
     const taskMcpServers = [...(mcpServers ?? [])];
-    if (mode === 'WORKSPACE_TASK' && !taskMcpServers.some((s: Row) => s.id === 'files')) {
+    const injectFiles = mode === 'WORKSPACE_TASK' && !taskMcpServers.some((s: Row) => s.id === 'files');
+    // Spawning even an unused stdio helper on Darwin invalidates the guardian's
+    // no-fork proof. The built-in tool can use the existing task IPC instead.
+    const hostFileTool = injectFiles && this.executionProfile === 'native' && process.platform === 'darwin' && process.env.SAGE_PI_CLOUD_DEV !== '1';
+    // Keep the persisted declaration and its task/store binding for audit.
+    // Only the host-injected files server is replaced at dispatch.
+    if (injectFiles) {
       const filesSpec = this.files.mcpServer(taskId, this.store.identity.storeId);
       if (filesSpec) taskMcpServers.push(filesSpec);
     }
-    const task: Row = { taskId, executionMode: mode, engineId: ENGINE_ID, engineVersion: PI_VERSION, projectId: body.projectId, baseCommit: checked.headRevision, profileId: this.profileId, executionProfile: this.executionProfile, workspace: join(this.store.directory, 'workspaces', taskId), sessionDir: join(this.store.directory, 'sessions', taskId), goal: body.instruction, modelBinding: model, configuredModel: model.name, configuredProvider: 'worker-model', generation: randomUUID(), nativeSessionId: null, nativeTurnId: null, segmentId: randomUUID(), currentCommandId: body.requestKey, ownerEpoch: '1', launchState: queued ? 'QUEUED' : 'PREPARING', state: queued ? 'QUEUED' : 'PREPARING', quiescent: queued, createdAt: now(), deadlineMs: effectiveDeadlineMs, deadlineEpochMillis: String(Date.now() + effectiveDeadlineMs), turns: {}, inputRequests: {}, publicMessages: [], output: '', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, usageLedger: [], budget, writeScope, environment, mcpServers: taskMcpServers, declaredSkills: skills, declaredExtensions: extensions, bootId: this.bootId };
+    const task: Row = { taskId, ...(hostFileTool ? { hostFileTool: true } : {}), executionMode: mode, engineId: ENGINE_ID, engineVersion: PI_VERSION, projectId: body.projectId, baseCommit: checked.headRevision, profileId: this.profileId, executionProfile: this.executionProfile, workspace: join(this.store.directory, 'workspaces', taskId), sessionDir: join(this.store.directory, 'sessions', taskId), goal: body.instruction, modelBinding: model, configuredModel: model.name, configuredProvider: 'worker-model', generation: randomUUID(), nativeSessionId: null, nativeTurnId: null, segmentId: randomUUID(), currentCommandId: body.requestKey, ownerEpoch: '1', launchState: queued ? 'QUEUED' : 'PREPARING', state: queued ? 'QUEUED' : 'PREPARING', quiescent: queued, createdAt: now(), deadlineMs: effectiveDeadlineMs, deadlineEpochMillis: String(Date.now() + effectiveDeadlineMs), turns: {}, inputRequests: {}, publicMessages: [], output: '', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, usageLedger: [], budget, writeScope, environment, mcpServers: taskMcpServers, declaredSkills: skills, declaredExtensions: extensions, bootId: this.bootId };
     if (process.env.SAGE_PI_CLOUD_DEV === '1') {
       const operation = body.cloudDevOperation ?? body.requestKey;
       task.cloudDevOperation = typeof operation === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(operation) ? operation : '';
@@ -554,10 +566,46 @@ export class PiHost {
       if (!isNoForkProfile(this.executionProfile) || (task.environment?.envAllowlist ?? []).includes(macBinding.credentialEnvironment)) throw new Error('MAC_TOOL_PROFILE_REQUIRED');
       task.macToolBinding = macBinding;
     }
+    const primary=this.project(task.projectId);
+    if(body.cwd!==undefined && body.cwd!==primary.path)throw Error('WORKSPACE_CHANGED');
+    if(['workingCopy','branchFrom','additionalWorkspaces'].some(k=>body[k]!==undefined) &&
+      (mode!=='WORKSPACE_TASK'||process.env.SAGE_PI_CLOUD_DEV==='1'))throw Error('WORKSPACE_MODE_UNAVAILABLE');
+    if(body.additionalWorkspaces!==undefined){
+      const repos=extraProjects(id=>this.project(id),this.store.identity.storeId,primary,body);
+      task.repositoryHeads=repos.map(p=>p.headRevision);
+      task.additionalWorkspaces=body.additionalWorkspaces;
+    }
+    if(body.workingRevision!==undefined) {
+      if(mode!=='WORKSPACE_TASK'||body.workingCopy!==undefined||!checked.workingRevision||body.workingRevision!==checked.workingRevision)throw Error('WORKSPACE_CHANGED');
+      task.workingCopy={include:[],revision:body.workingRevision};
+    }
+    if(body.workingCopy!==undefined){
+      exact(body.workingCopy,['include']);
+      const include=body.workingCopy.include??[];
+      if(!Array.isArray(include)||include.length>64||new Set(include).size!==include.length)throw Error('INVALID_WORKSPACE_PATH');
+      task.workingCopy={include,revision:workingDelta(primary.path,task.baseCommit,include).revision};
+    }
+    if(body.branchFrom!==undefined){
+      if(task.workingCopy||task.additionalWorkspaces)throw Error('INVALID_BRANCH_SOURCE');
+      const plan=branchPlan(this.store,task.projectId,body.branchFrom);
+      task.branchFrom=body.branchFrom;
+      task.branchTree=plan.tree;
+      task.baseCommit=plan.base;
+      task.goal='Historical branch, prior conversation for reference only:\n'+plan.history+'\n\nNew request:\n'+task.goal;
+    }
+    if(body.accessMode!==undefined && !['workspace','phone','open'].includes(body.accessMode)) throw Error('INVALID_ACCESS_MODE');
+    if(body.accessMode || process.env.SAGE_PI_REQUIRE_APPROVAL==='1')task.accessMode=process.env.SAGE_PI_REQUIRE_APPROVAL==='1'?'phone':body.accessMode;
+    const initial = body.materials===undefined ? null : this.materials.attach(task,body.materials,body.requestKey,model,true);
+    if(initial)task.goal+=initial.injectedText;
     task.engineBindingDigest = this.engineBinding.digest; let receipt: Row;
     this.store.transaction(() => {
       if (queued) { const ordinal = (this.store.getMeta('queue:ordinal') ?? 0) + 1; this.store.setMeta('queue:ordinal', ordinal); task.queueOrdinal = ordinal; }
       receipt = this.store.accept(body.requestKey, taskId, body, { operation: 'LAUNCH', state: 'ACCEPTED', launchState: task.launchState, engineId: ENGINE_ID, engineVersion: PI_VERSION, projectId: body.projectId });
+      if(initial) {
+        receipt.materials=initial.refs;
+        this.materials.mark(initial.refs,'BOUND',{boundTaskId:taskId,boundRequestKey:body.requestKey});
+        this.store.saveOperation(receipt);
+      }
       this.state(task, task.state); this.store.save(task); this.store.event(task, 'ACCEPTED');
       if (queued) this.store.event(task, 'QUEUED', { queueOrdinal: task.queueOrdinal });
     });
@@ -721,7 +769,7 @@ export class PiHost {
         void this.budgetRelease(taskId, live);
         return;
       }
-      if (task.writeScope && event.kind === 'TOOL_ADMISSION' && !event.toolName?.startsWith('mac__') && !['read', 'bash', 'run_command', 'run_build', 'run_tests', 'ask_user', 'ls', 'grep', 'glob'].includes(event.toolName)) {
+      if (task.writeScope && event.kind === 'TOOL_ADMISSION' && !event.toolName?.startsWith('mac__') && !['read', 'bash', 'run_command', 'run_build', 'run_tests', 'ask_user', 'ls', 'grep', 'glob', 'search_code', 'find_files', 'read_pdf', 'web_fetch', 'web_search'].includes(event.toolName)) {
         const denied = this.scopeDenial(task, event);
         if (denied) { this.store.event(task, 'write.scope.violation', { toolName: event.toolName, toolCallId: event.toolCallId, deniedPath: denied, scopeId: task.writeScope?.scopeId ?? 'workspace' }); live.child.send({ type: 'gate_verdict', checkId: event.checkId, action: 'block', reason: 'WRITE_SCOPE_VIOLATION: ' + denied + ' is outside the task write scope' }); return; }
       }
@@ -750,7 +798,7 @@ export class PiHost {
       return;
     }
     if (!this.bindEnvironment(task)) return;
-    const freshCheckout=task.launchState!=='RESTORING'&&task.executionMode==='WORKSPACE_TASK';
+    const freshCheckout=task.launchState!=='RESTORING'&&task.executionMode==='WORKSPACE_TASK'&&!task.workingCopy&&!task.branchFrom;
     try {
       mkdirSync(resolve(task.workspace, '..'), { recursive: true }); mkdirSync(task.sessionDir, { recursive: true });
       if (task.launchState !== 'RESTORING' && task.executionMode === 'CONTEXT_ONLY') {
@@ -759,6 +807,23 @@ export class PiHost {
         await this.prepareGit(taskId, this.store.directory, ['clone', '--no-hardlinks', '--no-checkout', ...(this.config.desktopBuildTools && process.platform==='win32' ? ['--config','core.longpaths=true','--config','core.autocrlf=false'] : []), this.project(task.projectId).path, task.workspace]);
         if (this.store.task(taskId).intakeClosed) return;
         await this.prepareGit(taskId, task.workspace, ['checkout', '--detach', task.baseCommit]);
+        if(this.store.task(taskId).intakeClosed)return;
+        if(task.workingCopy)seedWorking(this.project(task.projectId).path,task.baseCommit,task.workspace,task.workingCopy);
+        if(task.branchFrom)seedBranch(this.store,task);
+        if(task.additionalWorkspaces?.length) {
+          const dir=join(task.workspace,'.sage-repos');
+          mkdirSync(dir);
+          writeFileSync(join(task.workspace,'.git','info','exclude'),'\n/.sage-repos/\n',{flag:'a'});
+          for(const [i,repo] of task.additionalWorkspaces.entries()){
+            const p=this.project(repo.projectId);
+            const dest=join(dir,p.projectId);
+            if(p.path!==repo.path || task.repositoryHeads[i]!==p.headRevision)throw Error('WORKSPACE_CHANGED');
+            if(this.store.task(taskId).intakeClosed)return;
+            await this.prepareGit(taskId,dir,['clone','--no-hardlinks','--no-checkout',p.path,dest]);
+            if(this.store.task(taskId).intakeClosed)return;
+            await this.prepareGit(taskId,dest,['checkout','--detach',p.headRevision]);
+          }
+        }
       }
       task = this.store.task(taskId); if (task.intakeClosed) return;
       this.prepareResources(taskId);
@@ -821,9 +886,14 @@ export class PiHost {
       }
       const macCapabilities = task.macToolBinding ? await this.config.macTools!.capabilities(task.macToolBinding) : [];
       if (this.closed || live.stopping || this.store.task(taskId).intakeClosed) return;
-      child.send({ type: 'init', workspaceCommands, toolchains, executionMode: task.executionMode ?? 'WORKSPACE_TASK', cloudDevOperation: task.cloudDevOperation, surfaceTools:this.supportsSurfaces(task), macCapabilities, executionProfile: this.executionProfile, workspace: task.workspace, sessionDir: task.sessionDir, model: launchBinding, catalog: (launchBinding.upstreamId ? [launchBinding] : this.models().filter(e=>!e.upstreamId)).map(e => ({ name: e.name, upstreamId:e.upstreamId, baseUrl: e.baseUrl, apiKeyEnv: e.apiKeyEnv, headerEnvKeys: e.headerEnvKeys, api: e.api, contextWindow: e.contextWindow, maxTokens: e.maxTokens, ...(Array.isArray(e.efforts) ? { efforts: e.efforts } : {}), ...(e.contexts?.length ? { contexts: e.contexts } : {}) })), sessionFile: task.launchState === 'RESTORING' ? task.nativeSessionFile : undefined, probeEnv: task.environment?.envAllowlist ?? [], toolAllowlist: task.toolAllowlist,
+      child.send({ type: 'init', workspaceCommands, toolchains, executionMode: task.executionMode ?? 'WORKSPACE_TASK', cloudDevOperation: task.cloudDevOperation, surfaceTools:this.supportsSurfaces(task), macCapabilities, executionProfile: this.executionProfile, workspace: task.workspace, sessionDir: task.sessionDir, model: launchBinding, catalog: (launchBinding.upstreamId ? [launchBinding] : this.models().filter(e=>!e.upstreamId)).map(e => ({ name: e.name, upstreamId:e.upstreamId, baseUrl: e.baseUrl, apiKeyEnv: e.apiKeyEnv, headerEnvKeys: e.headerEnvKeys, imageInput:e.imageInput, api: e.api, contextWindow: e.contextWindow, maxTokens: e.maxTokens, ...(Array.isArray(e.efforts) ? { efforts: e.efforts } : {}), ...(e.contexts?.length ? { contexts: e.contexts } : {}) })), sessionFile: task.launchState === 'RESTORING' ? task.nativeSessionFile : undefined, probeEnv: task.environment?.envAllowlist ?? [], toolAllowlist: task.toolAllowlist,
         checkBudget: !!task.budget, checkWriteScope: !!task.writeScope,
-        mcpServers: (task.mcpServers ?? []).map((s: Row) => ({ id: s.id, config: { command: s.command, args: s.args, env: s.env, exposure: 'direct', timeout: 30 } })),
+        requireApproval:task.accessMode==='phone'||process.env.SAGE_PI_REQUIRE_APPROVAL==='1',
+        hostFileTool:task.hostFileTool===true,
+        repositories:task.additionalWorkspaces?.map((w:Row)=>w.projectId),
+        webEnabled:this.executionProfile==='native' && !task.macToolBinding && process.env.SAGE_PI_WEB_DISABLED!=='1',
+        searchEndpoint:process.env.SAGE_PI_SEARCH_URL,
+        mcpServers: (task.mcpServers ?? []).filter((s: Row) => !task.hostFileTool || s.id !== 'files').map((s: Row) => ({ id: s.id, config: { command: s.command, args: s.args, env: s.env, exposure: 'direct', timeout: 30 } })),
         extensions: (task.declaredExtensions ?? []).map((e: Row) => ({ name: e.name })) });
     } catch (error) {
       if (this.closed || this.store.task(taskId).intakeClosed) return;
@@ -893,7 +963,7 @@ export class PiHost {
       const fresh = new Set(Object.keys(bindings).filter(k => !t.resourceBindings?.[k]));
       t.resourceBindings = { ...(t.resourceBindings ?? {}), ...bindings };
       for (const key of fresh) { const b = bindings[key]; this.store.event(t, b.kind + '.bound', { name: b.name, sha256: b.sha256, fileCount: b.fileCount, bytes: b.bytes, sourcePathDigest: b.sourcePathDigest }); }
-      if (mcp.length && !t.mcpDeclared) { t.mcpDeclared = true; for (const s of mcp) this.store.event(t, 'mcp.declared', { server: s.id, command: s.command, args: s.args, envKeys: Object.keys(s.env) }); }
+      if (mcp.length && !t.mcpDeclared) { t.mcpDeclared = true; for (const s of mcp) this.store.event(t, 'mcp.declared', { server: s.id, ...(t.hostFileTool && s.id === 'files' ? { transport: 'HOST_IPC' } : {}), command: s.command, args: s.args, envKeys: Object.keys(s.env) }); }
     });
   }
   private copyTree(source: string, dest: string) {
@@ -966,7 +1036,9 @@ export class PiHost {
       const current = this.store.task(task.taskId);
       if (current.intakeClosed || current.generation !== task.generation || current.currentCommandId !== key) return;
       live.pending.set(key,content);
-      live.child.send({type:'prompt',requestKey:key,content,model:task.modelBinding});
+      const refs=this.store.operation(key)?.materials;
+      live.child.send({type:'prompt',requestKey:key,content,model:task.modelBinding,attachments:this.materials.content(refs)});
+      if(refs)this.materials.mark(refs,'CONSUMED',{consumedTaskId:task.taskId,consumedRequestKey:key});
     };
     // Finish capturing the starting checkout before the engine can edit it.
     // A missing review remains observable without failing the user's coding task.
@@ -1174,6 +1246,25 @@ export class PiHost {
       }
       case 'pause_failed': { const waiter = live.pauseWaiters.get(event.requestKey); if (waiter) { live.pauseWaiters.delete(event.requestKey); waiter(event); } else this.store.event(task, 'PAUSE_FAILED', { requestKey: event.requestKey, detail: event.code }); break; }
       case 'resumed': { const waiter = live.resumeWaiters.get(event.requestKey); if (waiter) { live.resumeWaiters.delete(event.requestKey); waiter(event); } break; }
+      case 'file_stage_request': {
+        const reply = (data: Row) => {
+          if (live.child.connected && !live.stopping) live.child.send({type:'file_stage_result', toolCallId:event.toolCallId, ...data});
+        };
+        try {
+          if (!task.hostFileTool || live.stopping || task.intakeClosed || task.state !== 'RUNNING' ||
+              task.executionMode !== 'WORKSPACE_TASK' || this.live.get(taskId) !== live ||
+              (task.toolAllowlist?.length && !task.toolAllowlist.includes('mcp__files__files_stage'))) {
+            throw Error('FILE_STAGE_UNAVAILABLE');
+          }
+          exact(event.input,['path','name']);
+          const row = this.files.meta(this.files.stage(task, event.input));
+          this.postFileCard(taskId,row);
+          reply({value:row});
+        } catch (e) {
+          reply({error:e instanceof Error && /^[A-Z0-9_]+$/.test(e.message) ? e.message : 'FILE_STAGE_FAILED'});
+        }
+        return;
+      }
       case 'surface_request': void this.surfaceRequest(task,live,event); return;
       case 'mac_tool_request': void this.macToolRequest(taskId, live, event); return;
       case 'runner_request': void this.runnerRequest(taskId, live, event); return;
@@ -1242,7 +1333,7 @@ export class PiHost {
     }
     if ((!live || !live.child.connected || live.stopping) && body.kind === 'NATIVE_FOLLOW_UP') {
       let reopenAttach: Row | null = null;
-      if (body.materials !== undefined) reopenAttach = this.materials.attach(task, body.materials, this.taskCreateKey(taskId));
+      if (body.materials !== undefined) reopenAttach = this.materials.attach(task, body.materials, this.taskCreateKey(taskId),this.messageModel(task,body)??task.modelBinding);
       return this.reopenCompleted(task, body, reopenAttach, reviewContext);
     }
     if (!live || !live.child.connected || live.stopping) throw new Error('NATIVE_TARGET_CHANGED');
@@ -1252,7 +1343,7 @@ export class PiHost {
       // Attachments only have meaning on prompt-shaped intents; an
       // INPUT_RESPONSE carries no attachment semantics at all.
       if (!['NATIVE_FOLLOW_UP', 'NATIVE_STEER'].includes(body.kind)) throw new Error('MATERIALS_UNSUPPORTED_INTENT');
-      attached = this.materials.attach(task, body.materials, this.taskCreateKey(taskId));
+      attached = this.materials.attach(task, body.materials, this.taskCreateKey(taskId),this.messageModel(task,body)??task.modelBinding);
     }
     if (body.kind === 'INPUT_RESPONSE') {
       const q = task.inputRequests[body.inputRequestId]; if (!q || q.state !== 'PENDING' || q.nativeTurnId !== task.nativeTurnId) throw new Error('NATIVE_INPUT_EXPIRED');
@@ -1276,7 +1367,7 @@ export class PiHost {
     const op = this.store.transaction(() => {
       const op = queued ?? this.store.accept(body.requestKey, taskId, body, { state: 'DISPATCHING', dispatchStartedAt: now(), kind: body.kind });
       if(queued){op.state='DISPATCHING';op.dispatchStartedAt=now();this.store.saveOperation(op);}
-      if (attached) { op.materials = attached.refs; this.materials.mark(attached.refs, 'BOUND', { boundTaskId: taskId, boundRequestKey: body.requestKey }); }
+      if (attached) { op.materials = attached.refs; this.store.saveOperation(op); this.materials.mark(attached.refs, 'BOUND', { boundTaskId: taskId, boundRequestKey: body.requestKey }); }
       if (model) { task.modelBinding = model; task.configuredModel = model.name; task.modelBindingDigest = digest(model); }
       if (body.kind === 'NATIVE_FOLLOW_UP') { this.archiveEffects(task); task.currentCommandId = body.requestKey; task.segmentId = randomUUID(); task.nativeIdle = false; task.deadlineEpochMillis = String(Date.now() + this.taskDeadlineMs(task)); delete task.nativeFailure; delete task.reasonCode; this.state(task, 'UNKNOWN'); }
       this.store.save(task); this.store.event(task, 'INPUT_ACCEPTED', { requestKey: body.requestKey, inputKind: body.kind, ...(attached ? { materials: attached.refs.map((r: Row) => ({ materialRef: r.materialRef, sha256: r.sha256, role: r.role })) } : {}) }); return op;
@@ -1285,7 +1376,7 @@ export class PiHost {
     if (body.kind === 'INPUT_RESPONSE') live.child.send({ type: 'answer', requestKey: body.requestKey, inputRequestId: body.inputRequestId, response: body.response });
     else {
       if (body.kind === 'NATIVE_FOLLOW_UP') this.sendTurn(task,live,body.requestKey,content);
-      else { live.pending.set(body.requestKey, content); live.child.send({ type:'steer', requestKey:body.requestKey, content, model:task.modelBinding }); }
+      else { live.pending.set(body.requestKey, content); live.child.send({ type:'steer', requestKey:body.requestKey, content, model:task.modelBinding,attachments:this.materials.content(attached?.refs) }); }
       if (attached) { this.materials.mark(attached.refs, 'CONSUMED', { consumedTaskId: taskId, consumedRequestKey: body.requestKey }); this.store.event(this.store.task(taskId), 'message.materials', { requestKey: body.requestKey, materials: attached.refs.map((r: Row) => ({ materialRef: r.materialRef, sha256: r.sha256, role: r.role, assembledAs: r.assembledAs })) }); }
     }
     return op;
@@ -1355,7 +1446,7 @@ export class PiHost {
     const content = body.content + reviewContext + (attached?.injectedText ?? '');
     const op = this.store.transaction(() => {
       const op = this.store.accept(body.requestKey, task.taskId, body, { kind: body.kind, state: 'ACCEPTED', sourceSegmentId: task.segmentId, reopenedCompletedSession: true });
-      if (attached) { op.materials = attached.refs; this.materials.mark(attached.refs, 'BOUND', { boundTaskId: task.taskId, boundRequestKey: body.requestKey }); }
+      if (attached) { op.materials = attached.refs; this.store.saveOperation(op); this.materials.mark(attached.refs, 'BOUND', { boundTaskId: task.taskId, boundRequestKey: body.requestKey }); }
       if (model) { task.modelBinding = model; task.configuredModel = model.name; task.modelBindingDigest = digest(model); }
       if (task.artifactManifest) { task.artifactHistory = [...(task.artifactHistory ?? []), task.artifactManifest]; delete task.artifactManifest; }
       this.archiveEffects(task);
@@ -2067,7 +2158,7 @@ export class PiHost {
         if (aux && aux.state === 'RUNNING') void this.finishAux(taskId, auxSessionId, 'FAILED', 'BUDGET_EXCEEDED', live);
         return;
       }
-      if (event.kind === 'TOOL_ADMISSION' && !['read', 'bash', 'ask_user', 'ls', 'grep', 'glob'].includes(event.toolName)) {
+      if (event.kind === 'TOOL_ADMISSION' && !['read', 'bash', 'ask_user', 'ls', 'grep', 'glob', 'search_code', 'find_files', 'read_pdf', 'web_fetch', 'web_search'].includes(event.toolName)) {
         const denied = this.scopeDenial({ workspace: aux.workspace }, event);
         if (denied) { this.store.event(this.store.task(taskId), 'aux-session.scope_violation', { auxSessionId, toolName: event.toolName, toolCallId: event.toolCallId, deniedPath: denied }); live.child.send({ type: 'gate_verdict', checkId: event.checkId, action: 'block', reason: 'AUX_WORKSPACE_ONLY: ' + denied + ' is outside the isolated snapshot' }); return; }
       }
@@ -2470,7 +2561,7 @@ export class PiHost {
         if (c && c.state === 'RUNNING' && !live.stopping) void this.finishCollabChild(taskId, collabId, childId, 'FAILED', 'COLLAB_PROCESS_EXITED_UNCONFIRMED', live);
         else this.collabLive.delete(collabId + '/' + childId);
       });
-      proc.send({ type: 'init', executionProfile: this.executionProfile, workspace: child.workspace, sessionDir: child.sessionDir, model: launchBinding, probeEnv: task.environment?.envAllowlist ?? [], checkBudget: !!child.budget, checkWriteScope: true, mcpServers: [], extensions: [] });
+      proc.send({ type: 'init', executionProfile: this.executionProfile, workspace: child.workspace, sessionDir: child.sessionDir, model: launchBinding, probeEnv: task.environment?.envAllowlist ?? [], requireApproval:task.accessMode==='phone'||process.env.SAGE_PI_REQUIRE_APPROVAL==='1', checkBudget: !!child.budget, checkWriteScope: true, mcpServers: [], extensions: [] });
     } catch (error) { const reason = error instanceof Error && /^[A-Z][A-Z0-9_]+$/.test(error.message) ? error.message : 'LOCAL_LAUNCH_FAILED'; void this.finishCollabChild(taskId, collabId, childId, 'FAILED', reason, this.collabLive.get(collabId + '/' + childId)); }
   }
   private collabEvent(taskId: string, collabId: string, childId: string, live: CollabLive, event: Row) {
@@ -2523,7 +2614,7 @@ export class PiHost {
         if (child && child.state === 'RUNNING') void this.finishCollabChild(taskId, collabId, childId, 'FAILED', 'BUDGET_EXCEEDED', live);
         return;
       }
-      if (event.kind === 'TOOL_ADMISSION' && !['read', 'bash', 'ask_user', 'ls', 'grep', 'glob'].includes(event.toolName)) {
+      if (event.kind === 'TOOL_ADMISSION' && !['read', 'bash', 'ask_user', 'ls', 'grep', 'glob', 'search_code', 'find_files', 'read_pdf', 'web_fetch', 'web_search'].includes(event.toolName)) {
         const denied = this.scopeDenial({ workspace: child.workspace, writeScope: child.writeScope }, event);
         if (denied) { this.store.event(this.store.task(taskId), 'collaboration.child.scope_violation', { collaborationId: collabId, childId, toolName: event.toolName, toolCallId: event.toolCallId, deniedPath: denied }); live.child.send({ type: 'gate_verdict', checkId: event.checkId, action: 'block', reason: 'COLLAB_CHECKOUT_ONLY: ' + denied + ' is outside the isolated checkout' }); return; }
       }
@@ -3388,7 +3479,7 @@ export class PiHost {
       if (req.headers['x-worker-local-store'] && req.headers['x-worker-local-store'] !== this.store.identity.storeId) throw new Error('STORE_IDENTITY_CHANGED');
       const url = new URL(req.url!, 'http://127.0.0.1'); const method = req.method;
       let body: Row = {}; let rawBody: Buffer | null = null;
-      if (method === 'POST') { const bodyLimit = url.pathname.includes('/context-packages') ? 2097152 : url.pathname.includes('/collaborations') ? 262144 : 65536; let buffer = ''; for await (const chunk of req) { buffer += chunk; if (Buffer.byteLength(buffer) > bodyLimit) throw new Error('BODY_TOO_LARGE'); } try { body = JSON.parse(buffer); } catch { throw new Error('INVALID_JSON'); } if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('INVALID_JSON'); if (body.requestKey && url.pathname !== '/worker-host/v1/operations/lookup' && req.headers['idempotency-key'] !== body.requestKey) throw new Error('KEY_MISMATCH'); }
+      if (method === 'POST') { const bodyLimit = url.pathname.startsWith('/local/v1/material-uploads/') && url.pathname.includes('/chunks/') ? 360000 : url.pathname.includes('/context-packages') ? 2097152 : url.pathname.includes('/collaborations') ? 262144 : 65536; let buffer = ''; for await (const chunk of req) { buffer += chunk; if (Buffer.byteLength(buffer) > bodyLimit) throw new Error('BODY_TOO_LARGE'); } try { body = JSON.parse(buffer); } catch { throw new Error('INVALID_JSON'); } if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('INVALID_JSON'); if (body.requestKey && url.pathname !== '/worker-host/v1/operations/lookup' && req.headers['idempotency-key'] !== body.requestKey) throw new Error('KEY_MISMATCH'); }
       if (method === 'PUT') { const parts: Buffer[] = []; let total = 0; for await (const chunk of req) { const b = chunk as Buffer; total += b.length; if (total > MATERIAL_CHUNK_MAX) throw new Error('MATERIAL_CHUNK_TOO_LARGE'); parts.push(b); } rawBody = Buffer.concat(parts); }
       if (method === 'POST' && (url.pathname === '/local/v1/update-reservation' ||
           url.pathname === '/local/v1/update-reservation/release')) {
@@ -3445,7 +3536,7 @@ export class PiHost {
             ...(path[0]==='desktop-tasks'&&!url.searchParams.has('cursor')?{pendingTasks:[...this.live.keys()].map(k=>desktopSummary(this.store.task(k))).filter(t=>t.hasPendingInput)}:{}),
             ...(workbench && !url.searchParams.has('cursor') ? { pendingTasks:[...this.live.keys()].map(key=>this.store.task(key)).filter(t=>t.projectId===project).map(session).filter(t=>t.hasPendingInput) } : {}) };
         }
-        if (path[0] === 'engines') result = { ...this.identity(), items: [{ engineId: ENGINE_ID, version: PI_VERSION, executableDigest: this.engineBinding.digest, engineBindingDigest: this.engineBinding.digest, engineProvenanceKind: this.engineBinding.provenance.kind, profileId: this.profileId, executionProfile: this.executionProfile, supportsPause: true, supportsResume: true, ...this.executionAvailability(), executionPolicy: { profile: this.executionProfile, profileId: this.profileId, sandbox: this.executionProfile === RUNNER_PROFILE ? 'MODEL_NO_FORK_AND_REGISTERED_PROCESS_GROUPS' : isNoForkProfile(this.executionProfile) ? 'DENY_PROCESS_FORK' : 'UNDECLARED', osSandboxClaimed: isNoForkProfile(this.executionProfile), approvalPolicy: 'HUMAN_VIA_ASK_USER_TOOL', toolAdmission: 'NATIVE', toolAllowlist: this.executionTools, policyPresets: Object.keys(this.policyPresets()), frozen: false, semanticsNote: 'Engine-level defaults; a task freezes its policy at launch and never mutates it in-run' }, capabilities: { vendorHistory: false, executionModes: ['WORKSPACE_TASK', 'CONTEXT_ONLY'], steer: true, followUp: true, stop: true, pause: true, resume: true, inputMethods: ['confirm', 'select', 'input'], environmentBinding: true, budget: true, writeScope: true, audit: true, diagnostics: true, contextPackages: true, auxiliarySessions: true, transitions: { sameEngine: true, crossEngine: false }, collaborations: { dag: true, isolatedCheckout: true, maxChildren: COLLAB_MAX_CHILDREN, maxActivePerTask: COLLAB_MAX_PER_TASK }, adoptions: { conflictCheck: true, partial: true, modes: ['ALL', 'FILES'] }, terminals: { pty: false, resize: false, maxPerTask: MAX_TERMINALS_PER_TASK, outputBuffer: TERMINAL_BUFFER, signals: ['TERM', 'KILL', 'INT'] }, mcpServers: { transport: 'stdio', exposure: 'direct', maxServers: 8, envIndirection: false }, skills: { managedProfileOnly: true, contentBinding: 'sha256' }, extensions: { managedProfileOnly: true, contentBinding: 'sha256' } } }] };
+        if (path[0] === 'engines') result = { ...this.identity(), items: [{ engineId: ENGINE_ID, version: PI_VERSION, executableDigest: this.engineBinding.digest, engineBindingDigest: this.engineBinding.digest, engineProvenanceKind: this.engineBinding.provenance.kind, profileId: this.profileId, executionProfile: this.executionProfile, supportsPause: true, supportsResume: true, ...this.executionAvailability(), executionPolicy: { profile: this.executionProfile, profileId: this.profileId, sandbox: this.executionProfile === RUNNER_PROFILE ? 'MODEL_NO_FORK_AND_REGISTERED_PROCESS_GROUPS' : isNoForkProfile(this.executionProfile) ? 'DENY_PROCESS_FORK' : 'UNDECLARED', osSandboxClaimed: isNoForkProfile(this.executionProfile), approvalPolicy: process.env.SAGE_PI_REQUIRE_APPROVAL==='1' ? 'REQUIRE_TOOL_CONFIRMATION':'HUMAN_VIA_ASK_USER_TOOL', toolAdmission: 'NATIVE', toolAllowlist: this.executionTools, policyPresets: Object.keys(this.policyPresets()), frozen: false, semanticsNote: 'Engine-level defaults; a task freezes its policy at launch and never mutates it in-run' }, capabilities: { vendorHistory: false, executionModes: ['WORKSPACE_TASK', 'CONTEXT_ONLY'], steer: true, followUp: true, stop: true, pause: true, resume: true, inputMethods: ['confirm', 'select', 'input'], environmentBinding: true, budget: true, writeScope: true, audit: true, diagnostics: true, contextPackages: true, auxiliarySessions: true, transitions: { sameEngine: true, crossEngine: false }, collaborations: { dag: true, isolatedCheckout: true, maxChildren: COLLAB_MAX_CHILDREN, maxActivePerTask: COLLAB_MAX_PER_TASK }, adoptions: { conflictCheck: true, partial: true, modes: ['ALL', 'FILES'] }, terminals: { pty: false, resize: false, maxPerTask: MAX_TERMINALS_PER_TASK, outputBuffer: TERMINAL_BUFFER, signals: ['TERM', 'KILL', 'INT'] }, mcpServers: { transport: 'stdio', exposure: 'direct', maxServers: 8, envIndirection: false }, skills: { managedProfileOnly: true, contentBinding: 'sha256' }, extensions: { managedProfileOnly: true, contentBinding: 'sha256' } } }] };
       }
       if (path.length === 1 && method === 'POST') {
         if(path[0]==='desktop-projects'){
@@ -3465,6 +3556,25 @@ export class PiHost {
         const parking = this.parking.get(path[1]);
         if (parking && method !== 'GET') await parking;
         const task = this.store.task(path[1]);
+        if(path.length===3 && path[2]==='undo' && method==='POST'){
+          exact(body,['requestKey','turn','paths','revision']);
+          const key=id(body.requestKey);
+          const previous=this.replay(body);
+          if(previous)return send(200,previous);
+          if(this.activeTasks.has(task.taskId)||this.transitionsInFlight.has(task.taskId)||!task.nativeIdle||
+            task.state!=='SUCCEEDED'||task.sealedFor||task.sealRequested||task.cloudDevOperation||
+            this.queuedTurns(task.taskId).length||this.surfaces.list(task.taskId,'').length||
+            Object.values(task.collaborations??{}).some((c:any)=>c.state==='RUNNING')||
+            [...this.terminals.values()].some(t=>t.taskId===task.taskId&&!t.exited&&!t.closed))throw Error('LOCAL_TASK_BUSY');
+          if(!Array.isArray(body.paths)||body.paths.length>100)throw Error('INVALID_REVIEW_PATHS');
+          const outcome=undo(this.store,task,body.turn,body.paths,body.revision);
+          if(outcome.applied){
+            delete task.artifactManifest;
+            this.store.save(task);
+            this.store.event(task,'TURN_UNDONE',{turn:body.turn,revision:outcome.revision});
+          }
+          return send(200,this.store.accept(key,task.taskId,body,{...outcome,kind:'TURN_UNDO',state:outcome.applied?'APPLIED':'PREVIEW'}));
+        }
         if(path.length===3 && ['surfaces','surface-windows','surface-frames'].includes(path[2])){
           if(!this.supportsSurfaces(task))throw Error('SURFACE_UNAVAILABLE');
           if(method==='GET' && path[2]==='surface-frames'){await this.surfaces.frames(task.taskId,id(url.searchParams.get('session')),res);return;}
@@ -3612,6 +3722,32 @@ export class PiHost {
         if (method === 'POST') { result = this.materialCreate(id(path[1]), body); status = 202; }
       }
       if (path[0] === 'material-uploads') {
+        // Link uses POST with JSON chunks and stable upload keys. The native
+        // raw PUT contract below remains available to existing clients.
+        if (path.length===1 && method==='POST') {
+          exact(body,['requestKey','uploadKey','name','mediaType','sizeBytes','sha256','target']);
+          const {target,uploadKey,requestKey,name,mediaType,sizeBytes,sha256}=body;
+          if(typeof uploadKey!=='string'||!/^mat-[a-f0-9]{64}$/.test(uploadKey)||requestKey!==uploadKey+'-begin'||!target||typeof target!=='object')throw Error('MATERIAL_TARGET_INVALID');
+          let project:string;
+          if (target.taskId) {
+            exact(target,['taskId']);
+            project=this.store.task(id(target.taskId)).projectId;
+          } else {
+            exact(target,['projectId','engineId']);
+            if(target.engineId!==ENGINE_ID)throw Error('MATERIAL_TARGET_INVALID');
+            project=this.project(id(target.projectId)).projectId;
+          }
+          result=this.materials.create(project,target,{requestKey,target,displayName:name,mediaType,sizeBytes,sha256},uploadKey);
+        }
+        if (method==='POST' && path.length===4 && path[2]==='chunks') {
+          exact(body,['requestKey','dataBase64','chunkDigest']);
+          if(body.requestKey!==path[1]+'-chunk-'+path[3]||typeof body.dataBase64!=='string'||!this.materials.get(path[1]).linkUpload)throw Error('MATERIAL_CHUNK_INVALID');
+          result=this.materialChunk(path[1],path[3],Buffer.from(body.dataBase64,'base64'),body.chunkDigest);
+        }
+        if (method==='POST' && path.length===3 && path[2]==='cancel'){
+          if(body.requestKey!==path[1]+'-cancel'||!this.materials.get(path[1]).linkUpload)throw Error('MATERIAL_TARGET_INVALID');
+          result=this.materialDelete(path[1]);
+        }
         if (path.length === 2 && method === 'GET') result = this.materialGet(path[1]);
         if (path.length === 2 && method === 'DELETE') result = this.materialDelete(path[1]);
         if (path.length === 3 && path[2] === 'seal' && method === 'POST') result = this.materialSeal(path[1], body);
