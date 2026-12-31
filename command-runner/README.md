@@ -14,6 +14,25 @@ npm --prefix pi run build
 node --test command-runner/test/runner.test.mjs command-runner/test/windows-job.test.mjs
 ```
 
+For a full Windows x64 regression, also install the bridge dependencies.
+Run this opt-in command from the repository root with a trusted PATH.
+It tests a temporary profile and can download Maven dependencies.
+
+```powershell
+npm --prefix cli-bridge/adapters/terminal ci
+npm --prefix cli-bridge/adapters/codex-desktop/shared ci
+node scripts/windows-regression.mjs
+```
+
+The script reports missing tools and runs the available Cargo, JDK 21,
+Maven 3 and Swift 6 tests. Use a configured developer shell for Swift or MSVC.
+Rust GNU can use its bundled rust-lld. The Maven test invokes the Java entry
+point from the selected Maven installation with its own temporary cache.
+The normal offline suite still requires explicit toolchain opt-ins.
+The Windows launcher tests use the native Pi profile and a fixture Codex
+host. Private test pipes exercise shared desktop protocol handling without
+enabling the macOS socket transport in a Windows installation.
+
 The Runner assigns its guardian to a kill-on-close Job before dispatch.
 An unconfirmed query or live descendants after normal command exit leave
 the outcome UNKNOWN. STOP checks for zero active Job processes, including

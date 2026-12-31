@@ -1,21 +1,27 @@
 // Optional real toolchain qualification, no model and no simulated test verdicts.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,writeFileSync,readFileSync,mkdirSync,rmSync} from 'node:fs';
+import {mkdtempSync,writeFileSync,readFileSync,mkdirSync} from 'node:fs';
+import {rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {CommandRunner} from '../runner.mjs';
-async function fixture(fn){const root=mkdtempSync(join(tmpdir(),'command-build-'));const r=new CommandRunner({state:join(root,'state'),token:'non-secret-local-build-test-owner-token'});r.register({contextId:'build',workspace:root,binding:{taskId:'build-fixture'},envAllowlist:['RUSTUP_HOME','CARGO_HOME','JAVA_HOME','DEVELOPER_DIR']});
+async function fixture(fn){
+ const root=mkdtempSync(join(tmpdir(),'command-build-'));
+ const r=new CommandRunner({state:join(root,'state'),token:'non-secret-local-build-test-owner-token'});
+ const envAllowlist=['RUSTUP_HOME','CARGO_HOME','JAVA_HOME','DEVELOPER_DIR'];
+ if(process.platform==='win32')envAllowlist.push('CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER','SDKROOT','INCLUDE','LIB','LIBPATH');
+ r.register({contextId:'build',workspace:root,binding:{taskId:'build-fixture'},envAllowlist});
  let n=0;const run=async(kind,argv)=>{const c=r.create({requestKey:'build-'+(++n),contextId:'build',kind,argv,timeoutMs:180000});for(let i=0;i<9000;i++){const d=r.command(c.commandId);if(['SUCCEEDED','FAILED','UNKNOWN','TIMED_OUT'].includes(d.status))return d;await new Promise(x=>setTimeout(x,20));}throw Error('BUILD_TEST_DEADLINE');};
- try{await fn(root,run);}finally{await r.close();rmSync(root,{recursive:true,force:true});}}
+ try{await fn(root,run);}finally{await r.close();await rm(root,{recursive:true,force:true,maxRetries:6,retryDelay:75});}}
 test('real Cargo build and failed-then-passing Rust unit test',{skip:!process.env.NWF_TEST_CARGO},()=>fixture(async(root,run)=>{
  mkdirSync(join(root,'src'));writeFileSync(join(root,'Cargo.toml'),'[package]\nname="runner_fixture"\nversion="0.1.0"\nedition="2024"\n');
  const code=op=>`pub fn sum(a:i32,b:i32)->i32 {a ${op} b}\n#[cfg(test)] mod tests {#[test] fn adds(){assert_eq!(super::sum(2,3),5);}}\n`;
  writeFileSync(join(root,'src/lib.rs'),code('-'));
  assert.equal((await run('build',[process.env.NWF_TEST_CARGO,'build','--offline'])).status,'SUCCEEDED');
- const before=await run('test',[process.env.NWF_TEST_CARGO,'test','--offline']);assert.equal(before.status,'FAILED');assert.match(before.stdout,/1 failed/);
+ const before=await run('test',[process.env.NWF_TEST_CARGO,'test','--offline']);assert.equal(before.status,'FAILED');assert.match(before.stdout,/1 failed/,before.stderr);
  writeFileSync(join(root,'src/lib.rs'),code('+'));
- const after=await run('test',[process.env.NWF_TEST_CARGO,'test','--offline']);assert.equal(after.status,'SUCCEEDED');assert.match(after.stdout,/1 passed/);
+ const after=await run('test',[process.env.NWF_TEST_CARGO,'test','--offline']);assert.equal(after.status,'SUCCEEDED',after.stderr);assert.match(after.stdout,/1 passed/);
  console.log(JSON.stringify({toolchain:'Cargo/Rust',build:'PASS',before:{exitCode:before.exitCode,failedTests:1},after:{exitCode:after.exitCode,passedTests:1}}));
 }));
 test('real javac build and Java assertion tests',{skip:!process.env.NWF_TEST_JAVAC||!process.env.NWF_TEST_JAVA},()=>fixture(async(root,run)=>{
@@ -30,8 +36,9 @@ test('real Swift package build and XCTest',{skip:process.env.NWF_TEST_SWIFT!=='1
  writeFileSync(join(root,'Package.swift'),'// swift-tools-version: 6.0\nimport PackageDescription\nlet package=Package(name:"Fixture",targets:[.target(name:"Fixture"),.testTarget(name:"FixtureTests",dependencies:["Fixture"])])\n');
  writeFileSync(join(root,'Sources','Fixture','Sum.swift'),'public func sum(_ a:Int,_ b:Int)->Int {a+b}\n');
  writeFileSync(join(root,'Tests','FixtureTests','SumTests.swift'),'import XCTest\n@testable import Fixture\nfinal class SumTests:XCTestCase {func testSum(){XCTAssertEqual(sum(2,3),5)}}\n');
- const built=await run('build',['/usr/bin/swift','build']);assert.equal(built.status,'SUCCEEDED',JSON.stringify({reason:built.reasonCode,proof:built.stopProof,stderr:built.stderr.slice(-2000)}));
- const checked=await run('test',['/usr/bin/swift','test']);assert.equal(checked.status,'SUCCEEDED',JSON.stringify({reason:checked.reasonCode,proof:checked.stopProof,stderr:checked.stderr.slice(-2000)}));assert.match(checked.stdout,/Executed 1 test, with 0 failures/);
+ const swift=process.platform==='win32' ? 'swift.exe' : '/usr/bin/swift';
+ const built=await run('build',[swift,'build']);assert.equal(built.status,'SUCCEEDED',JSON.stringify({reason:built.reasonCode,proof:built.stopProof,stderr:built.stderr.slice(-2000)}));
+ const checked=await run('test',[swift,'test']);assert.equal(checked.status,'SUCCEEDED',JSON.stringify({reason:checked.reasonCode,proof:checked.stopProof,stderr:checked.stderr.slice(-2000)}));assert.match(checked.stdout,/Executed 1 test, with 0 failures/);
  console.log(JSON.stringify({toolchain:'Swift/XCTest',build:'PASS',tests:1,failures:0}));
 }));
 test('real Maven package and failed-then-passing Surefire test',{skip:!process.env.NWF_TEST_MAVEN},()=>fixture(async(root,run)=>{
@@ -41,12 +48,22 @@ test('real Maven package and failed-then-passing Surefire test',{skip:!process.e
  const code=op=>`public class Calculator {public static int sum(int a,int b){return a ${op} b;}}\n`;
  writeFileSync(join(root,'src/main/java/Calculator.java'),code('-'));
  writeFileSync(join(root,'src/test/java/CalculatorTest.java'),'import org.junit.Test;import static org.junit.Assert.*;public class CalculatorTest {@Test public void sums(){assertEquals(5,Calculator.sum(2,3));}}\n');
- const args=['-B','-ntp','-s','settings.xml','-gs','settings.xml','-Dmaven.repo.local='+join(root,'m2')];
- const built=await run('build',[process.env.NWF_TEST_MAVEN,...args,'-DskipTests','package']);assert.equal(built.status,'SUCCEEDED',built.stdout.slice(-2500)+built.stderr.slice(-500));
- const before=await run('test',[process.env.NWF_TEST_MAVEN,...args,'test']);assert.equal(before.status,'FAILED');
+ const mvn=process.env.NWF_TEST_MAVEN;
+ const home=dirname(dirname(mvn));
+ // The Runner accepts argv and never invokes a batch file through a shell.
+ // Use the same Maven 3 entry point as mvn.cmd, with the fixture as user home.
+ const launcher=process.platform==='win32' && /\.cmd$/i.test(mvn) ? [
+  process.env.NWF_TEST_JAVA || 'java.exe', '-cp', join(home,'boot','*'),
+  '-Dclassworlds.conf='+join(home,'bin','m2.conf'), '-Dmaven.home='+home,
+  '-Dmaven.multiModuleProjectDirectory='+root, '-Duser.home='+root,
+  'org.codehaus.plexus.classworlds.launcher.Launcher',
+ ] : [mvn];
+ const args=[...launcher,'-B','-ntp','-s','settings.xml','-gs','settings.xml','-Dmaven.repo.local='+join(root,'m2')];
+ const built=await run('build',[...args,'-DskipTests','package']);assert.equal(built.status,'SUCCEEDED',built.stdout.slice(-2500)+built.stderr.slice(-500));
+ const before=await run('test',[...args,'test']);assert.equal(before.status,'FAILED');
  assert.match(readFileSync(join(root,'target/surefire-reports/TEST-CalculatorTest.xml'),'utf8'),/failures="1"/);
  writeFileSync(join(root,'src/main/java/Calculator.java'),code('+'));
- const after=await run('test',[process.env.NWF_TEST_MAVEN,...args,'test']);assert.equal(after.status,'SUCCEEDED',after.stdout.slice(-1000));
+ const after=await run('test',[...args,'test']);assert.equal(after.status,'SUCCEEDED',after.stdout.slice(-1000));
  const report=readFileSync(join(root,'target/surefire-reports/TEST-CalculatorTest.xml'),'utf8');assert.match(report,/tests="1"/);assert.match(report,/failures="0"/);
  console.log(JSON.stringify({toolchain:'Maven/JUnit',build:'PASS',before:{exitCode:before.exitCode,failedTests:1},after:{exitCode:after.exitCode,passedTests:1},evidence:'Surefire XML'}));
 }));
