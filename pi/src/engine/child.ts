@@ -211,7 +211,7 @@ async function init(config: any) {
   const local = !cloudFiles && config.executionMode !== 'CONTEXT_ONLY';
   const rules = local ? projectRules(config.workspace) : [];
   const workspaceTools = local && config.executionProfile==='native' ? projectTools(config.workspace) : [];
-  const internet = local && config.webEnabled ? webTools(config.searchEndpoint) : [];
+  const internet = local && config.webEnabled ? webTools(config.searchEndpoint, undefined, config.tavilyKey) : [];
   // Inline boundary-gate extension. pi-coding-agent 1.4.0 does not re-export
   // loadExtensionFromFactory through the package root, so the Extension record is
   // built directly: the runner only reads handlers/tools and runtime bindings.
