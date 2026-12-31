@@ -128,7 +128,8 @@ const liveModels = () => {
       const name = ENGINE === 'codex-desktop'
         && existsSync('/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex')
         ? '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex' : 'codex';
-      const bin = resolveBin(ENGINE === 'codex' && EXECUTABLE ? EXECUTABLE : name);
+      // Use the same unwrapped Windows shim and argv prefix as a pinned turn.
+      const bin = ENGINE === 'codex' && EXECUTABLE ? resolved : resolveBin(name);
       const parsed = JSON.parse(execFileSync(bin.cmd, [...bin.pre, 'debug', 'models'],
         { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] }));
       const explicit = new Set([MODEL, cliConfiguredModel()].filter(Boolean));
@@ -2329,7 +2330,8 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
       ...(ENGINE === 'codex' && t.botMcp ? { XAGT_BOT_TOKEN: t.botMcp.token, AGENT_LINK_BOT_GATEWAY: t.botMcp.origin } : {}),
     },
     stdio: [phoneBot || claudeInput || engine.input ? 'pipe' : 'ignore', 'pipe', 'pipe',
-      ...(!phoneBot && ['codex-desktop', 'devin'].includes(ENGINE) ? ['ipc'] : [])],
+      ...(!phoneBot && (['codex-desktop', 'devin'].includes(ENGINE) ||
+        (process.platform === 'win32' && engine.cancelOverIpc)) ? ['ipc'] : [])],
   });
   if (engine.input && !phoneBot) {
     child.stdin.on('error', () => {});
@@ -2503,7 +2505,12 @@ function terminateTurnProcess(t, child) {
   };
   // Let the desktop adapter interrupt its native turn while its private
   // app-server is still reachable. Keep the group kill deadline below.
-  if (t.desktopDelivery && process.platform !== 'win32') {
+  if (process.platform === 'win32' && engine.cancelOverIpc && child.connected) {
+    // TerminateProcess would skip the wrapper's SIGTERM handler. Keep the
+    // existing hard deadline if the provider ignores its native cancellation.
+    try { child.send({ type: 'cancel-turn' }, error => { if (error) signal('SIGTERM'); }); }
+    catch { signal('SIGTERM'); }
+  } else if (t.desktopDelivery && process.platform !== 'win32') {
     child.kill('SIGTERM');
     setTimeout(() => {
       if (live.get(t.taskId) === child) signal('SIGTERM');

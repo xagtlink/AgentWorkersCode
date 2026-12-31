@@ -97,6 +97,10 @@ function stop() {
   } else client?.close();
 }
 process.on('SIGTERM', stop); process.on('SIGINT', stop);
+if (process.channel) {
+  process.on('message', message => { if (message?.type === 'cancel-turn') stop(); });
+  process.channel.unref();
+}
 try {
   if (accountScope(provider) !== account) throw new Error("ACP_ACCOUNT_CHANGED");
   client = new ACPClient(provider, cwd, { update, permission });

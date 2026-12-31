@@ -7,7 +7,8 @@ Environment `WORKER_COMMAND_RUNNER_TOKEN` is a random owner token (24+ chars),
 never a CLI argument. Keep the child's stdin pipe open: EOF closes intake,
 stops registered groups and exits. On readiness stdout emits exactly:
 `COMMAND_RUNNER_READY {"url":"http://127.0.0.1:PORT","storeId":"...","bootId":"..."}`.
-Node >=24.16 <25. No npm dependencies. The model/control credential must not
+Node >=24.16 <25. POSIX needs no npm dependencies. The standalone Windows
+x64 service requires the [Pi Job helper build](README.md). The model/control credential must not
 be inherited by this process. Only loopback, bearer auth, no browser Origin.
 
 JSON HTTP, all routes require that owner bearer. Mutations require body
@@ -40,7 +41,9 @@ HTTP call can await cleanup (bounded <=15s); endpoint remains responsive.
 {"requestKey":"original-key","contextId":"ctx-task-generation","kind":"command","argv":["node","--version"],"cwd":".","timeoutMs":60000}
 ```
 Alternatively replace `argv` with `shell:{script:"...",executable:"/bin/bash"}`.
-Only `/bin/bash`, `/bin/zsh`, `/bin/sh`. Never both forms. `kind` is command,
+POSIX accepts only `/bin/bash`, `/bin/zsh`, `/bin/sh`. The Windows x64 shell
+is system Windows PowerShell (`powershell.exe`, no profile, non-interactive).
+Never both forms. `kind` is command,
 build or test; it labels the operation, not a claim of test success. cwd is
 inside the registered workspace; no arbitrary environment values from models.
 Timeout default 120000, min 100, max 600000. Host environment allowlist is

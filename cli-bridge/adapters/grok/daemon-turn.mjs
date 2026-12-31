@@ -213,6 +213,10 @@ async function stop() {
 }
 process.on('SIGTERM', () => void stop());
 process.on('SIGINT', () => void stop());
+if (process.channel) {
+  process.on('message', message => { if (message?.type === 'cancel-turn') void stop(); });
+  process.channel.unref();
+}
 try {
   if (process.argv[2] === '--models') {
     await handshake(); emit(await modelCatalog());

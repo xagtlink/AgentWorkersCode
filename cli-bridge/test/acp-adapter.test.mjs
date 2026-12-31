@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSync, symlinkSync, linkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -254,10 +254,12 @@ test('Grok CLI discovery prefers native unified CLI and deduplicates aliases whi
   try {
     const bin = join(home, 'bin');
     mkdirSync(bin);
-    const grok = join(bin, 'grok'), cursor = join(bin, 'cursor-agent'), agent = join(bin, 'agent');
+    const ext = process.platform === 'win32' ? '.exe' : '';
+    const alias = process.platform === 'win32' ? linkSync : symlinkSync;
+    const grok = join(bin, 'grok' + ext), cursor = join(bin, 'cursor-agent' + ext), agent = join(bin, 'agent' + ext);
     writeFileSync(grok, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
     writeFileSync(cursor, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
-    symlinkSync(cursor, agent);
+    alias(cursor, agent);
     const env = { ...process.env, HOME: home, USERPROFILE: home, PATH: bin, XAGT_ACP_REGISTERED_ENGINES: '' };
     const detect = (enrolled = '') => JSON.parse(execFileSync(process.execPath, [HOST, 'detect'],
       { env: {...env, XAGT_ACP_REGISTERED_ENGINES: enrolled}, encoding:'utf8' })).engines.filter(row => row.productId === 'grok-build-cli');
@@ -269,8 +271,9 @@ test('Grok CLI discovery prefers native unified CLI and deduplicates aliases whi
     assert.deepEqual(rows.map(row => row.id), ['acp-cursor']);
     assert.equal(rows[0].displayName, 'Grok Build CLI');
     rmSync(cursor);
-    symlinkSync(grok, cursor);
+    alias(grok, cursor);
     assert.deepEqual(detect().map(row => row.id), ['acp-grok-cli']);
+    assert.deepEqual(detect('acp-cursor').map(row => row.id), ['acp-grok-cli']);
   } finally { rmSync(home, { recursive:true, force:true }); }
 });
 

@@ -1,9 +1,10 @@
-// Native desktop protocol integration: real Unix HTTP/2, real bridge process,
+// Native desktop protocol integration: real local HTTP/2, real bridge process,
 // fake daemon data. No Cursor executable or store in the test HOME.
 import test, { afterEach } from 'node:test';
 import { fixtureDir, spawnFixture } from './fixture-resources.mjs';
 import assert from 'node:assert/strict';
 import http2 from 'node:http2';
+import { tmpdir } from 'node:os';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,7 +43,8 @@ afterEach(async () => {
 
 async function fixture({ desktop = false, accept = true, settings = {} } = {}) {
   // A short socket path also works on macOS (104-byte sockaddr_un limit).
-  const home = fixtureDir(join('/tmp', 'grok-fixture-'));
+  const windows = process.platform === 'win32';
+  const home = fixtureDir(join(windows ? tmpdir() : '/tmp', 'grok-fixture-'));
   const workspace = join(home, 'workspace'), foreign = join(home, 'host-work');
   const daemonDir = join(home, '.grok', 'agent-host-daemon');
   mkdirSync(daemonDir, { recursive: true }); mkdirSync(workspace); mkdirSync(foreign);
@@ -247,11 +249,20 @@ async function fixture({ desktop = false, accept = true, settings = {} } = {}) {
       default: return reply({ code: 'unimplemented', message: method });
     }
   });
-  await new Promise(resolve => server.listen(join(daemonDir, 'daemon.sock'), resolve));
+  const endpoint = windows ? '\\\\.\\pipe\\grok-fixture-' + randomUUID() : join(daemonDir, 'daemon.sock');
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(endpoint, () => { server.off('error', reject); resolve(); });
+  });
+  const env = { ...process.env, HOME: home, USERPROFILE: home, WORKER_LOCAL_TOKEN: TOKEN };
+  if (windows) {
+    env.GROK_FIXTURE_PIPE = endpoint;
+    env.NODE_OPTIONS = '--import=' + new URL('fixture-grok-pipe.mjs', import.meta.url).href;
+  }
   const probe = createServer(); await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
   const port = probe.address().port; await new Promise(resolve => probe.close(resolve));
   const child = spawnFixture(process.execPath, [HOST, 'serve', '--engine', 'grok', '--state', join(home, 'state'), '--port', String(port),
-    '--project', workspace, '--executable', '/nonexistent/cursor-agent'], { env: { ...process.env, HOME: home, USERPROFILE: home, WORKER_LOCAL_TOKEN: TOKEN }, stdio: ['ignore', 'ignore', 'pipe'] });
+    '--project', workspace, '--executable', '/nonexistent/cursor-agent'], { env, stdio: ['ignore', 'ignore', 'pipe'] });
   let errors = ''; child.stderr.on('data', data => { errors += data; });
   const call = async (path, body) => {
     const response = await fetch(`http://127.0.0.1:${port}/local/v1${path}`, { method: body ? 'POST' : 'GET',

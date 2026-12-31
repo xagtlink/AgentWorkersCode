@@ -2,26 +2,16 @@
 // Unix socket. Keep the schema check at this boundary; never start or replace
 // the owner's daemon, or use the Cursor CLI as a fallback.
 import http2 from 'node:http2';
-import { createConnection } from 'node:net';
-import { lstatSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { available, openSocket } from './endpoint.mjs';
+export { root, available } from './endpoint.mjs';
 
-export const root = () => join(homedir(), '.grok', 'agent-host-daemon');
-const socket = () => join(root(), 'daemon.sock');
 export const validId = id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(id);
-export function available() {
-  try {
-    const stat = lstatSync(socket());
-    return stat.isSocket() && (process.getuid === undefined || stat.uid === process.getuid());
-  } catch { return false; }
-}
 const MAX_FRAME = 32 * 1024 * 1024;
 const path = method => `/agent.v1.AgentHostService/${method}`;
 function connect() {
   if (!available()) throw new Error('Grok Build 桌面 Daemon 未运行');
-  const client = http2.connect('http://localhost', { createConnection: () => createConnection(socket()) });
+  const client = http2.connect('http://localhost', { createConnection: openSocket });
   client.on('error', () => {});
   return client;
 }
