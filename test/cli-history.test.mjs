@@ -138,6 +138,32 @@ test('vendor history supports independent Agent pages, old Devin lookup and read
   assert.equal(earlier.items.length, 6);
   assert.equal((await devin.request('/history/sessions/devin-hidden?engine=devin')).status, 404);
 
+  const queryLong = '内容'.repeat(18000) + 'hidden-tail';
+  const querySource = join(history, 'claude-query.jsonl');
+  const queryMessage = { type: 'user', cwd: fixture, message: { role: 'user', content: [
+    {type:'text',text:queryLong}, {type:'image',source:{type:'base64',media_type:'image/png',data:'aWNvbg=='}},
+  ] } };
+  await writeFile(querySource, JSON.stringify(queryMessage)+'\n');
+  const queryList = () => claude.read('/history?limit=10&linkQuery=1&q=claude-query');
+  const queryRevision = (await queryList()).items[0].revision;
+  assert.match(queryRevision, /^[a-f0-9]{64}$/);
+  const queryPath = '/history/sessions/' + (await queryList()).items[0].id + '?engine=claude&linkQuery=1';
+  const queryPreview = (await claude.read(queryPath)).items[0];
+  assert.ok(queryPreview.truncated && queryPreview.textRef);
+  const queryPart = index => claude.read(queryPath+'&textRef='+queryPreview.textRef+'&textIndex='+index);
+  const queryFirst = (await queryPart(0)).textPart;
+  assert.equal(queryFirst.hasMore,true);
+  const queryLast = (await queryPart(1)).textPart;
+  assert.equal(queryLast.hasMore,false);
+  assert.ok(Buffer.concat([queryFirst,queryLast].map(p=>Buffer.from(p.data,'base64'))).toString().includes('hidden-tail'));
+  const queryMaterials = (await claude.read(queryPath+'&materialOffset=0')).materials;
+  assert.equal(queryMaterials.items[0].kind,'image');
+  assert.equal(queryMaterials.items[0].size,4);
+  assert.ok(!JSON.stringify(queryMaterials).includes('aWNvbg'));
+  await writeFile(querySource, JSON.stringify(queryMessage).replace('hidden-tail','edited-tail')+'\n');
+  assert.notEqual((await queryList()).items[0].revision,queryRevision);
+  assert.equal((await claude.request(queryPath+'&textRef='+queryPreview.textRef+'&textIndex=0')).status,409);
+
   const preflight = await claude.request('/task-preflights', { projectId: 'workspace', engineId: 'claude' });
   assert.equal(preflight.status, 200);
   const options = await preflight.json();

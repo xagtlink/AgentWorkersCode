@@ -40,7 +40,7 @@ SOFTWARE.
  */
 import http from 'node:http';
 import { opendir, lstat, realpath } from 'node:fs/promises';
-import { handoffPage, handoffQuery, logRows } from './adapters/session-handoff.mjs';
+import { handoffPage, handoffQuery, logRows, queryMaterials } from './adapters/session-handoff.mjs';
 import { handoffType, unpack } from './adapters/handoff-zip.mjs';
 import { spawn } from 'node:child_process';
 import { compactClaude } from './adapters/claude-compact.mjs';
@@ -4629,7 +4629,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       if (!query.has('engine') || !/^(?:live|[1-9]\d{0,14})\.[a-f0-9]{64}$/.test(textRef ?? '')
           || !/^(?:0|[1-9]\d?)$/.test(textIndex ?? '') || Number(textIndex) > 42
           || new Set(keys).size !== keys.length || (query.has('display') && !mobileDesktop)
-          || keys.some(k => !['engine', 'projectId', 'hostSession', 'display', 'textRef', 'textIndex'].includes(k))) {
+          || keys.some(k => !['engine', 'projectId', 'hostSession', 'display', 'textRef', 'textIndex', 'linkQuery'].includes(k))) {
         fail('INVALID_REQUEST', 400);
       }
     }
@@ -4687,9 +4687,13 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       const usage = sessionContext(file ?? stored?.transcriptPath, engine, decodeSession);
       return { ...envelope, items: [], contextOnly: true, ...(usage ? { contextUsage: usage } : {}) };
     }
-    const handoff = handoffQuery(query, fail);
+    const listing = query.has('materialOffset');
+    if (listing && (projectId !== null || query.get('linkQuery') !== '1'
+        || !/^[0-9]{1,7}$/.test(query.get('materialOffset'))
+        || [...query.keys()].some(k => !['engine','linkQuery','materialOffset'].includes(k)))) fail('INVALID_REQUEST', 400);
+    const handoff = listing ? { files: true } : handoffQuery(query, fail);
     if (handoff) {
-      const page = await handoffPage(handoff, envelope, async () => {
+      const load = async () => {
         const source = file ?? (engine === 'codex-desktop' ? stored?.transcriptPath : undefined);
         let rows;
         if (source) rows = logRows(decodeSession(source), handoff.files, source.endsWith('.json'));
@@ -4705,7 +4709,14 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
           .map(f => fileExpired(f) ? { ...f, staged: undefined } : f);
         return { rows, tasks, deliveries, uploads: ledger.materialUploads, artifactRoot: ART_DIR,
           generatedDir: GENERATED_HARVEST_ENGINES.has(engine) ? join(homedir(), '.codex', 'generated_images', id) : undefined };
-      }, fail);
+      };
+      if (listing) {
+        const data = await load();
+        const visible = file ? transcriptMessages(file, undefined, false, true)
+          : activeHistory()?.messages ?? await STORES[engine]?.transcript(id, false, true);
+        return { ...envelope, items: [], materials: queryMaterials(data, visible ?? [], Number(query.get('materialOffset'))) };
+      }
+      const page = await handoffPage(handoff, envelope, load, fail);
       return { ...envelope, items: [], handoff: page };
     }
     const readMobile = () => {
@@ -4761,7 +4772,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     // Re-read the same projection under the normal session checks. An ordinal
     // alone is unsafe after a log rewrite or a streaming update.
     const maxTextBytes = 4 * 1024 * 1024;
-    const plainReply = row => row?.role === 'assistant' && (!row.kind || row.kind === 'message' || row.kind === 'live');
+    const plainReply = row => (row?.role === 'assistant' ||
+      (query.get('linkQuery') === '1' && projectId === null && row?.role === 'user')) && (!row.kind || row.kind === 'message' || row.kind === 'live');
     if (textRef !== null) {
       const [ordinal, sha256] = textRef.split('.');
       const row = ordinal === 'live' ? (tail?.kind === 'live' ? { ...tail, role: 'assistant' } : null)
@@ -5105,6 +5117,18 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         const latest = shared && item.source === 'phone' && origins.turns.get(item.id);
         const peerState = latest && latest.ref.store !== ledger.storeId ? latest.state : undefined;
         const pin = query.get('providerBindings')==='1' && shared && managed?.workbenchProvider;
+        // Revision only for file-backed histories. Never reuse a database preview
+        // as proof that its underlying transcript has not changed.
+        if (!shared && query.get('linkQuery') === '1') {
+          let revision;
+          if (file && !item.live) {
+            try {
+              const s = statSync(file, { bigint: true });
+              revision = hashBytes([s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':'));
+            } catch { /* re-read without cache */ }
+          }
+          return { ...item, ...(revision ? {revision} : {}), ...(managed ? {runState:managed.state} : {}) };
+        }
         return { ...item, ...historyModelFacts(engine, item.id, file, true),
           ...(peerState ? { live: ['PREPARING','RUNNING'].includes(peerState) } : {}),
           ...(memberHistory && origins.creators.has(item.id) ? { historyOrigin: origins.creators.get(item.id) } : {}),
@@ -5384,7 +5408,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
   if (method === 'GET' && rest[0] === 'tasks' && rest.length === 1) {
     return { ...identity(), items: Object.values(ledger.tasks).map((t) => ({
       taskId: t.taskId, projectId: t.projectId, engineId: t.engineId,
-      nativeSessionId: t.nativeSessionId ?? null, cwd: t.cwd,
+      nativeSessionId: t.nativeSessionId ?? null, cwd: t.cwd, updatedAt: t.updatedAt ?? t.createdAt,
       displayName: t.instruction.split(/\r?\n/, 1)[0].slice(0, 128),
       engineVersion, state: t.state })) };
   }

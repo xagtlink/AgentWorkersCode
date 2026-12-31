@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fixtureDir } from './fixture-resources.mjs';
 import { archive, unpack } from '../adapters/handoff-zip.mjs';
-import { handoffPage, logRows } from '../adapters/session-handoff.mjs';
+import { handoffPage, logRows, queryMaterials } from '../adapters/session-handoff.mjs';
 
 const envelope = { engine: 'codex', sessionId: 'demo-01' };
 const request = { count: 10, files: true, index: 0 };
@@ -81,4 +81,17 @@ test('unpack rejects unexpected paths, altered content, extra records and trunca
   bytes[bytes.indexOf('message')] ^= 1;
   assert.throws(() => unpack(bytes, root), /INVALID_MATERIAL/);
   assert.deepEqual(readdirSync(root), []);
+});
+
+test('query metadata reuses file evidence without leaking bytes or local paths', () => {
+  const rows = [{ role:'user', text:'look', parts:[{name:'icon.png', mime:'image/png', copy:true, data:'aWNvbg=='}] },
+    {role:'assistant',text:'done',parts:[{name:'out.pdf',generated:true,path:'/missing/private', size:3,sha256:digest('old')}]}];
+  const data = {rows,tasks:[],deliveries:[],uploads:{}};
+  const visible = [{role:'tool',text:'x'},...rows];
+  const {items} = queryMaterials(data, visible, 0);
+  assert.deepEqual(items[0], {messageRef:'v2',kind:'image',name:'icon.png',state:'copy',size:4,sha256:digest('icon')});
+  assert.equal(items[1].state,'unavailable');
+  assert.equal(items[1].kind,'output');
+  assert.doesNotMatch(JSON.stringify(items), /aWNvbg|private/);
+  assert.equal(queryMaterials(data, [...visible, rows[1]], 1).items[0].messageRef,undefined);
 });
