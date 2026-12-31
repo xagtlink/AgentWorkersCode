@@ -39,18 +39,18 @@ export function imageInfo(image) {
   return { sha256: image.digest, bytes: image.bytes.length, ...dimensions(image.bytes) };
 }
 
-async function shrink(input, output, format) {
+async function shrink(input, output, format, limit, quality) {
   const opts = { timeout: 8000, maxBuffer: 16384, windowsHide: true };
   if (process.platform === 'darwin') {
-    await execute('/usr/bin/sips', ['-Z', String(edge), '-s', 'format', 'jpeg',
-      '-s', 'formatOptions', '80', input, '--out', output], opts);
+    await execute('/usr/bin/sips', ['-Z', String(limit), '-s', 'format', 'jpeg',
+      '-s', 'formatOptions', String(quality), input, '--out', output], opts);
   } else if (process.platform === 'win32') {
     // File names are passed as data, never interpolated into the program.
     const script = [
       "$ErrorActionPreference='Stop'", 'Add-Type -AssemblyName System.Drawing',
       '$im=[System.Drawing.Image]::FromFile($env:PREVIEW_IN)',
       'if ($im.PropertyIdList -contains 274) { $o=$im.GetPropertyItem(274).Value[0]; if ($o -ge 2 -and $o -le 8) { $im.RotateFlip(@(0,0,4,2,6,5,1,7,3)[$o]) } }',
-      '$r=440.0/[Math]::Max($im.Width,$im.Height)',
+      '$r=[Math]::Min(1.0,([double]$env:PREVIEW_EDGE/[Math]::Max($im.Width,$im.Height)))',
       '$w=[Math]::Max(1,[int]($im.Width*$r))', '$h=[Math]::Max(1,[int]($im.Height*$r))',
       '$out=[System.Drawing.Bitmap]::new($im,$w,$h)',
       '$out.Save($env:PREVIEW_OUT,[System.Drawing.Imaging.ImageFormat]::Jpeg)',
@@ -58,11 +58,11 @@ async function shrink(input, output, format) {
     ].join('; ');
     await execute(join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
       ['-NoProfile', '-NonInteractive', '-Command', script],
-      { ...opts, env: { ...process.env, PREVIEW_IN: input, PREVIEW_OUT: output } });
+      { ...opts, env: { ...process.env, PREVIEW_IN: input, PREVIEW_OUT: output, PREVIEW_EDGE: String(limit) } });
   } else {
     await execute('/usr/bin/convert', ['-limit','memory','192MiB','-limit','disk','0',
-      format + ':' + input + '[0]', '-auto-orient', '-thumbnail', '440x440>', '-strip',
-      '-quality', '80', 'jpeg:' + output], opts);
+      format + ':' + input + '[0]', '-auto-orient', '-thumbnail', `${limit}x${limit}>`, '-strip',
+      '-quality', String(quality), 'jpeg:' + output], opts);
   }
 }
 
@@ -116,8 +116,15 @@ async function generate(root, image) {
     const format = image.mediaType === 'image/png' ? 'png' : 'jpeg';
     const input = join(dir, 'source.' + format), output = join(dir, 'preview.jpg');
     await writeFile(input, image.bytes, { mode: 0o600 });
-    await shrink(input, output, format);
-    if ((await stat(output)).size > 96 * 1024) return null;
+    const size = dimensions(image.bytes);
+    const longest = Math.max(size.width, size.height);
+    // Dense or noisy images can exceed a single response even at 440px.
+    // Bound the retry, resize from the original and never enlarge it.
+    await shrink(input, output, format, Math.min(edge, longest), 80);
+    if ((await stat(output)).size > 96 * 1024) {
+      await shrink(input, output, format, Math.min(288, longest), 65);
+      if ((await stat(output)).size > 96 * 1024) return null;
+    }
     const bytes = await readFile(output);
     const preview = validated(bytes, hash(bytes));
     if (!preview) return null;
