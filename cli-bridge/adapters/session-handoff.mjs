@@ -278,3 +278,37 @@ export async function handoffPage(request, envelope, load, fail) {
   return { ...(index === 0 ? { preview, missing } : {}), sizeBytes: bytes.length, sha256, index,
     dataBase64: bytes.subarray(index * chunkSize, (index + 1) * chunkSize).toString('base64') };
 }
+
+// Use the same evidence as export. Never infer an attachment from a path in prose.
+// An ordinary transcript can fold tools or drop image-only messages. Only attach
+// a message ordinal when the corresponding visible message is unambiguous.
+export function queryMaterials(context, visible, offset) {
+  const { rows } = context;
+  matchGenerated(rows, context.generatedDir);
+  bindFiles(rows, context);
+  const indices = new Map();
+  const identity = m => [m.role, String(m.text ?? '').trim()].join(':');
+  visible.forEach((row, i) => {
+    const key = identity(row);
+    indices.set(key, indices.has(key) ? null : 'v' + (i + 1));
+  });
+  const items = [];
+  let index = 0;
+  for (const row of rows) {
+    for (const part of row.parts ?? []) {
+      if (index++ < offset) continue;
+      if (items.length === 50) return { items, next: offset + items.length };
+      const messageRef = indices.get(identity(row));
+      const name = cleanName(basename(String(part.name || 'file'))).slice(0, 256);
+      const kind = part.generated || row.role === 'assistant' ? 'output'
+        : String(part.mime).startsWith('image/') ? 'image' : 'attachment';
+      let bytes;
+      try { bytes = bytesOf(part); } catch { /* outside the export size limit */ }
+      items.push({ name, kind, ...(messageRef ? {messageRef} : {}),
+        state: bytes ? part.copy || part.snapshot || part.generated ? 'copy' : 'original' : 'unavailable',
+        ...(bytes ? {size: bytes.length, sha256: hash(bytes)}
+          : {size: part.size, sha256: part.sha256}) });
+    }
+  }
+  return { items };
+}
