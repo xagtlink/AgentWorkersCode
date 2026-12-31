@@ -11,7 +11,7 @@
 import { hookIntent, sessionHookCommand, settingsHaveOwnHook } from '../hook-command.mjs';
 import { desktopApproval } from './approval.mjs';
 import { homedir } from 'node:os';
-import { existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
+import { closeSync, openSync, readSync, existsSync, readdirSync, readFileSync, lstatSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -94,11 +94,37 @@ const firstUserText = (data) => {
   return '';
 };
 
-const sessions = ({ id, limit, before, mine } = {}) => {
+// The desktop registration can lag a CLI continuation. Use complete, dated
+// conversation rows, never a copy/restore mtime. Keep only timestamps in memory.
+const activity = new Map();
+function latestMessage(file, stat) {
+  const stamp = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
+  const cached = activity.get(file);
+  if (cached?.stamp === stamp) return cached.at;
+  let at = 0;
+  const fd = openSync(file, 'r');
+  try {
+    const buffer = Buffer.alloc(Math.min(stat.size, 131072));
+    const length = readSync(fd, buffer, 0, buffer.length, stat.size - buffer.length);
+    for (const line of buffer.toString('utf8', 0, length).split(/\r?\n/)) {
+      let row;
+      try { row = JSON.parse(line); } catch { continue; }
+      if (!row || row.isSidechain || !['assistant', 'user'].includes(row.type)) continue;
+      const time = Date.parse(row.timestamp);
+      if (Number.isFinite(time) && time <= Date.now() + 300000) at = Math.max(at, time);
+    }
+  } finally { closeSync(fd); }
+  if (activity.size >= 4096) activity.delete(activity.keys().next().value);
+  activity.set(file, {stamp, at});
+  return at;
+}
+
+const sessions = ({ id, limit, before, mine, acceptCwd } = {}) => {
+  const archived = new Set();
   const rows = new Map(); // cliSessionId -> record
   for (const { meta: m } of desktopRegistrations()) {
     const sid = m.cliSessionId;
-    if (m.isArchived === true) continue;
+    if (m.isArchived === true) { archived.add(sid); continue; }
     if (id !== undefined && sid !== id) continue;
     const at = Number(m.lastActivityAt ?? m.createdAt ?? 0);
     if (!rows.has(sid) || (rows.get(sid).rawAt ?? 0) < at) {
@@ -117,10 +143,20 @@ const sessions = ({ id, limit, before, mine } = {}) => {
   for (const file of transcripts()) {
     const sid = basename(file, '.jsonl');
     if (id !== undefined && sid !== id) continue;
-    if (rows.has(sid)) { rows.get(sid).transcriptPath = file; continue; }
+    if (archived.has(sid) && !rows.has(sid)) continue;
     try {
       const stat = lstatSync(file);
       if (!stat.isFile()) continue;
+      if (rows.has(sid)) {
+        const current = rows.get(sid);
+        current.transcriptPath = file;
+        const at = latestMessage(file, stat);
+        if (at > current.rawAt) {
+          current.rawAt = at;
+          current.at = new Date(at).toISOString();
+        }
+        continue;
+      }
       const data = readFileSync(file, 'utf8');
       // Ours write entrypoint:"cli" — `mine` carries the ledger ids.
       if (!isDesktop(data) && !mine?.has(sid)) continue;
@@ -135,6 +171,7 @@ const sessions = ({ id, limit, before, mine } = {}) => {
     } catch { /* Unreadable transcript. */ }
   }
   let out = [...rows.values()];
+  if (acceptCwd) out = out.filter(r => acceptCwd(r.cwd));
   if (before) out = out.filter(r =>
     r.rawAt < before.at || (r.rawAt === before.at && r.id > before.id));
   out.sort((a, b) => b.rawAt - a.rawAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
