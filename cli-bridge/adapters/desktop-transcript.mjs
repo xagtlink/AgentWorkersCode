@@ -1,3 +1,4 @@
+import { imageInfo } from './image-preview.mjs';
 import { createHash } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
@@ -188,7 +189,7 @@ function* desktopEvents(cwd, requestedImage) {
       const text = parts.join('\n');
       const clean = text.trim();
       if (clean.startsWith('<') || (p.role === 'user' && clean.startsWith('# AGENTS.md'))) continue;
-      const userImages = [];
+      const userImages = [], imageVersions = {};
       if (p.role === 'user') {
         for (const [index, part] of content.entries()) {
           if (userImages.length >= 8) break;
@@ -197,12 +198,13 @@ function* desktopEvents(cwd, requestedImage) {
           const ref = createHash('sha256').update(JSON.stringify(['user-input', rows.length, index, data.digest])).digest('hex');
           rememberImage(ref, data);
           userImages.push(ref);
+          imageVersions[ref] = imageInfo(data);
         }
       }
       if (clean || userImages.length) {
         if (turn && p.role === 'user' && typeof row.timestamp === 'string') turnStartedAt = row.timestamp;
         rows.push({ role: p.role, text,
-          ...(userImages.length ? { userImages } : {}),
+          ...(userImages.length ? { userImages, imageVersions } : {}),
           ...(p.role === 'assistant' && turnStartedAt ? { turnStartedAt } : {}),
           ...(typeof row.timestamp === 'string' ? { occurredAt: row.timestamp } : {}),
           ...(p.phase === 'final_answer' ? { final: true } : {}) });
@@ -224,6 +226,7 @@ function* desktopEvents(cwd, requestedImage) {
         if (!data) continue;
         const { ref, imageRow } = pending[index];
         imageRow.imageRef = ref;
+        imageRow.imageVersions = { [ref]: imageInfo(data) };
         rememberImage(ref, data);
       }
     } else if (row.type === 'event_msg') {
@@ -339,8 +342,7 @@ export function desktopReview(value, id) {
   return { turnId: id, ...reviewSummary(review), changes: review.files };
 }
 
-export function desktopImage(value, ref, index) {
-  const image = value.images.get(ref);
+export function desktopImage(value, ref, index, image = value.images.get(ref)) {
   const start = index * imageChunkBytes;
   if (!image || start >= image.bytes.length) return null;
   const slice = image.bytes.subarray(start, start + imageChunkBytes);
