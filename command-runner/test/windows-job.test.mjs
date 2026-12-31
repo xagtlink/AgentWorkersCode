@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -12,7 +13,7 @@ async function fixture(t) {
   const runner = new CommandRunner({ state: join(workspace, 'state'), token: randomUUID() });
   t.after(async () => {
     await runner.close();
-    rmSync(workspace, { recursive: true, force: true, maxRetries: 3 });
+    await rm(workspace, { recursive: true, force: true, maxRetries: 6, retryDelay: 75 });
   });
   runner.register({ contextId: 'job', workspace, binding: { generation: 'test' } });
   const run = async (script, expected = 'UNKNOWN') => {
