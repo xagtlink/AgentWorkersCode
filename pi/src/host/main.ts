@@ -56,4 +56,8 @@ if (mode === 'init') {
   let closing = false; const close = () => { if (closing) return; closing = true; void host.close().then(() => process.exit(0)); };
   process.on('SIGINT', close); process.on('SIGTERM', close);
   const timer = setInterval(() => { host.sweepAuxDeadlines(); host.sweepCollabDeadlines(); void host.sweepTaskDeadlines().catch(() => { /* retry from durable facts next tick */ }); }, 1000); timer.unref();
+  const idleTimer = setInterval(() => {
+    void host.sweepIdleSessions().catch(() => { /* recheck eligible sessions next tick */ });
+  }, 5000);
+  idleTimer.unref();
 } else { await host.close(); throw new Error('MODE_UNSUPPORTED'); }

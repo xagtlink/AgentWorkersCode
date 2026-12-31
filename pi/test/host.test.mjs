@@ -450,3 +450,94 @@ test('owner task pages keep stable order through updates and new tasks', async (
   assert.deepEqual(s.host.store.taskDirectory(first.nextCursor,2).items.map(x=>x.taskId),['directory-1','directory-0']);
  }finally{await s.host.close();}
 });
+
+test('ten idle minutes release only the child, then reopen the original session exactly once', async () => {
+  const s = await setup();
+  const saved = process.env.MODEL_API_KEY;
+  process.env.MODEL_API_KEY = 'fixture-only';
+  try {
+    const { taskId } = await create(s.call, 'first', { deadlineMs: 60000 });
+    const row = () => s.host.store.task(taskId);
+    const ready = await wait(() => row().nativeIdle && row());
+    const due = Date.parse(ready.completedAt) + 600000;
+    await s.host.sweepIdleSessions(due - 1);
+    assert.equal(row().quiescent, false);
+    await s.call('/tasks/' + taskId); // A read must not extend retention.
+    await Promise.all([s.host.sweepIdleSessions(due), s.host.sweepIdleSessions(due)]);
+    const parked = row();
+    assert.equal(parked.state, 'SUCCEEDED');
+    assert.equal(parked.endedAt, ready.endedAt);
+    assert.equal(parked.quiescent, true);
+    assert.equal(parked.stopProof.pid, ready.pid);
+    assert.equal(parked.completedSessionSeal.nativeSessionId, ready.nativeSessionId);
+    assert.equal(s.host.detail(parked).capabilities.followUp, true);
+    assert.equal(s.host.store.events(taskId, '0', 100).items.filter(e => e.kind === 'IDLE_SESSION_PARKED').length, 1);
+    const follow = { ...guard(ready), requestKey: 'wake', kind: 'NATIVE_FOLLOW_UP', content: 'second' };
+    const send = () => s.call('/tasks/' + taskId + '/messages', follow);
+    assert.equal((await send()).body.reopenedCompletedSession, true);
+    const next = await wait(() => row().nativeIdle && row().currentCommandId === 'wake' && row());
+    assert.equal(next.nativeSessionId, ready.nativeSessionId);
+    assert.notEqual(next.generation, ready.generation);
+    assert.equal((await send()).body.requestKey, 'wake');
+    assert.equal(readFileSync(next.nativeSessionFile, 'utf8').split('\n').filter(x => x === 'wake').length, 1);
+    await s.host.sweepIdleSessions(due);
+    assert.equal(row().quiescent, false, 'new completion starts its own idle window');
+  } finally {
+    await s.host.close();
+    if (saved === undefined) delete process.env.MODEL_API_KEY; else process.env.MODEL_API_KEY = saved;
+  }
+});
+
+test('idle sweep never interrupts questions, active terminals or a new turn', async () => {
+  const s = await setup();
+  try {
+    const q = await create(s.call, 'question');
+    const question = () => s.host.store.task(q.taskId).inputRequests.q1;
+    await wait(() => question()?.state === 'PENDING');
+    const { taskId } = await create(s.call);
+    const row = () => s.host.store.task(taskId);
+    const ready = await wait(() => row().nativeIdle && row());
+    const terminal = s.host.createTerminal(taskId, { argv: [process.execPath, '-e', 'process.stdin.resume()'] });
+    const due = Date.parse(ready.completedAt) + 600000;
+    await s.host.sweepIdleSessions(due);
+    assert.equal(question().state, 'PENDING');
+    assert.equal(row().terminals[terminal.terminalId].state, 'RUNNING');
+    assert.equal(row().quiescent, false);
+    const follow = { ...guard(ready), requestKey: 'still-here', kind: 'NATIVE_FOLLOW_UP', content: 'waiting' };
+    assert.equal((await s.call('/tasks/' + taskId + '/messages', follow)).status, 202);
+    await wait(() => row().state === 'RUNNING');
+    await s.host.sweepIdleSessions(due + 5000);
+    assert.equal(row().state, 'RUNNING');
+    assert.equal(row().generation, ready.generation);
+  } finally { await s.host.close(); }
+});
+
+test('follow-up arriving during idle teardown waits for exit proof and is dispatched once', async () => {
+  const s = await setup();
+  const saved = process.env.MODEL_API_KEY;
+  process.env.MODEL_API_KEY = 'fixture-only';
+  const gate = Promise.withResolvers();
+  try {
+    const { taskId } = await create(s.call);
+    const row = () => s.host.store.task(taskId);
+    const ready = await wait(() => row().nativeIdle && row());
+    const terminate = s.host.terminate.bind(s.host);
+    s.host.terminate = async live => { await gate.promise; return terminate(live); };
+    const sweep = s.host.sweepIdleSessions(Date.parse(ready.completedAt) + 600000);
+    const follow = { ...guard(ready), requestKey: 'race-wake', kind: 'NATIVE_FOLLOW_UP', content: 'second' };
+    const pending = s.call('/tasks/' + taskId + '/messages', follow);
+    await wait(() => s.host.mutationsInFlight > 0);
+    assert.equal(row().currentCommandId, ready.currentCommandId);
+    gate.resolve();
+    await sweep;
+    const result = await pending;
+    assert.equal(result.status, 202);
+    assert.equal(result.body.reopenedCompletedSession, true);
+    await wait(() => row().nativeIdle && row().currentCommandId === 'race-wake');
+    assert.equal(row().nativeSessionId, ready.nativeSessionId);
+  } finally {
+    gate.resolve();
+    await s.host.close();
+    if (saved === undefined) delete process.env.MODEL_API_KEY; else process.env.MODEL_API_KEY = saved;
+  }
+});
