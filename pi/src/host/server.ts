@@ -29,7 +29,8 @@ import { TaskSurfaces } from './task-surfaces.js';
 export const PI_VERSION = '1.4.0';
 export { ENGINE_ID };
 const configuredModel = () => (process.env.MODEL_NAME ?? process.env.MODEL_DEFAULT_MODEL)?.trim();
-type Live = { freshCheckout?: boolean; preview?: { commandId: string; text: string; seq: number; truncated: boolean }; child: ChildProcess; stopping: boolean; ready: boolean; pending: Map<string, string>; stopped?: boolean; job?: WindowsJob; mac?: MacOwnership; pauseWaiters: Map<string, (reply: any) => void>; resumeWaiters: Map<string, (reply: any) => void>; runners?: Map<string, Promise<CommandRunner>>; runnerAdmissionClosed?: boolean; runnerProof?: Row };
+const COMPLETED_SESSION_IDLE_MS = 10 * 60_000;
+type Live = { idleDue?: number; freshCheckout?: boolean; preview?: { commandId: string; text: string; seq: number; truncated: boolean }; child: ChildProcess; stopping: boolean; ready: boolean; pending: Map<string, string>; stopped?: boolean; job?: WindowsJob; mac?: MacOwnership; pauseWaiters: Map<string, (reply: any) => void>; resumeWaiters: Map<string, (reply: any) => void>; runners?: Map<string, Promise<CommandRunner>>; runnerAdmissionClosed?: boolean; runnerProof?: Row };
 const quiescenceMethod = process.platform === 'win32' ? 'WINDOWS_JOB_ACTIVE_ZERO' : process.platform === 'darwin' ? MAC_QUIESCENCE_METHOD : 'OWNED_PROCESS_GROUP';
 /** A host-owned pipe session bound to a task workspace. Never a PTY: no ConPTY exists
  *  here, so `pty` is always false and resize stays unsupported. Output is a bounded
@@ -80,6 +81,7 @@ export class PiHost {
   // persisted process-ownership evidence have separate lifetimes.
   private ccSwitch: ReturnType<typeof ccSwitchModels>;
   private readonly activeTasks = new Set<string>();
+  private readonly parking = new Map<string, Promise<void>>();
   private readonly transitionsInFlight = new Set<string>();
   private updateReservation?: { operationId: string; expiresAt: number };
   private mutationsInFlight = 0;
@@ -91,6 +93,50 @@ export class PiHost {
   private get quiescenceMethod() { return this.executionProfile === RUNNER_PROFILE ? 'MODEL_NO_FORK_AND_REGISTERED_PROCESS_GROUP_ZERO' : quiescenceMethod; }
   get executionTools() { return this.executionProfile === RUNNER_PROFILE ? ['read', 'write', 'edit', 'ask_user', 'bash', 'run_command', 'run_build', 'run_tests'] : this.executionProfile === IN_PROCESS_PROFILE ? ['read', 'write', 'edit', 'ask_user'] : ['read', 'write', 'edit', 'bash', 'ask_user']; }
   readonly server = createServer((req, res) => { void this.http(req, res); });
+  // Execution deadlines belong to admitted turns. An idle child has already
+  // released its slot, so track only live sessions, never scan task history.
+  async sweepIdleSessions(at = Date.now()) {
+    for (const [taskId, live] of this.live) {
+      if (this.closed || this.currentUpdateReservation() || this.mutationsInFlight) return;
+      if (live.idleDue === undefined || at < live.idleDue || live.stopping || !live.child.connected ||
+          this.activeTasks.has(taskId) || this.transitionsInFlight.has(taskId) || this.settlingReviews.has(live) ||
+          live.pending.size || live.pauseWaiters.size || live.resumeWaiters.size) continue;
+      const task = this.store.task(taskId);
+      if (task.state !== 'SUCCEEDED' || !task.nativeIdle || task.intakeClosed || task.quiescent ||
+          task.sealedFor || task.sealRequested || task.macToolBinding || !task.nativeSessionId ||
+          task.heldTurns?.length || this.queuedTurns(taskId).length || !this.sessionFile(task)) continue;
+      if (Object.values(task.inputRequests).some((q: any) => ['PENDING', 'DISPATCH_STARTED'].includes(q.state)) ||
+          Object.values(task.auxSessions ?? {}).some((a: any) => a.state === 'RUNNING') ||
+          Object.values(task.collaborations ?? {}).some((c: any) => c.state === 'RUNNING') ||
+          [...this.terminals.values()].some(t => t.taskId === taskId && !t.closed && !t.exited) ||
+          this.surfaces.list(taskId, '').length) continue;
+      // A native macOS shell fork invalidates the no-fork proof needed for reopen.
+      if (Object.values(task.effects ?? {}).some((e: any) => e.status !== 'SETTLED' ||
+          (process.platform === 'darwin' && this.executionProfile === 'native' && e.toolName === 'bash')) ||
+          Object.values(task.runnerCommands ?? {}).some((r: any) =>
+            !['SUCCEEDED', 'FAILED', 'CANCELLED', 'TIMED_OUT', 'REJECTED'].includes(r.status))) continue;
+      live.stopping = true;
+      const parked = this.parkCompleted(taskId, live);
+      this.parking.set(taskId, parked);
+      try { await parked; } finally { this.parking.delete(taskId); }
+    }
+  }
+  private async parkCompleted(taskId: string, live: Live) {
+    // Do not issue a user STOP: it would cancel sibling work and queued input.
+    const stopped = await this.terminate(live).catch(() => false);
+    if (this.live.get(taskId) !== live) return;
+    this.update(taskId, task => {
+      if (live.mac?.proof) task.processOwnership = live.mac.proof;
+      if (stopped) {
+        task.intakeClosed = true;
+        task.quiescent = true;
+        task.stopProof = { ownerBootId: this.bootId, pid: live.child.pid, method: this.quiescenceMethod, observedAt: now(), ...(live.runnerProof ?? {}) };
+        this.sealCompleted(task);
+      }
+      this.store.event(task, stopped && this.canReopen(task) ? 'IDLE_SESSION_PARKED' : 'IDLE_SESSION_UNCONFIRMED');
+    });
+    if (stopped) this.live.delete(taskId);
+  }
   async sweepTaskDeadlines(at = Date.now()) {
     for (const taskId of [...this.activeTasks]) {
       if (this.closed || !this.activeTasks.has(taskId)) continue;
@@ -442,6 +488,8 @@ export class PiHost {
     // first-write-wins across the task's whole history.
     if (TASK_TERMINAL_STATES.includes(state)) { task.endedAt ??= now(); if (state === 'SUCCEEDED') task.completedAt ??= task.endedAt; }
     else { delete task.endedAt; delete task.completedAt; }
+    const live = this.live.get(task.taskId);
+    if (live) live.idleDue = state === 'SUCCEEDED' ? Date.parse(task.completedAt) + COMPLETED_SESSION_IDLE_MS : undefined;
   }
   private replay(body: Row) { const previous = this.store.operation(id(body.requestKey)); if (previous && previous.bodyDigest !== digest(body)) throw new Error('IDEMPOTENCY_CONFLICT'); return previous; }
   create(body: Row) {
@@ -1235,6 +1283,15 @@ export class PiHost {
   private canReopen(task: Row) {
     return (this.executionProfile !== RUNNER_PROFILE || task.completedSessionSeal?.runnerCommandsDigest === digest(task.runnerCommands ?? {})) && (task.executionProfile ?? 'native') === this.executionProfile && task.state === 'SUCCEEDED' && task.quiescent === true && task.nativeIdle === true && task.engineVersion === PI_VERSION && [this.quiescenceMethod].includes(task.completedSessionSeal?.quiescenceMethod) && (task.executionMode ?? 'WORKSPACE_TASK') === (task.completedSessionSeal?.executionMode ?? 'WORKSPACE_TASK') && task.completedSessionSeal?.nativeSessionId === task.nativeSessionId && !Object.values(task.inputRequests).some((q: any) => ['PENDING', 'DISPATCH_STARTED'].includes(q.state));
   }
+  private sessionFile(task: Row) {
+    try {
+      const file = realpathSync(task.nativeSessionFile);
+      if (file.startsWith(realpathSync(task.sessionDir) + (process.platform === 'win32' ? '\\' : '/')) && statSync(file).isFile()) {
+        accessSync(file, constants.R_OK);
+        return file;
+      }
+    } catch { /* No restorable session. */ }
+  }
   private sealCompleted(task: Row) {
     if (task.completedSessionSeal) return;
     if (Object.values(task.runnerCommands ?? {}).some((r: any) => r.status === 'UNKNOWN')) return;
@@ -1242,7 +1299,7 @@ export class PiHost {
     // Unknown effects block later "completed" claims; they do not block a new segment's own ledger.
     if (Object.values(task.effects ?? {}).some((e: any) => e.status === 'UNKNOWN')) return;
     try {
-      const file = realpathSync(task.nativeSessionFile); if (!file.startsWith(realpathSync(task.sessionDir) + (process.platform === 'win32' ? '\\' : '/'))) return;
+      const file = this.sessionFile(task); if (!file) return;
       task.completedSessionSeal = { executionMode:task.executionMode ?? 'WORKSPACE_TASK', nativeSessionId: task.nativeSessionId, sessionSha256: hash(readFileSync(file)), engineVersion: PI_VERSION, modelBindingDigest: digest(task.modelBinding), sealedAt: now(), segmentId: task.segmentId, ...(this.executionProfile === RUNNER_PROFILE ? { runnerCommandsDigest: digest(task.runnerCommands ?? {}) } : {}), quiescenceMethod: task.stopProof.method };
     } catch { task.completedSessionSeal = null; }
   }
@@ -3208,6 +3265,7 @@ export class PiHost {
   async close() {
     if (this.closed) return;
     this.closed = true;
+    await Promise.allSettled(this.parking.values());
     await this.surfaces.close();
     for (const socket of this.sseConnections) socket.destroy();
     await new Promise<void>(done => this.server.close(() => done()));
@@ -3258,7 +3316,7 @@ export class PiHost {
       this.updateReservation = undefined;
       return { ...response, state: 'released' };
     }
-    const occupied = this.mutationsInFlight > 0 || this.activeTasks.size > 0 ||
+    const occupied = this.mutationsInFlight > 0 || this.parking.size > 0 || this.activeTasks.size > 0 ||
       this.transitionsInFlight.size > 0 || this.auxLive.size > 0 || this.collabLive.size > 0 ||
       this.terminals.size > 0 || this.store.tasks().some(task => desktopChange ?
         (!TASK_TERMINAL_STATES.includes(task.state) || this.queuedTurns(task.taskId).length>0 ||
@@ -3362,6 +3420,10 @@ export class PiHost {
       }
       if (path[0] === 'task-requests' && path.length === 2 && method === 'GET') { result = this.store.operation(path[1]); if (!result || result.kind) throw new Error('REQUEST_NOT_FOUND'); }
       if (path[0] === 'tasks' && path.length >= 2) {
+        // A message racing the exit must see the sealed session, not the
+        // transient disconnected child. Re-read and validate after waiting.
+        const parking = this.parking.get(path[1]);
+        if (parking && method !== 'GET') await parking;
         const task = this.store.task(path[1]);
         if(path.length===3 && ['surfaces','surface-windows','surface-frames'].includes(path[2])){
           if(!this.supportsSurfaces(task))throw Error('SURFACE_UNAVAILABLE');
