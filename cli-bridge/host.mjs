@@ -373,7 +373,7 @@ const wellKnownCliPaths = (name) => {
  * POSIX shims and real executables run directly; npm ".cmd" shims on Windows
  * are unwrapped to `node <entry.js>` so spawn keeps a clean argv and never
  * needs a shell — instruction text cannot break out through cmd quoting. */
-const resolveBin = (name) => {
+const resolveBin = (name, allowFallback = true) => {
   try { execFileSync(name, ['--version'], { stdio: 'ignore' }); return { cmd: name, pre: [] }; } catch {}
   for (const p of wellKnownCliPaths(name)) {
     try { execFileSync(p, ['--version'], { stdio: 'ignore' }); return { cmd: p, pre: [] }; } catch {}
@@ -402,7 +402,7 @@ const resolveBin = (name) => {
       } catch {}
     }
   }
-  return { cmd: name, pre: [] };
+  return allowFallback ? { cmd: name, pre: [] } : null;
 };
 
 // Turn-end error translation — the CLI's raw error text stays in task.output,
@@ -1563,12 +1563,30 @@ if (cmd === 'detect') {
     if (det.productId) row.productId = det.productId;
     if (det.providerFingerprint) { try { row.providerFingerprint = det.providerFingerprint(); } catch { continue; } }
     if (det.autoDiscovered) row.autoDiscovered = true;
-    if (bin) {
-      const exe = resolveBin(bin);
+    // On Linux, neither the bundled Node runtime nor a shared CLI proves
+    // the desktop adapter is installed. A validated provider is independent
+    // evidence, even if its launcher also uses Node.
+    const linux = process.platform === 'linux';
+    const claim = linux && FILE_CLAIMS.find(c => c.owner === id);
+    if (bin && (!linux || (bin !== process.execPath && !claim) || det.providerCommand)) {
+      const exe = resolveBin(bin, !linux);
       if (exe) { row.bin = exe; if (!exe.pre?.length) row.binPath = exe.cmd; }
     }
     if (Array.isArray(det.configDirs)) {
       const found = det.configDirs.filter(p => { try { return existsSync(p); } catch { return false; } });
+      // CLI and desktop transcripts share a directory. Keep real desktop
+      // history available on headless machines without listing CLI-only data.
+      if (claim && SESSION_ROOTS[claim.engine]) {
+        const root = SESSION_ROOTS[claim.engine]();
+        if (found.includes(root)) {
+          let desktop = false;
+          for (const file of historyFiles(claim.engine, root)) {
+            if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) continue;
+            if (claim.test(await sessionHead(file))) { desktop = true; break; }
+          }
+          if (!desktop) found.splice(found.indexOf(root), 1);
+        }
+      }
       if (found.length) row.dataDirs = found;
     }
     if (Array.isArray(det.installDirs)) {
@@ -1825,10 +1843,14 @@ scopeCatalog(ledger.filesKey);
 const FILES_KEY_FILE = join(STATE_DIR, 'files.key');
 try { writeFileSync(FILES_KEY_FILE, ledger.filesKey); } catch {}
 
+// A fresh process or a committed mutation invalidates previous inbox reads.
+// Only managed bridges can serve the same identity while parked.
+let inboxRevision = randomUUID();
 const save = () => {
   const tmp = LEDGER + '.tmp';
   writeFileSync(tmp, JSON.stringify(ledger), { mode: 0o600 });
   renameSync(tmp, LEDGER);
+  if (managed) inboxRevision = randomUUID();
 };
 
 // Empty phone drafts have no process to recover. Use the same narrow
@@ -4083,6 +4105,7 @@ const identity = () => ({
   questionWorkspaceVersion: 1, multiWorkspaceVersion:1,
   schemaVersion: 'worker-host/1', storeId: ledger.storeId, storeGuard: 'HEADER_V1',
   bootId: BOOT_ID, currentAvailability: 'AVAILABLE',
+  ...(managed ? { inboxRevision } : {}),
   engine: { id: ENGINE, version: engineVersion },
   skipPermissions: SKIP === 'on',
   ...(adapterProblems.length ? { adapterProblems } : {}),
@@ -5668,7 +5691,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     if (method === 'GET' && rest.length === 2) {
       const model = t.nativeSessionId
         ? historyModelFacts(t.engineId, t.nativeSessionId, await modelSessionFile(t.engineId, t.nativeSessionId)) : {};
-      return { ...facts(t), ...model };
+      return { ...facts(t), ...model, ...(managed ? { inboxRevision } : {}) };
     }
     if (method === 'GET' && rest.length === 3) {
       if (sub === 'output') {

@@ -470,6 +470,89 @@ test('Claude Desktop metadata claims a CLI-marked transcript even with the same 
   } finally { cli.kill(); desktop.kill(); }
 });
 
+test('Linux discovery requires an installed tool or adapter-specific data', {
+  skip: process.platform !== 'linux',
+}, async () => {
+  const { execFileSync } = await import('node:child_process');
+  const detect = home => JSON.parse(execFileSync(process.execPath, [HOST, 'detect'], {
+    encoding: 'utf8', env: { HOME: home, PATH: home },
+  })).engines.filter(r => !r.unsupported && (r.binPath || r.dataDirs || r.installDirs)).map(r => r.id);
+  const home = fixtureDir(join(tmpdir(), 'cb-bare-'));
+  assert.deepEqual(detect(home), []);
+  for (const cli of ['claude', 'codex']) {
+    writeFileSync(join(home, cli), '#!/bin/sh\nexit 0\n', {mode: 0o755});
+  }
+  const project = join(home, '.claude', 'projects', '-w');
+  mkdirSync(project, {recursive: true});
+  writeFileSync(join(project, 'cli.jsonl'), '{"entrypoint":"cli"}');
+  const sessions = join(home, '.codex', 'sessions');
+  mkdirSync(sessions, {recursive: true});
+  writeFileSync(join(sessions, 'rollout-cli.jsonl'), '{"originator":"codex_exec"}');
+  assert.deepEqual(detect(home), []);
+  writeFileSync(join(home, 'opencode'), '#!/bin/sh\nexit 0\n', {mode: 0o755});
+  assert.deepEqual(detect(home), ['opencode']);
+  assert.deepEqual(detect(fakeHome()).sort(), ['claude-desktop', 'codex-desktop']);
+});
+
+test('completed turns validate while parked and a follow-up invalidates the old revision', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const {realpathSync} = await import('node:fs');
+  const {createWorkerPool} = await import('../adapters/worker-pool.mjs');
+  const dir = () => realpathSync(fixtureDir(join(tmpdir(), 'cb-inbox-')));
+  const state = dir(), project = dir(), home = dir();
+  const conf = join(state, 'fixture.json');
+  writeFileSync(conf, '{}');
+  const pool = await createWorkerPool({idleMs: 0, onChild: trackFixtureChild});
+  t.after(() => pool.close());
+  const slot = await pool.add({
+    engine: 'claude', project, state, cwd: state, script: HOST,
+    args: ['serve', '--engine', 'claude', '--state', state, '--project', project,
+      '--executable', join(ROOT, 'fixture-cli.js')],
+    env: {HOME: home, PATH: dirname(process.execPath) + ':' + process.env.PATH,
+      FIXTURE_CONF: conf, WORKER_LOCAL_TOKEN: TOKEN},
+  });
+  const call = async (path, body) => {
+    const r = await fetch(pool.url + '/local/v1/' + path, {
+      method: body ? 'POST' : 'GET', body: body && JSON.stringify(body),
+      headers: {authorization: 'Bearer ' + TOKEN, 'content-type': 'application/json'},
+    });
+    const result = await r.json();
+    assert.equal(r.status, 200, result.code);
+    return result;
+  };
+  const {taskId} = await call('tasks', {
+    engineId: 'claude', projectId: 'workspace', requestKey: 'first', instruction: 'hello',
+  });
+  const path = 'tasks/' + taskId;
+  const completed = async () => {
+    for (let i = 0; i < 200; i++) {
+      const task = await call(path);
+      if (task.quiescent) {
+        assert.equal(task.state, 'SUCCEEDED');
+        assert.ok(task.inboxRevision);
+        assert.equal((await call('identity')).inboxRevision, task.inboxRevision);
+        return task;
+      }
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.fail('fixture turn did not finish');
+  };
+  const first = await completed();
+  assert.deepEqual(await pool.sweep(), [true]);
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await call('identity')).inboxRevision, first.inboxRevision);
+    await call('workbench/attention?projectId=workspace&engine=claude');
+    assert.equal(slot.status, 'sleeping');
+  }
+  await call(path + '/messages', {
+    requestKey: 'second', kind: 'NATIVE_FOLLOW_UP', content: 'continue',
+    generation: first.generation, nativeSessionId: first.nativeSessionId,
+    nativeTurnId: first.nativeTurnId, targetCommandId: first.currentCommandId,
+  });
+  assert.notEqual((await completed()).inboxRevision, first.inboxRevision);
+});
+
 test('pooled catalog survives retirement, cold concurrent reads start one writer, updates fence sleep', async t => {
   const {createWorkerPool} = await import('../adapters/worker-pool.mjs');
   const {realpathSync} = await import('node:fs');
@@ -491,9 +574,11 @@ test('pooled catalog survives retirement, cold concurrent reads start one writer
   };
   const id = await get('identity');
   assert.ok(id.storeId);
+  assert.ok(id.inboxRevision);
   assert.deepEqual(await pool.sweep(), [true]);
   assert.equal(slot.status,'sleeping');
   assert.equal((await get('identity')).storeId,id.storeId);
+  assert.equal((await get('identity')).inboxRevision,id.inboxRevision);
   assert.equal((await get('engines')).items[0].engineId,engine);
   assert.equal((await get('projects')).items[0].projectId,'workspace');
   assert.equal((await get('history',{authorization:'Bearer wrong'})).code,'LOCAL_AUTH_REQUIRED');
@@ -512,6 +597,7 @@ test('pooled catalog survives retirement, cold concurrent reads start one writer
   assert.equal(starts,2);
   assert.equal((await get('identity')).storeId,id.storeId);
   assert.notEqual((await get('identity')).bootId,id.bootId);
+  assert.notEqual((await get('identity')).inboxRevision,id.inboxRevision);
   assert.equal((await get('update-reservation',{}, {operationId:'update'})).state,'held');
   assert.deepEqual(await pool.sweep(), [false]);
   assert.equal(slot.status,'running');
@@ -519,6 +605,9 @@ test('pooled catalog survives retirement, cold concurrent reads start one writer
   assert.ok(await slot.retire());
   assert.equal((await get('identity')).code,'LOCAL_AUTH_REQUIRED');
   assert.equal((await pool.add(options)).status,'sleeping');
+  const ledger = join(state, 'ledger.json');
+  writeFileSync(ledger, readFileSync(ledger, 'utf8') + ' ');
+  assert.equal((await get('identity')).inboxRevision, undefined);
   assert.equal(starts,2);
 });
 
