@@ -93,7 +93,7 @@ export class PiHost {
   readonly executionProfile: string;
   get profileId() { return 'MANAGED'; }
   private get quiescenceMethod() { return this.executionProfile === RUNNER_PROFILE ? 'MODEL_NO_FORK_AND_REGISTERED_PROCESS_GROUP_ZERO' : quiescenceMethod; }
-  get executionTools() { return [...(this.executionProfile==='native' && process.env.SAGE_PI_CLOUD_DEV!=='1'?['search_code','find_files','read_pdf',...(process.env.SAGE_PI_WEB_DISABLED==='1'?[]:['web_fetch',...(process.env.SAGE_PI_SEARCH_URL?['web_search']:[])])]:[]),...(this.executionProfile === RUNNER_PROFILE ? ['read', 'write', 'edit', 'ask_user', 'bash', 'run_command', 'run_build', 'run_tests'] : this.executionProfile === IN_PROCESS_PROFILE ? ['read', 'write', 'edit', 'ask_user'] : ['read', 'write', 'edit', 'bash', 'ask_user'])]; }
+  get executionTools() { return [...(this.executionProfile==='native' && process.env.SAGE_PI_CLOUD_DEV!=='1'?['search_code','find_files','read_pdf',...(process.env.SAGE_PI_WEB_DISABLED==='1'?[]:['web_fetch',...(process.env.SAGE_PI_SEARCH_URL||process.env.SAGE_PI_TAVILY_API_KEY?.trim()?['web_search']:[])])]:[]),...(this.executionProfile === RUNNER_PROFILE ? ['read', 'write', 'edit', 'ask_user', 'bash', 'run_command', 'run_build', 'run_tests'] : this.executionProfile === IN_PROCESS_PROFILE ? ['read', 'write', 'edit', 'ask_user'] : ['read', 'write', 'edit', 'bash', 'ask_user'])]; }
   readonly server = createServer((req, res) => { void this.http(req, res); });
   // Execution deadlines belong to admitted turns. An idle child has already
   // released its slot, so track only live sessions, never scan task history.
@@ -886,13 +886,17 @@ export class PiHost {
       }
       const macCapabilities = task.macToolBinding ? await this.config.macTools!.capabilities(task.macToolBinding) : [];
       if (this.closed || live.stopping || this.store.task(taskId).intakeClosed) return;
+      const webEnabled = this.executionProfile === 'native' && !task.macToolBinding &&
+        process.env.SAGE_PI_CLOUD_DEV !== '1' && process.env.SAGE_PI_WEB_DISABLED !== '1';
       child.send({ type: 'init', workspaceCommands, toolchains, executionMode: task.executionMode ?? 'WORKSPACE_TASK', cloudDevOperation: task.cloudDevOperation, surfaceTools:this.supportsSurfaces(task), macCapabilities, executionProfile: this.executionProfile, workspace: task.workspace, sessionDir: task.sessionDir, model: launchBinding, catalog: (launchBinding.upstreamId ? [launchBinding] : this.models().filter(e=>!e.upstreamId)).map(e => ({ name: e.name, upstreamId:e.upstreamId, baseUrl: e.baseUrl, apiKeyEnv: e.apiKeyEnv, headerEnvKeys: e.headerEnvKeys, imageInput:e.imageInput, api: e.api, contextWindow: e.contextWindow, maxTokens: e.maxTokens, ...(Array.isArray(e.efforts) ? { efforts: e.efforts } : {}), ...(e.contexts?.length ? { contexts: e.contexts } : {}) })), sessionFile: task.launchState === 'RESTORING' ? task.nativeSessionFile : undefined, probeEnv: task.environment?.envAllowlist ?? [], toolAllowlist: task.toolAllowlist,
         checkBudget: !!task.budget, checkWriteScope: !!task.writeScope,
         requireApproval:task.accessMode==='phone'||process.env.SAGE_PI_REQUIRE_APPROVAL==='1',
         hostFileTool:task.hostFileTool===true,
         repositories:task.additionalWorkspaces?.map((w:Row)=>w.projectId),
-        webEnabled:this.executionProfile==='native' && !task.macToolBinding && process.env.SAGE_PI_WEB_DISABLED!=='1',
-        searchEndpoint:process.env.SAGE_PI_SEARCH_URL,
+        webEnabled,
+        searchEndpoint: webEnabled ? process.env.SAGE_PI_SEARCH_URL : undefined,
+        // IPC only. Keep the provider credential out of task records and shell environments.
+        tavilyKey: webEnabled && !process.env.SAGE_PI_SEARCH_URL ? process.env.SAGE_PI_TAVILY_API_KEY?.trim() : undefined,
         mcpServers: (task.mcpServers ?? []).filter((s: Row) => !task.hostFileTool || s.id !== 'files').map((s: Row) => ({ id: s.id, config: { command: s.command, args: s.args, env: s.env, exposure: 'direct', timeout: 30 } })),
         extensions: (task.declaredExtensions ?? []).map((e: Row) => ({ name: e.name })) });
     } catch (error) {
@@ -1178,7 +1182,10 @@ export class PiHost {
         break;
       }
       case 'user_consumed': {
-        const text = publicText(event.text ?? '');
+        // The SDK echoes expanded attachment contents. Publish the actual
+        // submitted message, never the private PDF context sent to the model.
+        const submitted = event.requestKey && live.pending.get(event.requestKey);
+        const text = publicText(typeof submitted === 'string' ? submitted : event.text ?? '');
         const hasReview = text.includes('\n\nDiff review: ');
         let requestKey = event.requestKey;
         if (!requestKey && hasReview) {
@@ -1550,6 +1557,19 @@ export class PiHost {
    *  the task went UNKNOWN (e.g. PROCESS_ESCAPE_NOT_EXCLUDED), projecting the
    *  journal keeps finished work visible; the verification verdict in
    *  reasonCode/state stays separate and is not relabelled. */
+  private transcriptText(value: string, commandId?: string): string {
+    // Recover old expanded transcripts without altering the SDK journal.
+    if (!value.endsWith('\n</reference-pdf>')) return value;
+    const match = /\n\n<reference-pdf pages="\d+" truncated="(?:true|false)">\n/.exec(value);
+    if (!match) return value;
+    if (commandId) {
+      const op = this.store.operation(commandId);
+      if (!op?.materials?.some((ref: Row) => ref.assembledAs === 'PDF_TEXT')) return value;
+      const prompt = op.request?.instruction ?? op.request?.content;
+      if (typeof prompt === 'string' && value.startsWith(publicText(prompt))) return publicText(prompt);
+    }
+    return value.slice(0, match.index);
+  }
   private journalMessages(task: Row): Row[] {
     try {
       const dir = realpathSync(task.sessionDir);
@@ -1566,7 +1586,7 @@ export class PiHost {
           if (rec?.type !== 'message' || (msg?.role !== 'user' && msg?.role !== 'assistant')) continue;
           const parts = Array.isArray(msg.content) ? msg.content : [{ type: 'text', text: msg.content }];
           const text = publicText(parts.filter((p: any) => p?.type === 'text').map((p: any) => String(p?.text ?? '')).join('\n').trim());
-          if (text) out.push({ role: msg.role, text, commandId: null, nativeTurnId: null, occurredAt: typeof rec.timestamp === 'string' ? rec.timestamp : now() });
+          if (text) out.push({ role: msg.role, text: msg.role === 'user' ? this.transcriptText(text) : text, commandId: null, nativeTurnId: null, occurredAt: typeof rec.timestamp === 'string' ? rec.timestamp : now() });
         } catch { /* malformed journal lines are skipped, not fatal */ }
       }
       return out;
@@ -3632,7 +3652,7 @@ export class PiHost {
             if (cursor !== null && before !== null) throw new Error('INVALID_QUERY');
             if (limit !== null && (limit < 1 || limit > 100)) throw new Error('INVALID_QUERY');
             const all = ((task.publicMessages ?? []).length ? task.publicMessages : this.journalMessages(task)) as any[];
-            let items = all.map((m, i) => ({ ...m, seq: i }));
+            let items = all.map((m, i) => ({ ...m, seq: i, text: m.role === 'user' ? this.transcriptText(m.text, m.commandId) : m.text }));
             if (cursor !== null) items = items.filter(m => m.seq >= cursor);
             if (before !== null) items = items.filter(m => m.seq < before).slice(-(limit ?? 100));
             else items = items.slice(0, limit ?? 100);

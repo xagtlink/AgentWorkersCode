@@ -96,6 +96,26 @@ test('web tools reject private targets and return text with the source only', as
   assert.equal(body.untrustedText, 'Title & body');
   assert.equal(body.source, 'https://example.org/test');
 });
+test('only an explicit Tavily search can carry credentials, custom sources take precedence', async () => {
+  const key = randomUUID();
+  const seen = [];
+  const load = async (url, signal, post) => {
+    seen.push([url.href, post]);
+    return JSON.stringify({results: [{url: 'https://example.org/doc', title: 'Public', content: 'text'}]});
+  };
+  const [page, search] = webTools(undefined, load, key);
+  const answer = await search.execute('id', {query: 'sample topic'});
+  assert.match(answer.content[0].text, /example.org/);
+  assert.ok(!JSON.stringify(answer).includes(key));
+  await page.execute('id', {url: 'https://api.tavily.com/search'});
+  await webTools('https://example.org/custom', load, key)[1].execute('id', {query: 'sample'});
+  assert.deepEqual(seen, [
+    ['https://api.tavily.com/search', {key, query: 'sample topic'}],
+    ['https://api.tavily.com/search', undefined],
+    ['https://example.org/custom?q=sample&format=json', undefined],
+  ]);
+  assert.equal(webTools().length, 1);
+});
 test('PDF extraction reads text from the requested local page only', async (t) => {
   const path = root(t);
   const stream = 'BT /F1 12 Tf 20 20 Td (Sage PDF test) Tj ET';
@@ -127,6 +147,19 @@ test('PDF extraction reads text from the requested local page only', async (t) =
   const r = await f.launch({ materials: [ref] });
   await f.done(r.taskId);
   assert.match(JSON.stringify(f.bodies[0].messages), /Sage PDF test/);
+  const messages = () => f.call('tasks/' + r.taskId + '/messages');
+  const publicUser = (await messages()).items.find(m => m.role === 'user');
+  assert.equal(publicUser.text, 'Handle this request.');
+  const task = f.host.store.task(r.taskId);
+  assert.equal(task.publicMessages[0].text, publicUser.text);
+  // A previous version saved expanded user messages. Keep the original journal intact.
+  const expanded = publicUser.text + '\n\n<reference-pdf pages="1" truncated="false">\nSage PDF test\n</reference-pdf>';
+  task.publicMessages[0].text = expanded;
+  f.host.store.save(task);
+  assert.equal((await messages()).items[0].text, publicUser.text);
+  assert.equal(f.host.store.task(r.taskId).publicMessages[0].text, expanded);
+  assert.equal(f.host.transcriptText(expanded, 'literal-no-attachment'), expanded);
+  assert.equal(f.host.transcriptText(expanded), publicUser.text);
 });
 async function wait(fn) {
   for (let i = 0; i < 600; i++) {
