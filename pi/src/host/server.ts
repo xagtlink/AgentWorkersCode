@@ -21,6 +21,7 @@ import { WindowsJob } from '../control/ownership.js';
 import { MacOwnership, MAC_QUIESCENCE_METHOD } from '../control/macos-ownership.js';
 import { executionProfile, IN_PROCESS_PROFILE, RUNNER_PROFILE, isNoForkProfile, SANDBOX_EXEC, NO_FORK_POLICY } from '../control/profiles.js';
 import { engineBinding } from './provenance.js';
+import { compatibleSession, sessionCompatibility, verifySessionHeader } from './session-compatibility.js';
 import { CommandRunner, RunnerRequestRejected } from './runner.js';
 import { MacTaskTools } from './mac-tools.js';
 import { ENGINE_ID } from '../engine-id.js';
@@ -978,8 +979,17 @@ export class PiHost {
   private dispatch(task: Row, live: Live, requestKey: string, content: string) {
     if (task.intakeClosed || live.stopping) return;
     if (engineBinding(this.executionProfile).digest !== this.engineBinding.digest) { this.failLaunch(task.taskId, 'ENGINE_BINDING_CHANGED'); return; }
-    task.engineBindingDigest = this.engineBinding.digest;
     this.store.transaction(() => {
+      // This point is reached only after the child reported the original
+      // session identity. Preserve the old provenance in the durable event log.
+      if (task.reopenFrom && task.engineBindingDigest !== this.engineBinding.digest) {
+        this.store.event(task, 'SESSION_RUNTIME_UPGRADED', {
+          sourceSegmentId: task.reopenFrom.segmentId, fromBinding: task.engineBindingDigest,
+          toBinding: this.engineBinding.digest, fromVersion: task.engineVersion, toVersion: PI_VERSION,
+        });
+      }
+      task.engineBindingDigest = this.engineBinding.digest;
+      task.engineVersion = PI_VERSION;
       task.launchState = 'DISPATCH_STARTED'; this.state(task, 'UNKNOWN'); task.runStartedAt ??= now(); this.store.save(task);
       const op = this.store.operation(requestKey)!; op.state = 'DISPATCHING'; op.launchState = 'DISPATCH_STARTED'; op.dispatchStartedAt = now(); this.store.saveOperation(op); this.store.event(task, 'DISPATCHING');
     });
@@ -1281,7 +1291,14 @@ export class PiHost {
     return op;
   }
   private canReopen(task: Row) {
-    return (this.executionProfile !== RUNNER_PROFILE || task.completedSessionSeal?.runnerCommandsDigest === digest(task.runnerCommands ?? {})) && (task.executionProfile ?? 'native') === this.executionProfile && task.state === 'SUCCEEDED' && task.quiescent === true && task.nativeIdle === true && task.engineVersion === PI_VERSION && [this.quiescenceMethod].includes(task.completedSessionSeal?.quiescenceMethod) && (task.executionMode ?? 'WORKSPACE_TASK') === (task.completedSessionSeal?.executionMode ?? 'WORKSPACE_TASK') && task.completedSessionSeal?.nativeSessionId === task.nativeSessionId && !Object.values(task.inputRequests).some((q: any) => ['PENDING', 'DISPATCH_STARTED'].includes(q.state));
+    const seal = task.completedSessionSeal;
+    return task.state === 'SUCCEEDED' && task.nativeIdle === true && this.hasMainStopProof(task) &&
+      (task.executionProfile ?? 'native') === this.executionProfile &&
+      compatibleSession(task, seal, this.store.identity.storeId, PI_VERSION) &&
+      seal.quiescenceMethod === this.quiescenceMethod &&
+      (task.executionMode ?? 'WORKSPACE_TASK') === (seal.executionMode ?? 'WORKSPACE_TASK') &&
+      (this.executionProfile !== RUNNER_PROFILE || seal.runnerCommandsDigest === digest(task.runnerCommands ?? {})) &&
+      !Object.values(task.inputRequests).some((q: any) => ['PENDING', 'DISPATCH_STARTED'].includes(q.state));
   }
   private sessionFile(task: Row) {
     try {
@@ -1300,19 +1317,38 @@ export class PiHost {
     if (Object.values(task.effects ?? {}).some((e: any) => e.status === 'UNKNOWN')) return;
     try {
       const file = this.sessionFile(task); if (!file) return;
-      task.completedSessionSeal = { executionMode:task.executionMode ?? 'WORKSPACE_TASK', nativeSessionId: task.nativeSessionId, sessionSha256: hash(readFileSync(file)), engineVersion: PI_VERSION, modelBindingDigest: digest(task.modelBinding), sealedAt: now(), segmentId: task.segmentId, ...(this.executionProfile === RUNNER_PROFILE ? { runnerCommandsDigest: digest(task.runnerCommands ?? {}) } : {}), quiescenceMethod: task.stopProof.method };
+      task.completedSessionSeal = { sessionCompatibility: sessionCompatibility(task, this.store.identity.storeId), executionMode:task.executionMode ?? 'WORKSPACE_TASK', nativeSessionId: task.nativeSessionId, sessionSha256: hash(readFileSync(file)), engineVersion: PI_VERSION, modelBindingDigest: digest(task.modelBinding), sealedAt: now(), segmentId: task.segmentId, ...(this.executionProfile === RUNNER_PROFILE ? { runnerCommandsDigest: digest(task.runnerCommands ?? {}) } : {}), quiescenceMethod: task.stopProof.method };
     } catch { task.completedSessionSeal = null; }
+  }
+  private verifyJournal(task: Row, seal: Row) {
+    const root = realpathSync(this.store.directory);
+    try {
+      if (realpathSync(task.workspace) !== join(root, 'workspaces', task.taskId)) throw new Error();
+    } catch { throw new Error('OWNED_WORKSPACE_REQUIRED'); }
+    let bytes: Buffer;
+    try {
+      const file = this.sessionFile(task);
+      if (!file || realpathSync(task.sessionDir) !== join(root, 'sessions', task.taskId) ||
+          (seal.sessionFile && realpathSync(seal.sessionFile) !== file)) throw new Error();
+      bytes = readFileSync(file);
+      if (hash(bytes) !== seal.sessionSha256) throw new Error();
+    } catch { throw new Error('NATIVE_SESSION_SEAL_CHANGED'); }
+    if (task.engineBindingDigest !== this.engineBinding.digest) {
+      // Never turn an in-place change to a live engine into an upgrade.
+      if (!this.hasMainStopProof(task) || this.live.has(task.taskId) || task.stopProof?.ownerBootId === this.bootId)
+        throw new Error('ENGINE_BINDING_CHANGED');
+      verifySessionHeader(task, bytes);
+    }
   }
   private reopenCompleted(task: Row, body: Row, attached: Row | null = null, reviewContext = '') {
     if (!this.canReopen(task)) throw new Error('COMPLETED_SESSION_REQUIRED');
     this.assertSlotAvailable(task.taskId);
     if (!task.modelBinding.upstreamId && !process.env.MODEL_API_KEY) throw new Error('MODEL_AUTH_UNAVAILABLE');
     this.assertModelReferences(task);
-    if (task.engineBindingDigest !== this.engineBinding.digest || engineBinding(this.executionProfile).digest !== this.engineBinding.digest) throw new Error('ENGINE_BINDING_CHANGED');
+    if (engineBinding(this.executionProfile).digest !== this.engineBinding.digest) throw new Error('ENGINE_BINDING_CHANGED');
     if (!this.modelBindingCurrent(task) || digest(task.modelBinding) !== task.completedSessionSeal.modelBindingDigest) throw new Error('MODEL_BINDING_CHANGED');
     if (typeof body.content !== 'string' || !body.content.trim() || Buffer.byteLength(body.content) > 16384) throw new Error('INVALID_NATIVE_CONTENT');
-    if (realpathSync(task.workspace) !== realpathSync(join(this.store.directory, 'workspaces', task.taskId))) throw new Error('OWNED_WORKSPACE_REQUIRED');
-    if (hash(readFileSync(task.nativeSessionFile)) !== task.completedSessionSeal.sessionSha256) throw new Error('NATIVE_SESSION_SEAL_CHANGED');
+    this.verifyJournal(task, task.completedSessionSeal);
     // The seal checks above verify the session under the binding it was
     // sealed with; a requested switch rebinds the reopened session here.
     const model = this.messageModel(task, body);
@@ -1464,7 +1500,7 @@ export class PiHost {
       if (!file.startsWith(realpathSync(task.sessionDir) + (process.platform === 'win32' ? '\\' : '/'))) return null;
       const sessionSha256 = hash(readFileSync(file));
       const lastEventSequence = String(this.store.lastEventSeq(task.taskId));
-      return { schemaVersion: 'worker-checkpoint/1', kind: 'BOUNDARY_CHECKPOINT', checkpointId: randomUUID(), taskId: task.taskId, segmentId: task.segmentId, generation: task.generation, nativeSessionId: task.nativeSessionId, nativeTurnId: task.nativeTurnId,
+      return { schemaVersion: 'worker-checkpoint/1', sessionCompatibility: sessionCompatibility(task, this.store.identity.storeId), kind: 'BOUNDARY_CHECKPOINT', checkpointId: randomUUID(), taskId: task.taskId, segmentId: task.segmentId, generation: task.generation, nativeSessionId: task.nativeSessionId, nativeTurnId: task.nativeTurnId,
         executionProfile: this.executionProfile, sessionFile: file, sessionSha256, sessionFileSha256: sessionSha256, engineVersion: PI_VERSION, engineBindingDigest: this.engineBinding.digest, modelBindingDigest: digest(task.modelBinding),
         boundary: facts.boundary ?? 'UNKNOWN', boundaryState: facts.boundary ?? 'UNKNOWN', idle: !!facts.idle, pausedFromState: task.pauseFromState ?? task.state,
         pendingInputs: Object.values(task.inputRequests ?? {}).filter((q: any) => q.state === 'PENDING').map((q: any) => ({ inputRequestId: q.inputRequestId, method: q.method, title: q.title, state: q.state })),
@@ -1480,8 +1516,14 @@ export class PiHost {
     if (engineBinding(this.executionProfile).digest !== this.engineBinding.digest) throw new Error('ENGINE_BINDING_CHANGED');
     if ((task.executionProfile ?? 'native') !== this.executionProfile || (manifest.executionProfile ?? 'native') !== this.executionProfile) throw new Error('CHECKPOINT_INCOMPATIBLE');
     if (manifest.runnerCommandsDigest !== undefined && manifest.runnerCommandsDigest !== digest(task.runnerCommands ?? {})) throw new Error('CHECKPOINT_INCOMPATIBLE');
-    if (manifest.engineBindingDigest !== this.engineBinding.digest || manifest.modelBindingDigest !== digest(task.modelBinding)) throw new Error('CHECKPOINT_INCOMPATIBLE');
-    try { if (hash(readFileSync(realpathSync(manifest.sessionFile))) !== (manifest.sessionFileSha256 ?? manifest.sessionSha256)) throw new Error(); } catch { throw new Error('CHECKPOINT_INCOMPATIBLE'); }
+    if (manifest.engineBindingDigest !== task.engineBindingDigest || manifest.modelBindingDigest !== digest(task.modelBinding) ||
+        manifest.taskId !== task.taskId || manifest.generation !== task.generation ||
+        (manifest.sessionFileSha256 !== undefined && manifest.sessionFileSha256 !== manifest.sessionSha256) ||
+        !compatibleSession(task, manifest, this.store.identity.storeId, PI_VERSION)) throw new Error('CHECKPOINT_INCOMPATIBLE');
+    if (task.engineBindingDigest !== this.engineBinding.digest && (!this.hasMainStopProof(task) ||
+        manifest.pendingInputs?.length || manifest.unconsumedInputs?.length ||
+        manifest.pendingEffects?.length || manifest.pendingRunnerCommands?.length)) throw new Error('CHECKPOINT_INCOMPATIBLE');
+    try { this.verifyJournal(task, manifest); } catch { throw new Error('CHECKPOINT_INCOMPATIBLE'); }
   }
   private checkpointValid(task: Row) { try { this.verifyCheckpoint(task); return true; } catch { return false; } }
   private requestPause(live: Live, requestKey: string) {
@@ -2130,7 +2172,7 @@ export class PiHost {
       this.assertModelReferences(task);
       if (!this.modelBindingCurrent(task)) throw new Error('MODEL_BINDING_CHANGED');
     }
-    if (engineBinding().digest !== this.engineBinding.digest) throw new Error('ENGINE_BINDING_CHANGED');
+    if (engineBinding(this.executionProfile).digest !== this.engineBinding.digest) throw new Error('ENGINE_BINDING_CHANGED');
   }
   private verifySealedFile(manifest: Row) {
     try { if (hash(readFileSync(realpathSync(manifest.sessionFile))) !== (manifest.sessionFileSha256 ?? manifest.sessionSha256)) throw 0; } catch { throw new Error('CHECKPOINT_INCOMPATIBLE'); }
@@ -2191,10 +2233,8 @@ export class PiHost {
     if (this.canReopen(task)) {
       this.assertSlotAvailable(taskId);
       this.transitionModelGate(task);
-      if (task.engineBindingDigest !== this.engineBinding.digest) throw new Error('ENGINE_BINDING_CHANGED');
       if (!this.config.childModule && (!this.modelBindingCurrent(task) || digest(task.modelBinding) !== task.completedSessionSeal.modelBindingDigest)) throw new Error('MODEL_BINDING_CHANGED');
-      if (realpathSync(task.workspace) !== realpathSync(join(this.store.directory, 'workspaces', task.taskId))) throw new Error('OWNED_WORKSPACE_REQUIRED');
-      if (hash(readFileSync(task.nativeSessionFile)) !== task.completedSessionSeal.sessionSha256) throw new Error('NATIVE_SESSION_SEAL_CHANGED');
+      this.verifyJournal(task, task.completedSessionSeal);
       this.store.event(this.store.task(taskId), 'transition.quiesced', { transitionId, method: 'COMPLETED_SESSION', proof: task.completedSessionSeal.quiescenceMethod });
       return this.transitionAdmit(taskId, body, transitionId, compatibility, 'COMPLETED_SESSION', null);
     }
