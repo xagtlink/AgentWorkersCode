@@ -218,8 +218,7 @@ const pins = (facts) => ({
   nativeTurnId: facts.nativeTurnId, targetCommandId: facts.currentCommandId,
 });
 
-test('managed Claude Desktop approvals carry the current dispatch and original conversation title',
-    { skip: process.platform !== 'darwin' }, async () => {
+test('managed Claude Desktop approvals carry the current dispatch and original conversation title', async () => {
   const h = await serve({}, null, 'claude-desktop');
   try {
     const approvalEnvLog = join(h.state, 'approval-env.log');

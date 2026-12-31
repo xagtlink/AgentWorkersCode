@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { receiptReader, keepWaitingForReceipt } from '../adapters/codex-desktop/receipt.mjs';
 
@@ -77,10 +78,13 @@ test('a new turn appearing between reads waits for its compact projection', asyn
 // Exercise the actual stdio wrapper with an isolated fake CLI and wake handler.
 function dispatch(t, errorCode = 0, scenario = '') {
   const home = mkdtempSync(join(tmpdir(), 'codex-receipt-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  writeFileSync(join(home, 'open'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
-  const codex = join(home, 'codex');
-  writeFileSync(codex, `#!/usr/bin/env node
+  t.after(() => rm(home, { recursive: true, force: true, maxRetries: 6, retryDelay: 75 }));
+  const windows = process.platform === 'win32';
+  // Windows cannot execute a shebang. Have node.exe run the app-server
+  // argument as a script in the isolated cwd. Never open a real codex: URL.
+  const codex = windows ? process.execPath : join(home, 'codex');
+  if (!windows) writeFileSync(join(home, 'open'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  writeFileSync(windows ? join(home, 'app-server') : codex, `#!/usr/bin/env node
 const trace = s => require('node:fs').appendFileSync('trace', s+'\\n');
 if (process.argv[2] === 'queue') { trace('cli-queue'); process.exit(1); }
 let cid;
@@ -128,15 +132,22 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
 });
 `, { mode: 0o700 });
   const wrapper = fileURLToPath(new URL('../adapters/codex-desktop/app-server-turn.mjs', import.meta.url));
-  const run = spawnSync(process.execPath, [wrapper, '--codex', codex, ...(scenario === 'fresh' ? ['--image','/fixture.png'] : ['--session', 'test']), '--prompt', 'fixture',
+  const preload = windows ? ['--import', new URL('./fixture-codex-wake.mjs', import.meta.url).href] : [];
+  const run = spawnSync(process.execPath, [...preload, wrapper, '--codex', codex, ...(scenario === 'fresh' ? ['--image','/fixture.png'] : ['--session', 'test']), '--prompt', 'fixture',
     ...(scenario === 'change' ? ['--config-json', JSON.stringify({
       hooks: {}, mcp_servers: { files: { command: '/fixture', env: { PAC_TASK_ID: 't1' } } },
     })] : []),
     ...(scenario && scenario !== 'wrong' ? ['--model', 'model-one', '--effort', 'high'] : [])], {
     cwd: home, encoding: 'utf8', timeout: 7000,
-    env: { PATH: home + ':' + dirname(process.execPath), HOME: home, SCENARIO: scenario, ERROR_CODE: String(errorCode) },
+    env: { PATH: home + delimiter + dirname(process.execPath), HOME: home, USERPROFILE: home,
+      SCENARIO: scenario, ERROR_CODE: String(errorCode) },
   });
   assert.equal(run.status, 0, run.stderr);
+  if (windows) {
+    const wake = join(home, 'wake');
+    if (scenario || errorCode) assert.equal(existsSync(wake), false);
+    else assert.deepEqual(JSON.parse(readFileSync(wake, 'utf8')), ['/c', 'start', '""', 'codex://threads/wake/test']);
+  }
   if (scenario === 'change') assert.deepEqual(JSON.parse(readFileSync(join(home, 'resume-config'), 'utf8')), {
     mcp_servers: { files: { command: '/fixture', env: { PAC_TASK_ID: 't1' } } },
   });
@@ -146,7 +157,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   };
 }
 
-test('the stdio wrapper queues once and emits only the matching compact reply', { skip: process.platform === 'win32' }, t => {
+test('the stdio wrapper queues once and emits only the matching compact reply', t => {
   const { calls, events } = dispatch(t);
   assert.deepEqual(calls, ['initialize', 'thread/read', 'thread/queue/list', 'thread/queue/add', 'thread/turns/list', 'thread/turns/list']);
   assert.deepEqual(events.map(e => e.type), ['init', 'queued', 'turn_started', 'delta', 'result']);
@@ -155,7 +166,7 @@ test('the stdio wrapper queues once and emits only the matching compact reply', 
   assert.equal(events[4].result, '完成');
 });
 
-test('queue RPC failures never retry via a second protocol', { skip: process.platform === 'win32' }, t => {
+test('queue RPC failures never retry via a second protocol', t => {
   const failure = dispatch(t, -32000);
   assert.deepEqual(failure.calls, ['initialize', 'thread/read', 'thread/queue/list', 'thread/queue/add']);
   assert.equal(failure.events.at(-1).subtype, 'error');
@@ -165,7 +176,7 @@ test('queue RPC failures never retry via a second protocol', { skip: process.pla
   assert.equal(wrong.events.some(e => e.type === 'queued'), false);
 });
 
-test('an idle desktop resume starts one native turn on the original thread', {skip:process.platform === 'win32'}, t => {
+test('an idle desktop resume starts one native turn on the original thread', t => {
   const {calls,events} = dispatch(t, 0, 'change');
   assert.deepEqual(calls, ['initialize','thread/read','thread/queue/list','thread/resume',
     'turn/start','thread/turns/list','thread/turns/list']);
@@ -173,7 +184,7 @@ test('an idle desktop resume starts one native turn on the original thread', {sk
 });
 
 for (const scenario of ['busy','locked','mismatch']) {
-  test('no enqueue or fallback with an unconfirmed desktop override: ' + scenario, {skip:process.platform === 'win32'}, t => {
+  test('no enqueue or fallback with an unconfirmed desktop override: ' + scenario, t => {
     const {calls, events} = dispatch(t, 0, scenario);
     assert.equal(calls.includes('thread/queue/add'), false);
     assert.equal(calls.includes('cli-queue'), false);
@@ -184,7 +195,7 @@ for (const scenario of ['busy','locked','mismatch']) {
 }
 
 
-test('fresh desktop thread starts native first turn with image and effort before releasing the server', {skip:process.platform === 'win32'}, t => {
+test('fresh desktop thread starts native first turn with image and effort before releasing the server', t => {
   const { calls, events } = dispatch(t, 0, 'fresh');
   assert.deepEqual(calls, ['initialize', 'thread/start', 'turn/start', 'thread/turns/list', 'thread/turns/list']);
   assert.equal(events.at(-1).subtype, 'success');

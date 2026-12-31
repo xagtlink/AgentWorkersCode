@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { mkdtempSync, rmSync, mkdirSync, symlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
@@ -13,20 +15,26 @@ const dir = new URL('../adapters/codex-desktop/shared/', import.meta.url);
 const run = promisify(execFile);
 const wrapper = fileURLToPath(new URL('../app-server-turn.mjs', dir));
 
-// The Mac package installs ws from shared/package-lock.json.
-test('shared desktop admission and receipts', { skip: process.platform !== 'darwin', timeout: 30000 }, async t => {
+// Windows exercises the same protocol on private test pipes. Only the
+// Mac test qualifies actual socket discovery, ownership and symlink handling.
+const windows = process.platform === 'win32';
+test('shared desktop admission and receipts', { skip: !windows && process.platform !== 'darwin', timeout: 30000 }, async t => {
   const { WebSocket, WebSocketServer } = createRequire(new URL('package.json', dir))('ws');
-  const root = mkdtempSync('/tmp/link-test-');
+  const root = mkdtempSync(join(windows ? tmpdir() : '/tmp', 'link-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   process.env.CODEX_HOME = root;
   delete process.env.AGENT_LINK_CODEX_SHARED;
-  const { directory, endpoint, sharedEnabled } = await import(new URL('endpoint.mjs', dir));
+  const product = await import(new URL('endpoint.mjs', dir));
+  assert.equal(product.sharedEnabled(), false);
+  const fixture = new URL('./fixture-codex-shared.mjs', import.meta.url);
+  if (windows) process.env.CODEX_FIXTURE_PIPE_ID = randomUUID();
+  const { endpoint, native, hooks } = windows ? await import(fixture) : product;
+  if (windows) t.after(() => { hooks.deregister(); delete process.env.CODEX_FIXTURE_PIPE_ID; });
   const { connectShared, sharedCompact, desktopApproval } = await import(new URL('client.mjs', dir));
   const { relay } = await import(new URL('relay.mjs', dir));
   const { compactContext } = await import('../adapters/codex/compact.mjs');
-  assert.equal(sharedEnabled(), false);
-  mkdirSync(directory, { mode: 0o700 });
-  const socket = join(root, 'native.sock');
+  mkdirSync(product.directory, { mode: 0o700 });
+  const socket = windows ? native : join(root, 'native.sock');
   const server = createServer();
   const wss = new WebSocketServer({ server });
   const calls = [];
@@ -70,12 +78,12 @@ test('shared desktop admission and receipts', { skip: process.platform !== 'darw
   }));
   server.listen(socket);
   await once(server, 'listening');
-  symlinkSync(socket, join(directory, 'native.sock'));
+  if (!windows) symlinkSync(socket, product.native);
   const bridge = await relay(socket, endpoint);
   t.after(() => { bridge.close(); wss.close(); server.close(); });
-  assert.equal(sharedEnabled(), true);
+  assert.equal(product.sharedEnabled(), !windows);
   process.env.AGENT_LINK_CODEX_SHARED = '0';
-  assert.equal(sharedEnabled(), false);
+  assert.equal(product.sharedEnabled(), false);
   delete process.env.AGENT_LINK_CODEX_SHARED;
   const app = new WebSocket(bridge.url);
   await once(app, 'open');
@@ -136,9 +144,11 @@ test('shared desktop admission and receipts', { skip: process.platform !== 'darw
     assert.equal(calls.filter(c => c.method === 'thread/compact/start').length, 3);
   });
   await t.test('one native submission with model, effort and attachment, no wake or fallback', async () => {
-    const { stdout } = await run(process.execPath, [wrapper, '--session', 'A', '--prompt', 'test',
+    const preload = windows ? ['--import', fixture.href] : [];
+    const { stdout } = await run(process.execPath, [...preload, wrapper, '--session', 'A', '--prompt', 'test',
       '--model', 'changed', '--effort', 'high', '--image', '/image.png', '--codex', '/missing'],
-      { cwd: root, env: { HOME: root, CODEX_HOME: root }, timeout: 5000 });
+      { cwd: root, env: { HOME: root, USERPROFILE: root, CODEX_HOME: root,
+        CODEX_FIXTURE_PIPE_ID: process.env.CODEX_FIXTURE_PIPE_ID }, timeout: 5000 });
     const rows = stdout.trim().split('\n').map(line => JSON.parse(line));
     assert.equal(rows.at(-1).subtype, 'success');
     assert.deepEqual(rows.filter(row => row.type === 'delta').map(row => row.text), ['o', 'k']);
