@@ -4055,6 +4055,7 @@ const preflight = () => {
   const cc = ccCatalog(ENGINE);
   const desktop = ENGINE === 'claude-desktop' ? ccDesktopCatalog() : undefined;
   const provider = desktop?.provider ?? currentProvider(cc);
+  const supportsAccessMode = engine?.nativeTransport && engine.supportsAccessMode?.(PROJECT_DIR) === true;
   return {
     schemaVersion: 'worker-local-preflight/1',
     projectId: PROJECT_ID, engineId: ENGINE, engineVersion,
@@ -4066,7 +4067,9 @@ const preflight = () => {
     workingCopyPolicy: 'COMMITTED_BASE_ONLY',
     executionModes: ['WORKSPACE_TASK'], policyPreset: null,
     models: modelCatalog(desktop),
-    ...(engine?.nativeTransport ? { supportsAccessMode: engine.supportsAccessMode?.(PROJECT_DIR) === true } : {}),
+    ...(engine?.nativeTransport ? { supportsAccessMode } : {}),
+    // Older bridges advertised session access but ignored it on independent branches.
+    ...(ENGINE === 'grok' ? { supportsBranchAccessMode: supportsAccessMode === true } : {}),
     ...(botController ? { botMcp: true, botWorkspaceApproval: true, botSkills: sessionExtensions(ENGINE, PROJECT_DIR, homedir()).skills } : {}),
     botExecutionModes, botSharedSessions: sharedSessionsSupported,
     botWorkspaces: projects().filter(inRegisteredProject),
@@ -5726,7 +5729,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
           (p.grokWorkspaceSession === resumeId || p.grokConfirmedMode === 'desktop'));
         if (prior?.grokWorkspaceSession) t.grokWorkspaceSession = resumeId;
         if (prior?.grokConfirmedMode) t.grokAccess = prior.grokConfirmedMode;
-      } else if ((sharedSession || forkHandoff) && !branch && !t.sideQuestion && !t.botExecution &&
+      } else if ((sharedSession || forkHandoff || branch) && !t.sideQuestion && !t.botExecution &&
           ['desktop', 'phone', 'open'].includes(body.accessMode)) {
         t.grokAccess = body.accessMode;
       }

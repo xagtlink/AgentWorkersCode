@@ -521,6 +521,7 @@ test('command denial is a turn-local fact independent of successful replies and 
   try {
     const preflight = await f.call('/task-preflights', { projectId: 'workspace', engineId: 'grok' });
     assert.equal(preflight.body.supportsAccessMode, false);
+    assert.equal(preflight.body.supportsBranchAccessMode, false);
     const { body: { taskId } } = await f.launch('blocked fixture');
     const first = await f.terminal(taskId);
     assert.equal(first.commandBlocked, true);
@@ -985,6 +986,7 @@ test('Grok new sessions and handoffs apply the selected policy only to the new w
   try {
     const check = await f.call('/task-preflights', { projectId: 'workspace', engineId: 'grok' });
     assert.equal(check.body.supportsAccessMode, true);
+    assert.equal(check.body.supportsBranchAccessMode, true);
     for (const accessMode of ['phone', 'desktop', 'open']) {
       for (const launch of [{sharedSession:true}, {adoptSessionId:existing, forkHandoff:true}]) {
         const result = await f.launch('begin', { ...launch, accessMode });
@@ -1007,6 +1009,32 @@ test('Grok new sessions and handoffs apply the selected policy only to the new w
         }
       }
     }
+  } finally { await f.close(); }
+});
+
+test('Grok branch access applies only to the fresh branch and is bound to the launch key', async () => {
+  const f = await fixture({ desktop: true });
+  try {
+    const branchSource = { backendStoreId: 'fixture', sessionId: existing, engineId: 'grok' };
+    const { excerpt } = (await f.call('/branch-context', branchSource)).body;
+    for (const accessMode of ['phone', 'desktop', 'open']) {
+      const body = { branchSource, branchContext: excerpt, instruction: 'new branch', accessMode,
+        projectId: 'workspace', engineId: 'grok', requestKey: key(), model: 'grok-4.7' };
+      const launch = await f.call('/branch-tasks', body);
+      assert.equal(launch.status, 200);
+      const task = await f.terminal(launch.body.taskId);
+      assert.equal(task.state, 'SUCCEEDED');
+      assert.equal(task.isBranch, true);
+      assert.equal(task.accessMode, accessMode);
+      assert.notEqual(task.nativeSessionId, existing);
+      const pushes = f.calls.filter(c => c.method === 'PushAgentHostSessionPermissions' && c.body.sessionId === task.nativeSessionId);
+      assert.equal(pushes.length, accessMode === 'desktop' ? 0 : 1);
+      if (pushes.length) assert.equal(pushes[0].body.permissions.approvalMode, accessMode === 'phone' ? 3 : 1);
+      assert.equal((await f.call('/branch-tasks', body)).body.taskId, task.taskId);
+      assert.equal((await f.call('/branch-tasks', { ...body, accessMode: accessMode === 'phone' ? 'open' : 'phone' })).status, 409);
+    }
+    assert.equal(f.calls.some(c => c.method === 'PushAgentHostSessionPermissions' && c.body.sessionId === existing), false);
+    assert.equal(f.sessions.get(existing).turns.length, 1);
   } finally { await f.close(); }
 });
 
