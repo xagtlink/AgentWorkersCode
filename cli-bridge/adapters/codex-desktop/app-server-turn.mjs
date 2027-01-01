@@ -25,10 +25,13 @@ import { interruptTurn } from './interrupt.mjs';
 import { answerStream, receiptReader, desktopTurnOpen, keepWaitingForReceipt } from './receipt.mjs';
 
 const args = process.argv.slice(2);
-const opt = { images: [], prompt: '', session: '', codex: '', cwd: '', model: '', effort: '', sandbox: '', approval: '', configJson: '' };
+const opt = { audio: [], audioModels: [], images: [], prompt: '', session: '', codex: '', cwd: '', model: '', effort: '', sandbox: '', approval: '', configJson: '' };
 for (let i = 0; i < args.length; i += 1) {
   if (args[i] === '--prompt') opt.prompt = args[++i] ?? '';
   else if (args[i] === '--image') opt.images.push(args[++i]);
+  else if (args[i] === '--audio') opt.audio.push(args[++i]);
+  else if (args[i] === '--audio-model') opt.audioModels.push(args[++i]);
+  else if (args[i] === '--audio-header') opt.audioHeader = args[++i];
   else if (args[i] === '--session') opt.session = args[++i] ?? '';
   else if (args[i] === '--codex') opt.codex = args[++i] ?? '';
   else if (args[i] === '--cwd') opt.cwd = args[++i] ?? '';
@@ -204,6 +207,7 @@ const run = async () => {
   shared?.observe(observeCommand, () => {});
 
   const fresh = !sessionId;
+  let threadModel;
   if (fresh) {
     const r = await call('thread/start', {
       ...(opt.cwd ? { cwd: opt.cwd } : {}),
@@ -212,6 +216,7 @@ const run = async () => {
       ...(opt.approval ? { approvalPolicy: opt.approval } : {}),
       ...(cfg ? { config: cfg } : {}) });
     sessionId = r.thread?.id;
+    threadModel = r.model ?? r.thread?.model;
   }
   if (sessionId) emit({ type: 'init', session_id: sessionId });
   if (!sessionId) done('error', 'thread/start 未返回会话 id');
@@ -224,6 +229,7 @@ const run = async () => {
     const timer = setTimeout(() => done('error', '核对模型超时，消息未发送。'), 30000);
     try {
       const current = (await call('thread/read', { threadId: sessionId })).thread;
+      threadModel = current?.model;
       if (current?.id !== sessionId) throw new Error('会话已变化，消息未发送。');
       const queue = await call('thread/queue/list', { threadId: sessionId });
       if (!Array.isArray(queue.data)) throw new Error('无法确认桌面队列，消息未发送。');
@@ -234,11 +240,13 @@ const run = async () => {
           // desktop thread's hooks and other settings untouched.
           const files = cfg?.mcp_servers?.files;
           const roots = cfg?.['sandbox_workspace_write.writable_roots'];
-          const resumed = (await call('thread/resume', {
+          const reply = await call('thread/resume', {
             threadId: sessionId, excludeTurns: true,
             ...(files || roots ? { config: { ...(files ? {mcp_servers:{files}} : {}),
               ...(roots ? {'sandbox_workspace_write.writable_roots':roots} : {}) } } : {}),
-          })).thread;
+          });
+          const resumed = reply.thread;
+          threadModel = reply.model ?? resumed?.model ?? threadModel;
           if (resumed?.id !== sessionId || resumed.status?.type === 'active') {
             throw new Error('无法确认原会话已恢复，消息未发送。');
           }
@@ -261,7 +269,11 @@ const run = async () => {
   readReceipt = receiptReader(call, sessionId, clientId);
   if (stopping) return;
   admission = 'UNCONFIRMED';
-  const input = [{ type: 'text', text: opt.prompt }, ...opt.images.map(path => ({ type: 'localImage', path }))];
+  // Decide before admission. Never resend a possibly accepted user turn.
+  const audio = opt.audioModels.includes(opt.model || threadModel) ? opt.audio : [];
+  const text = audio.length && opt.audioHeader ? opt.prompt.replace(opt.audioHeader, '') : opt.prompt;
+  const input = [{ type: 'text', text }, ...opt.images.map(path => ({ type: 'localImage', path })),
+    ...audio.map(path => ({ type: 'localAudio', path }))];
   if (directTurn) {
     // A newly started thread has no rollout until its first native turn.
     // Keep its private app-server alive until completion so the rollout

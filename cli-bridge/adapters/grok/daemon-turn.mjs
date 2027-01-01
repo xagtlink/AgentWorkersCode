@@ -224,6 +224,12 @@ try {
     const info = await handshake(); console.log(`grok-daemon/${info.apiSchemaRevision} ${info.daemonVersion || ''}`.trim());
   } else {
     const input = JSON.parse(process.argv[2]);
+    let selectedContext;
+    if (input.hasImages) {
+      let data = '';
+      for await (const chunk of process.stdin) data += chunk;
+      selectedContext = { selectedImages: JSON.parse(data).map(image => ({ ...image, uuid: randomUUID() })) };
+    }
     const info = await handshake();
     sessionId = input.sessionId || randomUUID();
     if (!validId(sessionId)) throw new Error('Invalid Grok Build session');
@@ -259,7 +265,7 @@ try {
     if (stopped) throw new Error('Grok Build request cancelled before sending');
     const target = { sessionId, ...surface,
       ...(model ? { requestedModel: input.model ? { modelId: model } : current.requestedModel } : {}) };
-    const message = { messageId: randomUUID(), text: input.prompt };
+    const message = { messageId: randomUUID(), text: input.prompt, selectedContext };
     // An explicit continuation of an idle desktop chat can share web review
     // for this turn. Never take ownership or push permissions to that chat.
     const review = managed || (current?.status === 'AGENT_HOST_SESSION_STATUS_IDLE' &&
@@ -272,7 +278,7 @@ try {
       }
     };
     const requestContextDecoration = webContext(review?.settings);
-    const sent = requestContextDecoration
+    const sent = requestContextDecoration || selectedContext
       ? await rpc('SendAction', { ...target, requestContextDecoration,
           action: { userMessageAction: { userMessage: { ...message, mode: 1 /* AGENT */ } } } })
       : await rpc('SendMessage', { ...target, ...message,

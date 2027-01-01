@@ -52,7 +52,7 @@ import { join, resolve, relative, isAbsolute, sep, dirname, basename } from 'nod
 import { hookPath, hookCommand, sessionHookCommand, quoteHookArg, hookIntent, settingsHaveOwnHook } from './adapters/hook-command.mjs';
 import { scopeCatalog, ccAccount, ccCatalog, ccDesktopCatalog, ccSelection, cliSettingsPath, modelSourceVersion } from './adapters/cc-switch.mjs';
 import { inspectAccount } from './adapters/codex/account-info.mjs';
-import { nativeImages } from './adapters/workbench-images.mjs';
+import { nativeAudio, nativeImages } from './adapters/workbench-images.mjs';
 import { workbenchExtensions, sessionExtensions } from './adapters/workbench-extensions.mjs';
 import { readTurnReview } from './adapters/turn-review.mjs';
 import { turnStatus } from './adapters/turn-status.mjs';
@@ -137,12 +137,8 @@ const liveModels = () => {
   let rows = null;
   try {
     if (ENGINE === 'codex' || ENGINE === 'codex-desktop') {
-      // codex-desktop renders the catalog from the ChatGPT.app-bundled
-      // codex — the same binary its turns run on (the PATH codex can be an
-      // older generation that rejects the app's models).
-      const name = ENGINE === 'codex-desktop'
-        && existsSync('/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex')
-        ? '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex' : 'codex';
+      // Match the desktop's selected binary even when PATH has an older CLI.
+      const name = ENGINE === 'codex-desktop' ? engine.nativeCli : 'codex';
       // Use the same unwrapped Windows shim and argv prefix as a pinned turn.
       const bin = ENGINE === 'codex' && EXECUTABLE ? resolved : resolveBin(name);
       const parsed = JSON.parse(execFileSync(bin.cmd, [...bin.pre, 'debug', 'models'],
@@ -157,6 +153,7 @@ const liveModels = () => {
           (m.visibility === 'hide' && explicit.has(m.slug))))
         .map(m => ({ modelRef: m.slug, displayName: m.display_name ?? m.slug,
           imageInput: (m.input_modalities ?? []).includes('image'),
+          ...(ENGINE === 'codex-desktop' && m.input_modalities?.includes('audio') ? { audioInput: true } : {}),
           ...(m.default_reasoning_level ? { defaultEffort: m.default_reasoning_level } : {}),
           efforts: (m.supported_reasoning_levels ?? []).map(e => e.effort).filter(Boolean) }));
     } else if (isClaudeEngine) {
@@ -172,7 +169,7 @@ const liveModels = () => {
         ['haiku', 'Haiku', env.ANTHROPIC_DEFAULT_HAIKU_MODEL],
         ['fable', 'Fable', env.ANTHROPIC_DEFAULT_FABLE_MODEL],
       ].map(([ref, name, resolved]) => ({
-        modelRef: ref, displayName: resolved ? `${name} → ${resolved}` : name, imageInput: false,
+        modelRef: ref, displayName: resolved ? `${name} → ${resolved}` : name, imageInput: true,
         efforts: ['low', 'medium', 'high', 'xhigh', 'max'] }));
     }
   } catch { rows = null; }
@@ -2352,17 +2349,24 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
   const cwd = spawnCwd(t);
   const extraPaths=workspacePaths(t.additionalWorkspaces,ENGINE,cwd);
   if (extraPaths.length) prompt='Additional workspace directories (JSON): '+JSON.stringify(extraPaths)+'\n'+prompt;
-  const images = ['codex', 'codex-desktop', 'claude', 'claude-desktop'].includes(ENGINE) && materials.length ? nativeImages(ENGINE, materials) : [];
+  const images = ['codex', 'codex-desktop', 'claude', 'claude-desktop', 'grok'].includes(ENGINE) && materials.length ? nativeImages(ENGINE, materials) : [];
   const claudeInput = isClaudeEngine && images.length > 0;
-  if (images.length && materials.length === images.length && displayText !== undefined) {
-    // The image is already supplied through the vendor input. Preserve
+  const audio = ENGINE === 'codex-desktop' ? nativeAudio(materials) : [];
+  const audioModels = audio.length ? modelCatalog().filter(m => m.audioInput).map(m => m.modelRef) : [];
+  const botModel = phoneBot ? t.model ?? codexDefault() : undefined;
+  const nativeBotAudio = phoneBot && audioModels.includes(botModel) ? audio : [];
+  let audioHeader;
+  if (materials.length && materials.length === images.length + audio.length && displayText !== undefined) {
+    // Only remove the header when all attachments use native input. Preserve
     // adoption context and other instructions after the generated header.
     const lines = materials.map(u => `- ${u.name} (${u.mediaType}, ${u.sizeBytes} bytes): ${u.path}`).join('\n');
     const header = `The user attached ${materials.length} file(s) to this message, staged locally — open them with your file tools:\n${lines}\n\n`;
-    prompt = prompt.replace(header, '');
+    // The desktop owner resolves an implicit thread model only on resume.
+    if (audio.length && !phoneBot) audioHeader = header;
+    else if (nativeBotAudio.length === audio.length) prompt = prompt.replace(header, '');
   }
   const argv = phoneBot ? [join(dirname(fileURLToPath(import.meta.url)), 'adapters', 'codex', 'bot-turn.mjs')]
-    : [...resolved.pre, ...engine.argv(prompt, t.nativeSessionId, t, {...SPAWN_CTX,projectDir:cwd}, resolved)];
+    : [...resolved.pre, ...engine.argv(prompt, t.nativeSessionId, t, {...SPAWN_CTX,projectDir:cwd,images}, resolved)];
   if (!phoneBot && route) argv.push(...route.args);
   if (claudeInput) {
     const print = argv.indexOf('-p', resolved.pre.length);
@@ -2371,6 +2375,11 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
     for (const image of images) argv.push('--image', image);
   } else if (!phoneBot && ENGINE === 'codex-desktop') {
     for (const image of images) argv.push('--image', image);
+    if (audioModels.length) {
+      for (const path of audio) argv.push('--audio', path);
+      for (const model of audioModels) argv.push('--audio-model', model);
+      if (audioHeader) argv.push('--audio-header', audioHeader);
+    }
   }
   const sessionTitle = (t.adoption?.sessionTitle
     || t.publicMessages?.find((message) => message.role === 'user')?.text
@@ -2392,7 +2401,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
   });
   if (engine.input && !phoneBot) {
     child.stdin.on('error', () => {});
-    child.stdin.end(engine.input(prompt, t.nativeSessionId, t, {...SPAWN_CTX, projectDir: cwd}));
+    child.stdin.end(engine.input(prompt, t.nativeSessionId, t, {...SPAWN_CTX, projectDir: cwd, images}));
   }
   if (claudeInput) {
     child.stdin.on('error', () => {});
@@ -2412,7 +2421,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
       ...(route?.modelProvider ? { modelProvider:route.modelProvider } : {}),
       ...(route?.chatgpt ? { chatgptPin:t.workbenchProvider, fullAccess:t.accessMode === 'open' } : {}),
       ...(executionApproval ? { executionCard: { module: mcpFilesEntry(), env: SPAWN_CTX.files.env(t.taskId) } } : {}),
-      cwd, prompt, images, extraPaths, hookStates: botGlobalHookStates(), sessionId: t.nativeSessionId, effort: t.effort, model: t.model ?? codexDefault() }));
+      cwd, prompt, images, audio: nativeBotAudio, extraPaths, hookStates: botGlobalHookStates(), sessionId: t.nativeSessionId, effort: t.effort, model: botModel }));
   }
   live.set(t.taskId, child);
   t.state = 'RUNNING';
@@ -5208,7 +5217,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       // Choose only a fixed extension from the declared media type; never
       // trust a phone-supplied filename to determine a filesystem path.
       const suffix = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif',
-        'image/webp': '.webp', 'application/pdf': '.pdf', 'text/plain': '.txt' }[u.mediaType] ?? '.bin';
+        'image/webp': '.webp', 'audio/wav': '.wav', 'audio/mp4': '.m4a', 'application/pdf': '.pdf', 'text/plain': '.txt' }[u.mediaType] ?? '.bin';
       const handoff = u.mediaType === handoffType;
       const done = join(MAT_DIR, u.uploadKey + (handoff ? '.zip' : suffix));
       const folder = handoff ? unpack(readFileSync(u.path), MAT_DIR) : undefined;

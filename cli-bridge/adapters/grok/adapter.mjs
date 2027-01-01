@@ -162,7 +162,10 @@ export default {
     bin: process.execPath, nativeTransport: true, cancelOverIpc: true, available,
     version: () => execFileSync(process.execPath, [WRAPPER, '--version'], { encoding: 'utf8', timeout: 20000 }).trim(),
     modelCatalog: catalog, compact: compactGrok,
+    // Image bytes may exceed the system argument limit.
+    input: (_text, _session, _task, ctx) => ctx.images?.length ? JSON.stringify(ctx.images) : '',
     argv: (instruction, sessionId, task, ctx) => [WRAPPER, JSON.stringify({
+      hasImages: !!ctx.images?.length,
       workspaceSession: !!sessionId && task?.grokWorkspaceSession === sessionId,
       prompt: instruction, sessionId, model: task?.model ?? (sessionId ? undefined : ctx?.model), sideQuestion: task?.sideQuestion === true,
     })],

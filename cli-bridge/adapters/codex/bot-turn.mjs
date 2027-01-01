@@ -10,7 +10,7 @@ import { readAccount } from './account-info.mjs';
 
 let input = '';
 for await (const data of process.stdin) input += data;
-const { command, argv, prompt, images = [], extraPaths = [], sessionId, model, effort, modelProvider, workbenchCLI,
+const { command, argv, prompt, images = [], audio = [], extraPaths = [], sessionId, model, effort, modelProvider, workbenchCLI,
   chatgptPin, inspect, fullAccess, sideQuestion, cwd, hookStates, executionCard } = JSON.parse(input);
 const cliEnv = { ...process.env };
 if (inspect) {
@@ -222,7 +222,8 @@ async function runTurn() {
   if (thread.approvalPolicy !== approvalPolicy || thread.approvalsReviewer !== 'user' || thread.sandbox?.type !== expected) throw new Error('Codex workspace approval policy unavailable');
   if (finished) throw new Error(signInError);
   emit({ type: 'thread.started', thread_id: threadId });
-  await call('turn/start', { threadId, model, ...(effort ? { effort } : {}), input: [{ type: 'text', text: prompt }, ...images.map(path => ({type:'localImage', path}))] });
+  await call('turn/start', { threadId, model, ...(effort ? { effort } : {}), input: [{ type: 'text', text: prompt }, ...images.map(path => ({type:'localImage', path})),
+    ...audio.map(path => ({type:'localAudio', path}))] });
 }
 try {
   await initialize();

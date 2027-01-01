@@ -62,6 +62,16 @@ test('Codex input image wrappers stay out of user text without changing image re
   assert.match(timeline.rows[2].text, /<image name=/);
 });
 
+test('native audio wrappers leave the user message intact in desktop history', () => {
+  const text = text => ({type:'input_text', text});
+  const content = [text('<audio name=[Audio #1] path="/project/audio.wav">'), {type:'input_audio'},
+    text('</audio>'), text('listen')];
+  const timeline = projectDesktopTranscript(encode([
+    {type:'response_item', payload:{type:'message', role:'user', content}},
+  ]), '/project');
+  assert.deepEqual(timeline.rows, [{role:'user', text:'listen'}]);
+});
+
 test('stream large desktop archives without losing event ordinals or splitting UTF-8', async t => {
   const { appendFileSync } = await import('node:fs');
   const { zstdCompressSync } = await import('node:zlib');

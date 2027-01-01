@@ -4,7 +4,7 @@ import {mkdtempSync, mkdirSync, rmSync, writeFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {nativeImages} from '../adapters/workbench-images.mjs';
+import {nativeAudio, nativeImages} from '../adapters/workbench-images.mjs';
 import {workbenchExtensions} from '../adapters/workbench-extensions.mjs';
 
 test('sealed image material maps to native Codex paths or Claude message content', t => {
@@ -32,3 +32,19 @@ test('workspace extensions expose only configured names', t => {
   assert.deepEqual(workbenchExtensions('claude',root,home),{skills:['review'],servers:['docs'],commands:['triage']});
 });
 
+
+test('only intact WAV and MP4 audio can enter the native input', t => {
+  const root = mkdtempSync(join(tmpdir(), 'audio-'));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const records = ['audio/wav', 'audio/mp4'].map((mediaType, i) => {
+    const bytes = Buffer.alloc(128);
+    bytes.write(i ? '....ftypM4A ' : 'RIFF....WAVE');
+    const path = join(root, String(i));
+    writeFileSync(path, bytes);
+    return {path, mediaType, sizeBytes:bytes.length, sha256:createHash('sha256').update(bytes).digest('hex')};
+  });
+  assert.deepEqual(nativeAudio(records), records.map(r => r.path));
+  const [wav] = records;
+  assert.deepEqual(nativeAudio([{...wav, sha256:'bad'}, {...wav, sizeBytes:100},
+    {...wav, mediaType:'audio/mp4'}, {...wav, mediaType:'text/plain'}]), []);
+});

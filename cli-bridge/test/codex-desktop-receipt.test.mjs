@@ -95,6 +95,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   let result = {}, error;
   const mode = process.env.SCENARIO;
   const fs = require('node:fs');
+  if (method === 'turn/start' || method === 'thread/queue/add') fs.writeFileSync('input', JSON.stringify(params.input));
   if (method === 'thread/start') {
     result.thread = {id:'test', model:params.model};
   } else if (method === 'turn/start') {
@@ -104,7 +105,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     }
     result.turn = {id:'turn'};
   } else if (method === 'thread/read') {
-    result.thread = {id:'test', model:'old', reasoningEffort:'low', status:{type: !mode || mode === 'wrong' ? 'active' : 'idle'}};
+    result.thread = {id:'test', model:'old', reasoningEffort:'low', status:{type: !mode || mode === 'wrong' || mode === 'audio-queue' ? 'active' : 'idle'}};
     if (mode !== 'mismatch' && fs.existsSync('settings')) {
       const settings = JSON.parse(fs.readFileSync('settings'));
       result.thread = {id:settings.threadId, model:settings.model, reasoningEffort:settings.effort};
@@ -133,11 +134,13 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
 `, { mode: 0o700 });
   const wrapper = fileURLToPath(new URL('../adapters/codex-desktop/app-server-turn.mjs', import.meta.url));
   const preload = windows ? ['--import', new URL('./fixture-codex-wake.mjs', import.meta.url).href] : [];
-  const run = spawnSync(process.execPath, [...preload, wrapper, '--codex', codex, ...(scenario === 'fresh' ? ['--image','/fixture.png'] : ['--session', 'test']), '--prompt', 'fixture',
+  const run = spawnSync(process.execPath, [...preload, wrapper, '--codex', codex, ...(scenario === 'fresh' ? ['--image','/fixture.png'] : ['--session', 'test']), '--prompt', scenario.startsWith('audio-') ? 'file header: voice' : 'fixture',
+    ...(scenario.startsWith('audio-') ? ['--audio','/note.wav','--audio-model',
+      scenario === 'audio-fallback' ? 'other' : 'old', '--audio-header', 'file header: '] : []),
     ...(scenario === 'change' ? ['--config-json', JSON.stringify({
       hooks: {}, mcp_servers: { files: { command: '/fixture', env: { PAC_TASK_ID: 't1' } } },
     })] : []),
-    ...(scenario && scenario !== 'wrong' ? ['--model', 'model-one', '--effort', 'high'] : [])], {
+    ...(scenario && scenario !== 'wrong' && !scenario.startsWith('audio-') ? ['--model', 'model-one', '--effort', 'high'] : [])], {
     cwd: home, encoding: 'utf8', timeout: 7000,
     env: { PATH: home + delimiter + dirname(process.execPath), HOME: home, USERPROFILE: home,
       SCENARIO: scenario, ERROR_CODE: String(errorCode) },
@@ -145,13 +148,14 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   assert.equal(run.status, 0, run.stderr);
   if (windows) {
     const wake = join(home, 'wake');
-    if (scenario || errorCode) assert.equal(existsSync(wake), false);
+    if (scenario !== 'audio-queue' && (scenario || errorCode)) assert.equal(existsSync(wake), false);
     else assert.deepEqual(JSON.parse(readFileSync(wake, 'utf8')), ['/c', 'start', '""', 'codex://threads/wake/test']);
   }
   if (scenario === 'change') assert.deepEqual(JSON.parse(readFileSync(join(home, 'resume-config'), 'utf8')), {
     mcp_servers: { files: { command: '/fixture', env: { PAC_TASK_ID: 't1' } } },
   });
   return {
+    input: existsSync(join(home, 'input')) && JSON.parse(readFileSync(join(home, 'input'), 'utf8')),
     calls: readFileSync(join(home, 'trace'), 'utf8').trim().split('\n'),
     events: run.stdout.trim().split('\n').map(line => JSON.parse(line)),
   };
@@ -215,3 +219,15 @@ test('receipt timeout extends for a running turn or our exact message behind an 
   }
   assert.equal(await keepWaitingForReceipt(null, async () => true, async () => { throw Error(); }), false);
 });
+
+for (const scenario of ['audio-idle', 'audio-queue', 'audio-fallback']) {
+  test('desktop audio follows the current model, with a single submission: ' + scenario, t => {
+    const { input, calls, events } = dispatch(t, 0, scenario);
+    assert.equal(events.at(-1).subtype, 'success');
+    assert.deepEqual(calls.filter(c => c === 'turn/start' || c === 'thread/queue/add'),
+      [scenario === 'audio-queue' ? 'thread/queue/add' : 'turn/start']);
+    assert.deepEqual(input, scenario === 'audio-fallback'
+      ? [{ type:'text', text:'file header: voice' }]
+      : [{ type:'text', text:'voice' }, { type:'localAudio', path:'/note.wav' }]);
+  });
+}

@@ -938,3 +938,29 @@ test('Grok hands an unconfirmed web response back to the desktop once and clears
     assert.equal(a.sent().length, 1);
   } finally { await f.close(); }
 });
+
+test('Grok delivers a sealed image as selected context in one desktop message', async () => {
+  const f = await fixture();
+  try {
+    const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNQMHAAAAEEAJGibWOuAAAAAElFTkSuQmCC';
+    const bytes = Buffer.from(data, 'base64');
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const uploadKey = randomUUID();
+    const route = '/material-uploads/' + uploadKey;
+    const begin = await f.call('/material-uploads', {uploadKey, name:'image.png', sha256,
+      sizeBytes:bytes.length, mediaType:'image/png', target:{engineId:'grok', projectId:'workspace'}});
+    assert.equal(begin.status, 200);
+    assert.equal((await f.call(route+'/chunks/0', {dataBase64:data, chunkDigest:sha256})).status, 200);
+    const seal = await f.call(route+'/seal', {sha256});
+    const turn = await f.launch('describe', {sharedSession:true, materials:[{materialRef:seal.body.materialRef, sha256}]});
+    assert.equal(turn.status, 200);
+    assert.equal((await f.terminal(turn.body.taskId)).state, 'SUCCEEDED');
+    const inputs = f.calls.map(c => c.body.action?.userMessageAction?.userMessage).filter(Boolean);
+    assert.equal(inputs.length, 1);
+    assert.equal(inputs[0].text, 'describe');
+    const [image] = inputs[0].selectedContext.selectedImages;
+    assert.equal(image.mimeType, 'image/png');
+    assert.equal(image.data, data);
+    assert.equal(sendCalls(f).length, 0);
+  } finally { await f.close(); }
+});
