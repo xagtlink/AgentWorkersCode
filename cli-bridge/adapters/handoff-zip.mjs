@@ -47,7 +47,7 @@ export function archive(entries) {
   return Buffer.concat([...local, ...directory, end]);
 }
 
-export function unpack(bytes, root) {
+export function handoffEntries(bytes) {
   if (bytes.length > maxBytes) tooLarge();
   const entries = [];
   let pos = 0;
@@ -64,6 +64,11 @@ export function unpack(bytes, root) {
   }
   // Verify every header, CRC, directory entry and EOF before any filesystem I/O.
   if (!entries.length || !archive(entries).equals(bytes)) invalid();
+  return entries;
+}
+
+export function unpack(bytes, root) {
+  const entries = handoffEntries(bytes);
   const folder = mkdtempSync(join(root, 'handoff-'));
   try {
     for (const [path, data] of entries) {
