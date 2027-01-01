@@ -40,7 +40,7 @@ SOFTWARE.
  */
 import http from 'node:http';
 import { opendir, lstat, realpath } from 'node:fs/promises';
-import { handoffPage, handoffQuery, logRows, queryMaterials } from './adapters/session-handoff.mjs';
+import { handoffPage, handoffQuery, logRows, materialRequest, queryMaterials } from './adapters/session-handoff.mjs';
 import { handoffType, unpack } from './adapters/handoff-zip.mjs';
 import { spawn } from 'node:child_process';
 import { compactClaude } from './adapters/claude-compact.mjs';
@@ -4687,10 +4687,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       const usage = sessionContext(file ?? stored?.transcriptPath, engine, decodeSession);
       return { ...envelope, items: [], contextOnly: true, ...(usage ? { contextUsage: usage } : {}) };
     }
-    const listing = query.has('materialOffset');
-    if (listing && (projectId !== null || query.get('linkQuery') !== '1'
-        || !/^[0-9]{1,7}$/.test(query.get('materialOffset'))
-        || [...query.keys()].some(k => !['engine','linkQuery','materialOffset'].includes(k)))) fail('INVALID_REQUEST', 400);
+    const listing = materialRequest(query, fail);
     const handoff = listing ? { files: true } : handoffQuery(query, fail);
     if (handoff) {
       const load = async () => {
@@ -4712,9 +4709,9 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       };
       if (listing) {
         const data = await load();
-        const visible = file ? transcriptMessages(file, undefined, false, true)
+        const visible = listing.chunk ? [] : file ? transcriptMessages(file, undefined, false, true)
           : activeHistory()?.messages ?? await STORES[engine]?.transcript(id, false, true);
-        return { ...envelope, items: [], materials: queryMaterials(data, visible ?? [], Number(query.get('materialOffset'))) };
+        return { ...envelope, items: [], materials: queryMaterials(data, visible ?? [], listing.offset, listing.chunk, fail) };
       }
       const page = await handoffPage(handoff, envelope, load, fail);
       return { ...envelope, items: [], handoff: page };

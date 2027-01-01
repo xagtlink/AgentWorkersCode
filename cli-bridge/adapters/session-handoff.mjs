@@ -282,7 +282,20 @@ export async function handoffPage(request, envelope, load, fail) {
 // Use the same evidence as export. Never infer an attachment from a path in prose.
 // An ordinary transcript can fold tools or drop image-only messages. Only attach
 // a message ordinal when the corresponding visible message is unambiguous.
-export function queryMaterials(context, visible, offset) {
+export function materialRequest(query, fail) {
+  const keys = [...query.keys()];
+  if (!keys.some(k => k.startsWith('material'))) return;
+  const sha256 = query.get('materialSha256');
+  const index = query.get('materialIndex');
+  if (!query.has('engine') || query.get('linkQuery') !== '1' || new Set(keys).size !== keys.length ||
+      keys.some(k => !['engine','linkQuery','materialOffset','materialSha256','materialIndex'].includes(k)) ||
+      !/^[0-9]{1,7}$/.test(query.get('materialOffset')) ||
+      ((sha256 !== null || index !== null) && (!/^[a-f0-9]{64}$/.test(sha256) ||
+        !/^[0-9]{1,3}$/.test(index) || Number(index) >= maxBytes / chunkSize))) fail('INVALID_REQUEST', 400);
+  return { offset: Number(query.get('materialOffset')), chunk: sha256 ? { sha256, index: Number(index) } : undefined };
+}
+
+export function queryMaterials(context, visible, offset, chunk, fail) {
   const { rows } = context;
   matchGenerated(rows, context.generatedDir);
   bindFiles(rows, context);
@@ -304,11 +317,20 @@ export function queryMaterials(context, visible, offset) {
         : String(part.mime).startsWith('image/') ? 'image' : 'attachment';
       let bytes;
       try { bytes = bytesOf(part); } catch { /* outside the export size limit */ }
+      if (chunk) {
+        // Re-bind the ordinal to the authorized session on each request. Never accept a path.
+        const start = chunk.index * chunkSize;
+        if (!bytes || bytes.length > maxBytes || hash(bytes) !== chunk.sha256 ||
+            (start > 0 && start >= bytes.length)) fail('MATERIAL_CHANGED', 409);
+        return { name, size: bytes.length, sha256: chunk.sha256, index: chunk.index,
+          dataBase64: bytes.subarray(start, start + chunkSize).toString('base64') };
+      }
       items.push({ name, kind, ...(messageRef ? {messageRef} : {}),
         state: bytes ? part.copy || part.snapshot || part.generated ? 'copy' : 'original' : 'unavailable',
         ...(bytes ? {size: bytes.length, sha256: hash(bytes)}
           : {size: part.size, sha256: part.sha256}) });
     }
   }
+  if (chunk) fail('MATERIAL_CHANGED', 409);
   return { items };
 }

@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fixtureDir } from './fixture-resources.mjs';
 import { archive, unpack } from '../adapters/handoff-zip.mjs';
-import { handoffPage, logRows, queryMaterials } from '../adapters/session-handoff.mjs';
+import { handoffPage, logRows, materialRequest, queryMaterials } from '../adapters/session-handoff.mjs';
 
 const envelope = { engine: 'codex', sessionId: 'demo-01' };
 const request = { count: 10, files: true, index: 0 };
@@ -94,4 +94,25 @@ test('query metadata reuses file evidence without leaking bytes or local paths',
   assert.equal(items[1].kind,'output');
   assert.doesNotMatch(JSON.stringify(items), /aWNvbg|private/);
   assert.equal(queryMaterials(data, [...visible, rows[1]], 1).items[0].messageRef,undefined);
+});
+
+test('material chunks are confined to a listed session ordinal and digest', () => {
+  const fail = code => { throw new Error(code); };
+  const original = Buffer.alloc(131075, 123);
+  const part = { name: 'a.bin', data: original.toString('base64'), copy: true };
+  const data = { rows: [{ role:'user', text:'item', parts:[{snapshot:'other'}, part] }], tasks:[], deliveries:[], uploads:{} };
+  const args = new URLSearchParams({ engine:'codex', linkQuery:'1', materialOffset:'1',
+    materialSha256:digest(original), materialIndex:'1' });
+  const {offset, chunk} = materialRequest(args, fail);
+  const read = (i, c) => queryMaterials(data, [], i, c, fail);
+  assert.equal(read(offset, chunk).dataBase64, original.subarray(131072).toString('base64'));
+  for (const i of [0, 2]) assert.throws(() => read(i, chunk), /MATERIAL_CHANGED/);
+  assert.throws(() => read(1, {...chunk,index:2}), /MATERIAL_CHANGED/);
+  part.data = 'ZWxzZQ==';
+  assert.throws(() => read(1, chunk), /MATERIAL_CHANGED/);
+  for (const extra of ['&path=elsewhere','&projectId=x','&materialOffset=2']) {
+    assert.throws(() => materialRequest(new URLSearchParams(args + extra), fail), /INVALID_REQUEST/);
+  }
+  args.delete('materialSha256');
+  assert.throws(() => materialRequest(args, fail), /INVALID_REQUEST/);
 });
