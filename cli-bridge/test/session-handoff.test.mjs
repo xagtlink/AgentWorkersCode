@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fixtureDir } from './fixture-resources.mjs';
 import { archive, unpack } from '../adapters/handoff-zip.mjs';
-import { handoffPage, logRows, materialRequest, queryMaterials } from '../adapters/session-handoff.mjs';
+import { handoffPage, handoffQuery, logRows, materialRequest, queryMaterials } from '../adapters/session-handoff.mjs';
 
 const envelope = { engine: 'codex', sessionId: 'demo-01' };
 const request = { count: 10, files: true, index: 0 };
@@ -115,4 +115,45 @@ test('material chunks are confined to a listed session ordinal and digest', () =
   }
   args.delete('materialSha256');
   assert.throws(() => materialRequest(args, fail), /INVALID_REQUEST/);
+});
+
+test('all text is a frozen paged Markdown document even without attachments', async () => {
+  const options = new URLSearchParams('engine=codex&handoffFormat=md&handoffCount=all&handoffFiles=0');
+  const rows = Array.from({length: 86}, (_, n) => ({role: n % 2 ? 'assistant' : 'user',
+    text: 'row-' + n + '-' + '长'.repeat(1100), parts:[{snapshot:'not included',name:'private.txt'}]}));
+  const chunks = [];
+  let part;
+  do {
+    const query = handoffQuery(options, assert.fail);
+    part = await handoffPage(query, envelope, () => {
+      assert.equal(chunks.length, 0);
+      return {rows};
+    }, assert.fail);
+    assert.equal(part.format, 'md');
+    chunks.push(Buffer.from(part.dataBase64, 'base64'));
+    options.set('handoffRef', part.sha256);
+    options.set('handoffIndex', String(chunks.length));
+  } while (Buffer.concat(chunks).length < part.sizeBytes);
+  assert.ok(chunks.length > 1);
+  const dir = unpack(Buffer.concat(chunks), fixtureDir('all-'));
+  assert.deepEqual(readdirSync(dir), ['conversation.md']);
+  const md = readFileSync(join(dir,'conversation.md'),'utf8');
+  assert.match(md,/row-0-/);
+  assert.match(md,/row-85-/);
+  assert.doesNotMatch(md,/private.txt/);
+  options.delete('handoffFormat');
+  assert.throws(() => handoffQuery(options, assert.fail));
+});
+
+test('same host references unchanged workspace files and stages embedded or changed data', async () => {
+  const cwd = fixtureDir(join(process.cwd(),'workspace-')), original = join(cwd,'current.txt');
+  writeFileSync(original, 'content');
+  const opts = { ...request, format:'local' };
+  const page = await handoffPage(opts, envelope, () => ({cwd, tasks:[], deliveries:[],
+    rows:[{role:'user',text:'refs',parts:[{original,snapshot:'content',name:'current.txt'},
+      {original,snapshot:'old version',name:'changed.txt'}, {snapshot:'private',name:'embedded.txt'}]}]}), assert.fail);
+  const dir = unpack(Buffer.from(page.dataBase64,'base64'),fixtureDir('local-'));
+  const md = readFileSync(join(dir, 'conversation.md'),'utf8');
+  assert.match(md,/current.txt\]\(file:/);
+  assert.deepEqual(readdirSync(join(dir,'attachments')).sort(),['1-changed.txt','2-embedded.txt']);
 });
