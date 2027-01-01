@@ -3173,7 +3173,7 @@ test('private session inherits launch mode, preserves changed mode and seals onl
 });
 
 test('ordinary handoff snapshots one session, survives live appends and launches with local files', async () => {
-  const source = await serve(), target = await serve();
+  const source = await serve(), target = await serve({}, null, 'claude', null, ['--phone-default', '1']);
   try {
     const id = randomUUID();
     writeClaudeSession(source.home, id, source.project);
@@ -3220,16 +3220,33 @@ test('ordinary handoff snapshots one session, survives live appends and launches
     assert.equal((await target.call(up + '/chunks/0', {dataBase64: bytes.toString('base64'), chunkDigest:sha256})).status, 200);
     const sealed = await target.call(up + '/seal', {sha256});
     assert.equal(sealed.body.handoffReady, true, sealed.text);
-    const result = await target.launch('continue', {materials:[{materialRef: sealed.body.materialRef, sha256}]});
+    const options = { accessMode: 'workspace', sharedSession: true,
+      materials: [{materialRef: sealed.body.materialRef, sha256}] };
+    const result = await target.launch('continue', options);
     assert.equal(result.status, 200, result.text);
     await target.quiescent(result.body.taskId);
     const prompt = target.argvLines()[0].join('\n');
     const md = prompt.match(/links before continuing: (.*conversation\.md)/)?.[1];
     assert.ok(md, prompt);
+    const cwd = realpathSync((await target.facts(result.body.taskId)).cwd);
+    assert.equal(dirname(dirname(realpathSync(md))), join(cwd, 'materials'));
+    assert.deepEqual((await target.call('/local/v1/tasks/' + result.body.taskId + '/artifacts')).body.items, []);
     const body = readFileSync(md, 'utf8');
     assert.match(body, /操作 · Read/);
     assert.doesNotMatch(body, /late|private/);
     assert.deepEqual(readFileSync(join(dirname(md), 'images/1-session.png')), image);
+    // The first agent owns its workspace copy, not the source for another turn.
+    writeFileSync(md, 'edited locally');
+    const again = await target.launch('reuse', options);
+    assert.equal(again.status, 200, again.text);
+    await target.quiescent(again.body.taskId);
+    const second = target.argvLines()[1].join('\n').match(/links before continuing: (.*conversation\.md)/)?.[1];
+    assert.notEqual(second, md);
+    assert.equal(readFileSync(second, 'utf8'), body);
+    writeFileSync(join(target.state, 'materials', uploadKey + '.zip'), Buffer.alloc(bytes.length));
+    const changed = await target.launch('changed', options);
+    assert.equal(changed.status, 409, changed.text);
+    assert.equal(target.argvLines().length, 2);
   } finally { source.close(); target.close(); }
 });
 
