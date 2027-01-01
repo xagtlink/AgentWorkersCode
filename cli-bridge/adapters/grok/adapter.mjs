@@ -1,5 +1,8 @@
 // Grok Build: the desktop daemon owns both the native history and the writer.
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, statSync, readFileSync, lstatSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { handoffEntries, maxBytes } from '../handoff-zip.mjs';
+import { mediaType } from '../workbench-images.mjs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { join, isAbsolute } from 'node:path';
@@ -10,12 +13,15 @@ const WRAPPER = fileURLToPath(new URL('./daemon-turn.mjs', import.meta.url));
 const APP = '/Applications/Grok Build.app';
 const models = { at: 0, rows: [] };
 let listCache = new Map();
-function catalog() {
+function catalog(cwd) {
   if (!available()) return [];
-  if (Date.now() - models.at < 15000) return models.rows;
+  if (cwd === models.cwd && Date.now() - models.at < 15000) return models.rows;
   try {
-    models.rows = JSON.parse(execFileSync(process.execPath, [WRAPPER, '--models'], { encoding: 'utf8', timeout: 20000 }));
-  } catch { models.rows = []; }
+    const result = JSON.parse(execFileSync(process.execPath, [WRAPPER, '--models'], { cwd, encoding: 'utf8', timeout: 20000 }));
+    models.rows = result.models;
+    models.sessionAccess = result.sessionAccess === true;
+  } catch { models.rows = []; models.sessionAccess = false; }
+  models.cwd = cwd;
   models.at = Date.now();
   return models.rows;
 }
@@ -148,6 +154,39 @@ function askQuestions(task, ctx, row) {
   present(0);
 }
 
+// Read the sealed bytes again, never a mutable extracted file. The desktop
+// may ignore selected file metadata, so send history as quoted data in the
+// turn itself. No outside-workspace tool call is needed for the transcript.
+export function grokHandoff(materials) {
+  const files = [], images = [], documents = [];
+  let size = 0;
+  for (const item of materials) {
+    if (!item.handoffDir) continue;
+    const stat = lstatSync(item.path);
+    if (!stat.isFile() || stat.size !== item.sizeBytes || (size += stat.size) > maxBytes) throw Error('INVALID_MATERIAL');
+    const bytes = readFileSync(item.path);
+    if (createHash('sha256').update(bytes).digest('hex') !== item.sha256) throw Error('INVALID_MATERIAL');
+    for (const [name, data] of handoffEntries(bytes)) {
+      const mimeType = mediaType(data);
+      const pdf = data.subarray(0, 5).toString('ascii') === '%PDF-';
+      if (name === 'conversation.md' && (data.includes(0) || !Buffer.from(data.toString('utf8')).equals(data))) {
+        throw Error('INVALID_MATERIAL');
+      }
+      if (mimeType) {
+        files.push({name, image: images.length + 1});
+        images.push({mimeType, data: data.toString('base64')});
+      } else if (!pdf && !data.includes(0) && Buffer.from(data.toString('utf8')).equals(data)) {
+        files.push({name, text: data.toString('utf8')});
+      } else {
+        files.push({name, document: documents.length + 1});
+        documents.push({ filename: name, mimeType: pdf ? 'application/pdf' : 'application/octet-stream',
+          data: data.toString('base64') });
+      }
+    }
+  }
+  return { files, images, documents };
+}
+
 export default {
   manifest: {
     id: 'grok', kind: 'both', displayName: 'Grok Build Desktop',
@@ -162,10 +201,15 @@ export default {
     bin: process.execPath, nativeTransport: true, cancelOverIpc: true, available,
     version: () => execFileSync(process.execPath, [WRAPPER, '--version'], { encoding: 'utf8', timeout: 20000 }).trim(),
     modelCatalog: catalog, compact: compactGrok,
-    // Image bytes may exceed the system argument limit.
-    input: (_text, _session, _task, ctx) => ctx.images?.length ? JSON.stringify(ctx.images) : '',
+    supportsAccessMode: cwd => catalog(cwd).length > 0 && models.sessionAccess,
+    handoff: grokHandoff,
+    // Attachments and quoted history can exceed the argument size limit.
+    input: (_text, _session, _task, ctx) => JSON.stringify({
+      ...ctx.handoff, images: [...(ctx.handoff?.images ?? []), ...(ctx.images ?? [])],
+    }),
     argv: (instruction, sessionId, task, ctx) => [WRAPPER, JSON.stringify({
-      hasImages: !!ctx.images?.length,
+      accessMode: task?.grokAccess,
+      hasContext: true,
       workspaceSession: !!sessionId && task?.grokWorkspaceSession === sessionId,
       prompt: instruction, sessionId, model: task?.model ?? (sessionId ? undefined : ctx?.model), sideQuestion: task?.sideQuestion === true,
     })],
@@ -190,9 +234,13 @@ export default {
         const sessionId = task.nativeSessionId;
         ctx.nativeInput(task, row.id, { method: 'item/requestApproval', title: row.title,
           options: row.complete ? ['允许', '拒绝'] : ['拒绝'] }, decision =>
-          respond(sessionId, row.id, { execApproval: { approved: decision === '允许', answeredByThePerson: true } }));
+          respond(sessionId, row.id, { execApproval: { approved: decision === '允许', answeredByThePerson: true,
+            ...(row.once ? { thisCallOnly: true } : {}) } }));
       }
-      if (row.type === 'workspace_confirmed') task.grokWorkspaceConfirmed = true;
+      if (row.type === 'workspace_confirmed') {
+        task.grokWorkspaceConfirmed = true;
+        if (row.mode !== 'workspace') task.grokConfirmedMode = row.mode;
+      }
       if (row.type === 'command_blocked') task.commandBlocked = true;
       if (row.type === 'web_tool') ctx.grokWebEvent(task, row);
       if (row.type === 'shell') ctx.shellEvent(task, row);

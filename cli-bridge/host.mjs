@@ -870,6 +870,12 @@ const rememberMaterials = (task, key, materials) => {
 const materialLine = u => u.handoffDir
   ? '- Session history for reference only. Read conversation.md and its relative links before continuing: ' + join(u.handoffDir, 'conversation.md')
   : `- ${u.name} (${u.mediaType}, ${u.sizeBytes} bytes): ${u.path}`;
+const materialPrompt = (items, text) => {
+  const staged = engine?.handoff ? items.filter(m => !m.handoffDir) : items;
+  if (!staged.length) return text;
+  return 'The user attached ' + staged.length + ' file(s) to this message, staged locally — ' +
+    'open them with your file tools:\n' + staged.map(materialLine).join('\n') + '\n\n' + text;
+};
 const materialReceipt = (u) => ({
   schemaVersion: 'material-upload/1', uploadKey: u.uploadKey, name: u.name,
   mediaType: u.mediaType, sizeBytes: u.sizeBytes, sha256: u.sha256,
@@ -2349,6 +2355,11 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
   const cwd = spawnCwd(t);
   const extraPaths=workspacePaths(t.additionalWorkspaces,ENGINE,cwd);
   if (extraPaths.length) prompt='Additional workspace directories (JSON): '+JSON.stringify(extraPaths)+'\n'+prompt;
+  let handoff;
+  if (engine.handoff && materials.some(m => m.handoffDir)) {
+    handoff = engine.handoff(materials);
+    materials = materials.filter(m => !m.handoffDir);
+  }
   const images = ['codex', 'codex-desktop', 'claude', 'claude-desktop', 'grok'].includes(ENGINE) && materials.length ? nativeImages(ENGINE, materials) : [];
   const claudeInput = isClaudeEngine && images.length > 0;
   const audio = ENGINE === 'codex-desktop' ? nativeAudio(materials) : [];
@@ -2401,7 +2412,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
   });
   if (engine.input && !phoneBot) {
     child.stdin.on('error', () => {});
-    child.stdin.end(engine.input(prompt, t.nativeSessionId, t, {...SPAWN_CTX, projectDir: cwd, images}));
+    child.stdin.end(engine.input(prompt, t.nativeSessionId, t, {...SPAWN_CTX, projectDir: cwd, images, handoff}));
   }
   if (claudeInput) {
     child.stdin.on('error', () => {});
@@ -2439,6 +2450,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
   t.reasonCode = '';
   delete t.commandBlocked;
   delete t.grokWorkspaceConfirmed;
+  delete t.grokConfirmedMode;
   // Per-turn live-row maps reset — keyed thinking/tool rows from a previous
   // turn must never be mutated by a new turn's same-looking ids.
   t._liveRows = {};
@@ -2903,7 +2915,7 @@ const facts = (t) => ({
   ...(t.adoption ? { adoption: { from: t.adoption.from, sessionId: t.adoption.sessionId,
       ...(t.adoption.cwd ? { cwd: t.adoption.cwd } : {}) } } : {}),
   sideQuestionCount: (t.sideQuestions ?? []).length,
-  ...(ENGINE === 'grok' && t.grokWorkspaceConfirmed ? { accessMode: 'workspace' } : {}),
+  ...(ENGINE === 'grok' && t.grokWorkspaceConfirmed ? { accessMode: t.grokConfirmedMode ?? 'workspace' } : {}),
   ...(t.commandBlocked === true ? { commandBlocked: true } : {}),
   sessionFiles: sessionFiles(t),
   capabilities: { stop: (!TERMINAL.has(t.state) && !t.draft) || (t.state === 'CANCELLED' && !t.quiescent),
@@ -4054,7 +4066,7 @@ const preflight = () => {
     workingCopyPolicy: 'COMMITTED_BASE_ONLY',
     executionModes: ['WORKSPACE_TASK'], policyPreset: null,
     models: modelCatalog(desktop),
-    ...(engine?.nativeTransport ? { supportsAccessMode: false } : {}),
+    ...(engine?.nativeTransport ? { supportsAccessMode: engine.supportsAccessMode?.(PROJECT_DIR) === true } : {}),
     ...(botController ? { botMcp: true, botWorkspaceApproval: true, botSkills: sessionExtensions(ENGINE, PROJECT_DIR, homedir()).skills } : {}),
     botExecutionModes, botSharedSessions: sharedSessionsSupported,
     botWorkspaces: projects().filter(inRegisteredProject),
@@ -5458,7 +5470,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       fail('PREFLIGHT_CHANGED', 409);
     }
     if (body.accessMode !== undefined && body.accessMode !== 'workspace'
-        && body.accessMode !== 'phone' && body.accessMode !== 'open') fail('INVALID_REQUEST', 400);
+        && body.accessMode !== 'phone' && body.accessMode !== 'open'
+        && !(ENGINE === 'grok' && body.accessMode === 'desktop')) fail('INVALID_REQUEST', 400);
     // Opt-out only: default (absent) attaches the files MCP where the
     // engine carries it. An explicit true is meaningless — the lane is
     // either available or not, never forceable.
@@ -5704,9 +5717,20 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     t.pinnedCwd = realpathSync(spawnCwd(t));
     // The phone can reopen a shared session through a fresh task. Restore
     // only our own binding for the same native session and canonical root.
-    if (ENGINE === 'grok' && resumeId && Object.values(ledger.tasks).some(prior =>
-        prior.grokWorkspaceSession === resumeId && prior.nativeSessionId === resumeId &&
-        prior.pinnedCwd === t.pinnedCwd)) t.grokWorkspaceSession = resumeId;
+    if (ENGINE === 'grok') {
+      // Never infer unrestricted access from historical task.accessMode,
+      // an external thread, an unconfirmed launch, or another workspace.
+      if (resumeId) {
+        const prior = Object.values(ledger.tasks).find(p => p.nativeSessionId === resumeId &&
+          p.pinnedCwd === t.pinnedCwd && p.grokWorkspaceConfirmed &&
+          (p.grokWorkspaceSession === resumeId || p.grokConfirmedMode === 'desktop'));
+        if (prior?.grokWorkspaceSession) t.grokWorkspaceSession = resumeId;
+        if (prior?.grokConfirmedMode) t.grokAccess = prior.grokConfirmedMode;
+      } else if ((sharedSession || forkHandoff) && !branch && !t.sideQuestion && !t.botExecution &&
+          ['desktop', 'phone', 'open'].includes(body.accessMode)) {
+        t.grokAccess = body.accessMode;
+      }
+    }
     if(body.workbenchProvider)route=routeFor(body);
     if (MAIL_SESSION && t.phoneTools !== false) t.mailPrincipal = mailSession()?.principal;
     ledger.tasks[t.taskId] = t;
@@ -5752,10 +5776,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         : adoptContext(t, body.instruction);
       // Same injection as /messages: staged files hand the CLI their host
       // paths inside the spawn instruction.
-      const spawned = withToolNote(t, mats.length
-        ? `The user attached ${mats.length} file(s) to this message, staged locally — `
-          + `open them with your file tools:\n${mats.map(materialLine).join('\n')}\n\n${launched}`
-        : launched);
+      const spawned = withToolNote(t, materialPrompt(mats, launched));
       dispatch(t, spawned, body.requestKey, spawned !== body.instruction ? body.instruction : undefined, mats, route);
     }
     return { ...receipt(ledger.requests[body.requestKey]), taskId: t.taskId, engineId: ENGINE, engineVersion, state: 'ACCEPTED' };
@@ -6071,15 +6092,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       }
       // Cross-engine handoff: the pack goes to the CLI argv; the transcript
       // shows only what the user actually typed.
-      let spawned = adoptContext(t, body.content);
-      // Attached materials: the files are staged on this machine — give the
-      // CLI their paths so its file tools can read them this turn.
-      if (mats.length) {
-        const lines = mats.map(materialLine).join('\n');
-        spawned = `The user attached ${mats.length} file(s) to this message, staged locally — `
-          + `open them with your file tools:\n${lines}\n\n${spawned}`;
-      }
-      spawned = withToolNote(t, spawned);
+      const spawned = withToolNote(t, materialPrompt(mats, adoptContext(t, body.content)));
       save();
       dispatch(t, spawned, body.requestKey, spawned !== body.content ? body.content : undefined, mats, route);
       return receipt(ledger.requests[body.requestKey]);

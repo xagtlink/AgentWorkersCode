@@ -1,5 +1,6 @@
 // Native desktop protocol integration: real local HTTP/2, real bridge process,
 // fake daemon data. No Cursor executable or store in the test HOME.
+import { archive, handoffType } from '../adapters/handoff-zip.mjs';
 import test, { afterEach } from 'node:test';
 import { fixtureDir, spawnFixture } from './fixture-resources.mjs';
 import assert from 'node:assert/strict';
@@ -41,7 +42,7 @@ afterEach(async () => {
   closeDaemon = undefined;
 });
 
-async function fixture({ desktop = false, accept = true, settings = {} } = {}) {
+async function fixture({ desktop = false, accept = true, active = true, settings = {} } = {}) {
   // A short socket path also works on macOS (104-byte sockaddr_un limit).
   const windows = process.platform === 'win32';
   const home = fixtureDir(join(windows ? tmpdir() : '/tmp', 'grok-fixture-'));
@@ -109,7 +110,7 @@ async function fixture({ desktop = false, accept = true, settings = {} } = {}) {
     const session = sessions.get(body.sessionId);
     const reply = value => { stream.respond({ ':status': value.code ? 400 : 200, 'content-type': 'application/json' }); stream.end(JSON.stringify(value)); };
     switch (method) {
-      case 'PushAgentHostSessionPermissions': return reply({ accepted: accept && body.clientInstanceId === clientInstanceId });
+      case 'PushAgentHostSessionPermissions': return reply({ isActiveClient: active, accepted: accept && body.clientInstanceId === clientInstanceId });
       case 'GetDaemonInfo': return reply({ clientType: 'glass', capabilities: ['agent_host_sandbox_helper.v1'], apiSchemaRevision: incompatible ? '2' : '1', daemonVersion: 'fixture' });
       case 'ListModels': return reply({ models: [{ modelId: 'default', displayName: 'Auto' }, { modelId: 'grok-4.7', displayName: 'Grok 4.7' }, { modelId: 'grok-4.6', displayName: 'Grok 4.6' }] });
       case 'ListSessions': return reply({ sessions: [...sessions.values()].filter(row => !row.isArchived).map(row => ({
@@ -175,6 +176,20 @@ async function fixture({ desktop = false, accept = true, settings = {} } = {}) {
             ? { type: 'AGENT_HOST_APPROVAL_OPERATION_TYPE_DELETE',
                 delete: { path: session.title.includes('unsafe') ? '/a\nb' : '/test/example.txt' } }
             : { type: 'AGENT_HOST_APPROVAL_OPERATION_TYPE_SHELL', shell };
+          if (session.title.includes('workspace-write')) {
+            delete operation.shell;
+            operation.type = 'AGENT_HOST_APPROVAL_OPERATION_TYPE_WRITE';
+            operation.write = { path: '/test/write.txt', reason: 'Workspace write', isNewFile:true,
+              diffString:'test', after:'test', blockReason:'AGENT_HOST_APPROVAL_BLOCK_REASON_WORKSPACE_WRITE' };
+            if (session.title.includes('unsafe')) operation.write.after = 'x'.repeat(512);
+          }
+          if (session.title.includes('outside-read')) {
+            delete operation.shell;
+            operation.type = 'AGENT_HOST_APPROVAL_OPERATION_TYPE_READ';
+            operation.read = { path: '/test/qa.txt', reason: 'Read outside workspace',
+              reasons: [{ kind: 'AGENT_HOST_APPROVAL_REASON_KIND_READ_OUTSIDE_WORKSPACE' }] };
+            if (session.title.includes('unsafe')) operation.read.reasons.push({ kind: 'UNKNOWN' });
+          }
           const request = { turnId, interactionId: turnId + ':host:1', execApproval: { operation } };
           if (session.title.includes('web')) {
             delete request.execApproval;
@@ -600,15 +615,15 @@ test('Grok shell start, repeated snapshots and history share one result per call
   } finally { await f.close(); }
 });
 
-async function approvalFixture(f, suffix = '') {
-  const { body: { taskId } } = await f.launch('approval fixture' + suffix, { sharedSession: true });
+async function approvalFixture(f, suffix = '', accessMode) {
+  const { body: { taskId } } = await f.launch('approval fixture' + suffix, { sharedSession: true, accessMode });
   const path = '/tasks/' + taskId + '/input-requests';
   const list = async () => (await f.call(path)).body.items;
   const card = await wait(async () => (await list())[0]);
   const facts = await f.facts(taskId);
   const session = f.sessions.get(facts.nativeSessionId);
   assert.equal((await list()).length, 1);
-  if (suffix.includes('unsafe')) assert.equal(card.method, 'grok/desktop');
+  if (suffix.includes('unsafe') || accessMode === 'desktop' && !suffix.includes('question')) assert.equal(card.method, 'grok/desktop');
   else if (!suffix.includes('question')) assert.equal(card.method, 'item/requestApproval');
   for (const [name, value] of Object.entries(pins(facts))) assert.equal(card[name], value);
   const respond = (decision, requestKey = key()) => f.call(path + '/' + card.inputRequestId + '/responses',
@@ -962,5 +977,99 @@ test('Grok delivers a sealed image as selected context in one desktop message', 
     assert.equal(image.mimeType, 'image/png');
     assert.equal(image.data, data);
     assert.equal(sendCalls(f).length, 0);
+  } finally { await f.close(); }
+});
+
+test('Grok new sessions and handoffs apply the selected policy only to the new writer', async () => {
+  const f = await fixture({ desktop: true });
+  try {
+    const check = await f.call('/task-preflights', { projectId: 'workspace', engineId: 'grok' });
+    assert.equal(check.body.supportsAccessMode, true);
+    for (const accessMode of ['phone', 'desktop', 'open']) {
+      for (const launch of [{sharedSession:true}, {adoptSessionId:existing, forkHandoff:true}]) {
+        const result = await f.launch('begin', { ...launch, accessMode });
+        assert.equal(result.status, 200, JSON.stringify(result.body));
+        const created = await f.terminal(result.body.taskId);
+        assert.equal(created.accessMode, accessMode);
+        const id = created.nativeSessionId;
+        assert.notEqual(id, existing);
+        const again = await f.launch('again', { sharedSession:true, adoptSessionId:id });
+        assert.equal((await f.terminal(again.body.taskId)).accessMode, accessMode);
+        const pushes = f.calls.filter(c => c.method === 'PushAgentHostSessionPermissions' && c.body.sessionId === id);
+        assert.equal(pushes.length, accessMode === 'desktop' ? 0 : 2);
+        for (const c of pushes) {
+          const open = accessMode === 'open';
+          assert.deepEqual(c.body.permissions, {
+            approvalMode: open ? 1 : 3, readBoundary: open ? 1 : 2, promptWorkspaceWrites: !open,
+            userConfiguredPolicy: { type: open ? 1 : 2, readBoundary: open ? 1 : 2, networkAccess: open },
+            smartAllowlistEnabled: false,
+          });
+        }
+      }
+    }
+  } finally { await f.close(); }
+});
+
+test('Grok requires an active client and a positive acknowledgement before a delegated turn', async () => {
+  const f = await fixture({ desktop:true, active:false });
+  try {
+    for (const accessMode of ['phone', 'open']) {
+      const result = await f.launch('blocked', { sharedSession:true, accessMode });
+      assert.equal((await f.terminal(result.body.taskId)).state, 'FAILED');
+    }
+    assert.equal(sendCalls(f).length, 0);
+  } finally { await f.close(); }
+});
+
+test('Grok forwards a scoped outside read once, keeps protected operations on desktop and sends questions in every mode', async () => {
+  const f = await fixture({ desktop:true });
+  try {
+    for (const choice of ['允许', '拒绝']) {
+      const a = await approvalFixture(f, ' outside-read', 'phone');
+      assert.equal(a.card.title, '读取文件\n/test/qa.txt');
+      assert.equal((await a.respond(choice)).body.state, 'ACKNOWLEDGED');
+      assert.deepEqual(a.sent()[0].body.execApproval, { approved: choice === '允许', answeredByThePerson:true, thisCallOnly:true });
+      await f.terminal(a.taskId);
+    }
+    const write = await approvalFixture(f, ' workspace-write', 'phone');
+    assert.equal(write.card.title, '写入文件\n/test/write.txt\ntest');
+    assert.equal((await write.respond('拒绝')).body.state, 'ACKNOWLEDGED');
+    await f.terminal(write.taskId);
+    for (const [suffix, mode] of [[' outside-read', 'desktop'], [' unsafe outside-read', 'phone'], [' unsafe workspace-write','phone']]) {
+      const a = await approvalFixture(f, suffix, mode);
+      assert.equal((await a.respond('允许')).status, 400);
+      a.session.resolveApproval();
+      await f.terminal(a.taskId);
+    }
+    for (const mode of ['phone','open','desktop']) {
+      const a = await approvalFixture(f, ' question', mode);
+      assert.equal(a.card.method, 'select');
+      const reply = await f.call('/tasks/' + a.taskId + '/input-requests/' + a.card.inputRequestId + '/responses',
+        { requestKey:key(), response:{value:'方案二'} });
+      assert.equal(reply.body.state, 'ACKNOWLEDGED');
+      await f.terminal(a.taskId);
+    }
+  } finally { await f.close(); }
+});
+
+test('Grok passes sealed handoff text inline without exposing the staging directory', async () => {
+  const f = await fixture({ desktop:true });
+  try {
+    const bytes = archive([['conversation.md',Buffer.from('历史标记 ZYX')],['attachments/1-data.txt',Buffer.from('data xyz')]]);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const uploadKey = randomUUID();
+    const route = '/material-uploads/' + uploadKey;
+    const begin = await f.call('/material-uploads', {uploadKey, name:'session.zip', sha256,
+      sizeBytes:bytes.length, mediaType:handoffType, target:{engineId:'grok', projectId:'workspace'}});
+    assert.equal(begin.status, 200, JSON.stringify(begin.body));
+    assert.equal((await f.call(route+'/chunks/0', {dataBase64:bytes.toString('base64'), chunkDigest:sha256})).status, 200);
+    const seal = await f.call(route+'/seal', {sha256});
+    const turn = await f.launch('交接资料已随附。请从 conversation.md 查阅背景和所需附件。请只处理本轮用户要求\ncontinue', {
+      sharedSession:true, accessMode:'phone', materials:[{materialRef:seal.body.materialRef, sha256}]});
+    assert.equal(turn.status, 200, JSON.stringify(turn.body));
+    assert.equal((await f.terminal(turn.body.taskId)).state, 'SUCCEEDED');
+    const text = sendCalls(f)[0].body.text;
+    assert.match(text, /历史标记 ZYX.*data xyz[\s\S]*continue$/);
+    assert.doesNotMatch(text, /handoff-|staged locally|请从 conversation/);
   } finally { await f.close(); }
 });
