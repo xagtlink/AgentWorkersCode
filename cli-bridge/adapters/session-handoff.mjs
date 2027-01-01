@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, readdirSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { realpathSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { basename, join, isAbsolute, relative, sep } from 'node:path';
 import { archive, maxBytes, tooLarge } from './handoff-zip.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -10,16 +11,19 @@ const snapshots = new Map();
 export function handoffQuery(query, fail) {
   const keys = [...query.keys()];
   if (!keys.some(k => k.startsWith('handoff'))) return;
-  const count = Number(query.get('handoffCount'));
+  const format = query.get('handoffFormat');
+  const count = query.get('handoffCount') === 'all' ? 'all' : Number(query.get('handoffCount'));
   const files = query.get('handoffFiles');
   const ref = query.get('handoffRef');
   const index = query.get('handoffIndex');
   if (!query.has('engine') || new Set(keys).size !== keys.length ||
-      keys.some(k => !['engine','projectId','hostSession','handoffCount','handoffFiles','handoffRef','handoffIndex'].includes(k)) ||
-      !/^(10|20|50)$/.test(query.get('handoffCount')) || !/^[01]$/.test(files) ||
-      ((ref !== null || index !== null) && (files !== '1' || !/^[a-f0-9]{64}$/.test(ref) ||
+      keys.some(k => !['engine','projectId','hostSession','handoffCount','handoffFiles','handoffFormat','handoffRef','handoffIndex'].includes(k)) ||
+      (format !== null && !['md','local'].includes(format)) ||
+      (format === 'local' && files !== '1') ||
+      (!(format && count === 'all') && !/^(10|20|50)$/.test(query.get('handoffCount'))) || !/^[01]$/.test(files) ||
+      ((ref !== null || index !== null) && ((!format && files !== '1') || !/^[a-f0-9]{64}$/.test(ref) ||
         !/^[1-9]\d{0,2}$/.test(index) || Number(index) >= maxBytes / chunkSize))) fail('INVALID_REQUEST', 400);
-  return { count, files: files === '1', ref, index: Number(index) };
+  return { count, files: files === '1', ref, index: Number(index), ...(format ? { format } : {}) };
 }
 
 function embedded(part) {
@@ -60,7 +64,7 @@ export function logRows(data, files, json = false) {
       const user = rows.findLast(r => r.role === 'user');
       if (user && file && typeof file.content === 'string') {
         user.parts.push({ name: basename(attachment.filename || file.filePath || 'excerpt.txt'),
-          snapshot: file.content, copy: true, partial: file.startLine !== 1 || file.numLines !== file.totalLines });
+          original: file.filePath, snapshot: file.content, copy: true, partial: file.startLine !== 1 || file.numLines !== file.totalLines });
       }
     }
     const result = row?.toolUseResult;
@@ -69,9 +73,9 @@ export function logRows(data, files, json = false) {
     }
     if (p?.type === 'function_call' || p?.type === 'custom_tool_call') {
       rows.push({ kind: 'tool_use', tool: p.name, turn });
-    } else if (files && p?.type === 'image_generation_call') {
-      rows.push({ role: 'assistant', text: '', turn, parts: [{ name: 'generated.png',
-        mime: 'image/png', data: p.result, generated: true }] });
+    } else if (p?.type === 'image_generation_call') {
+      rows.push({ role: 'assistant', text: '', turn, hasFiles: true, parts: files ? [{ name: 'generated.png',
+        mime: 'image/png', data: p.result, generated: true }] : [] });
     } else if (files && p?.type === 'function_call_output' && Array.isArray(p.output)) {
       // Only match a tool image to a generated delivery by digest below.
       for (const part of p.output) if (part?.type === 'input_image') {
@@ -92,7 +96,7 @@ export function logRows(data, files, json = false) {
     if (files && role === 'assistant' && text) {
       for (const match of text.matchAll(/\]\(([^)\n]+)\)/g)) {
         if (created.has(match[1])) rows.at(-1).parts.push({ name: basename(match[1]),
-          snapshot: created.get(match[1]), copy: true });
+          original: match[1], snapshot: created.get(match[1]), copy: true });
       }
     }
     for (const b of blocks) if (b?.type === 'tool_use') rows.push({ kind: 'tool_use', tool: b.name, turn });
@@ -186,6 +190,22 @@ function cleanText(text) {
     .replace(/\n\n\[Phone tools\] To ask the user anything [^\n]*when the card fits\.$/, '').trim();
 }
 
+// Only use a complete, unchanged source snapshot within this workspace.
+// Private uploads and embedded data stay in the locally staged package.
+function originalLink(part, bytes, cwd) {
+  if (!cwd || !part.original || part.partial || typeof part.original !== 'string' ||
+      !isAbsolute(part.original) || bytes.length > maxBytes) return;
+  try {
+    const path = realpathSync(part.original);
+    const child = relative(realpathSync(cwd), path);
+    if (!child || isAbsolute(child) || child.split(sep).some(s => !s || s.startsWith('.'))) return;
+    const stat = lstatSync(path);
+    if (stat.isFile() && stat.size === bytes.length && readFileSync(path).equals(bytes)) {
+      return pathToFileURL(path).href.replaceAll('(', '%28').replaceAll(')', '%29');
+    }
+  } catch { /* fall back to the evidenced content */ }
+}
+
 function prepare(rows, request, context, fail) {
   if (request.files) {
     matchGenerated(rows, context.generatedDir);
@@ -203,26 +223,32 @@ function prepare(rows, request, context, fail) {
         missing: text !== r.text && !r.parts?.length && r.text?.includes('The user attached ') });
     }
   }
-  const selected = messages.slice(-request.count);
+  const selected = request.count === 'all' ? messages : messages.slice(-request.count);
+  const earlierCount = messages.length - selected.length;
   if (!selected.length) fail('SOURCE_READ_INTERRUPTED', 409);
-  const lines = selected.map(r => r.role + ': ' + r.text).join('\n');
-  const body = Buffer.from(lines);
-  const preview = (body.length > 16000 ? '…\n' : '') + body.subarray(-16000).toString('utf8').replace(/^\uFFFD/, '');
-  if (!request.files) return { preview };
+  // Legacy clients consume an inline preview. New exports never expose a
+  // second copy of the history in the control message.
+  let preview = 'conversation.md';
+  if (!request.format) {
+    const body = Buffer.from(selected.map(r => r.role + ': ' + r.text).join('\n'));
+    preview = (body.length > 16000 ? '…\n' : '') + body.subarray(-16000).toString('utf8').replace(/^\uFFFD/, '');
+    if (!request.files) return { preview };
+  }
   const files = [], known = new Map();
   let total = 0, missing = 0;
   const markdown = ['# ' + context.engine + ' · ' + context.sessionId];
-  const references = selected.map(r => r.text).join('\n');
-  for (const r of messages) {
-    const earlier = !selected.includes(r);
-    const parts = (r.parts ?? []).filter(p => !earlier || p.name && !p.copy && references.includes(p.name));
+  if (request.format) markdown.unshift('<!-- xagt-handoff:2 -->');
+  const references = earlierCount && request.files ? selected.map(r => r.text).join('\n') : '';
+  for (const [ordinal, r] of messages.entries()) {
+    const earlier = ordinal < earlierCount;
+    const parts = !request.files ? [] : (r.parts ?? []).filter(p => !earlier || p.name && !p.copy && references.includes(p.name));
     if (earlier && !parts.length) continue;
     const date = Date.parse(r.occurredAt);
     markdown.push('## ' + r.role + (Number.isFinite(date) ? ' · ' + new Date(date).toISOString() : '') +
       (earlier ? ' · 先前引用的材料' : ''));
     if (!earlier) markdown.push(r.text);
     if (r.tools?.size && !earlier) markdown.push('操作 · ' + [...r.tools].join(', '));
-    if (r.missing) { markdown.push('附件原件不可用'); missing++; }
+    if (request.files && r.missing) { markdown.push('附件原件不可用'); missing++; }
     const linked = new Set();
     for (const p of parts) {
       const name = cleanName(p.name), bytes = bytesOf(p);
@@ -231,6 +257,11 @@ function prepare(rows, request, context, fail) {
       if (linked.has(digest)) continue;
       linked.add(digest);
       const image = String(p.mime).startsWith('image/');
+      const local = request.format === 'local' && originalLink(p, bytes, context.cwd);
+      if (local) {
+        markdown.push((image ? '!' : '') + '[' + name + '](' + local + ')');
+        continue;
+      }
       const dir = r.role === 'assistant' || p.generated ? 'outputs' : image ? 'images' : 'attachments';
       const key = dir + '/' + digest;
       if (!known.has(key)) {
@@ -251,7 +282,7 @@ function prepare(rows, request, context, fail) {
 // Only the original session scope can retrieve a chunk, after normal history auth.
 export async function handoffPage(request, envelope, load, fail) {
   const { count, files, ref, index } = request;
-  const scope = JSON.stringify([envelope.engine, envelope.sessionId, envelope.projectId, count]);
+  const scope = JSON.stringify([envelope.engine, envelope.sessionId, envelope.projectId, count, files, request.format]);
   let snapshot;
   if (ref) {
     snapshot = snapshots.get(scope + ref);
@@ -261,7 +292,7 @@ export async function handoffPage(request, envelope, load, fail) {
     snapshot = prepare(context.rows, request, { ...context, ...envelope }, fail);
   }
   const { preview, bytes, sha256, missing } = snapshot;
-  if (!files) return { preview };
+  if (!files && !request.format) return { preview };
   if (bytes.length > chunkSize) {
     const key = scope + sha256;
     clearTimeout(snapshots.get(key)?.timer);
@@ -275,7 +306,7 @@ export async function handoffPage(request, envelope, load, fail) {
     snapshot.timer = setTimeout(() => snapshots.delete(key), 120000);
     snapshot.timer.unref();
   }
-  return { ...(index === 0 ? { preview, missing } : {}), sizeBytes: bytes.length, sha256, index,
+  return { ...(request.format ? { format: request.format } : {}), ...(index === 0 ? { preview, missing } : {}), sizeBytes: bytes.length, sha256, index,
     dataBase64: bytes.subarray(index * chunkSize, (index + 1) * chunkSize).toString('base64') };
 }
 

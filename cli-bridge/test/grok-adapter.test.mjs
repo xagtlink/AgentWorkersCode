@@ -1101,3 +1101,27 @@ test('Grok passes sealed handoff text inline without exposing the staging direct
     assert.doesNotMatch(text, /handoff-|staged locally|请从 conversation/);
   } finally { await f.close(); }
 });
+
+test('Grok delivers the Markdown as a selected document without injecting history into the live prompt', async () => {
+  const f = await fixture({ desktop:true });
+  try {
+    const markdown = '<!-- xagt-handoff:2 -->\n' + 'old message '.repeat(2000);
+    const bytes = archive([['conversation.md',Buffer.from(markdown)]]);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const uploadKey = randomUUID();
+    const route = '/material-uploads/' + uploadKey;
+    await f.call('/material-uploads', {uploadKey, name:'session.zip', sha256,
+      sizeBytes:bytes.length, mediaType:handoffType, target:{engineId:'grok', projectId:'workspace'}});
+    await f.call(route+'/chunks/0', {dataBase64:bytes.toString('base64'), chunkDigest:sha256});
+    const seal = await f.call(route+'/seal', {sha256});
+    const turn = await f.launch('Read conversation.md as background only.', {
+      sharedSession:true, accessMode:'phone', materials:[{materialRef:seal.body.materialRef, sha256}]});
+    assert.equal(turn.status,200);
+    assert.equal((await f.terminal(turn.body.taskId)).state,'SUCCEEDED');
+    const body = f.calls.map(c => c.body.action?.userMessageAction?.userMessage).find(Boolean);
+    assert.doesNotMatch(body.text,/old message/);
+    const doc = body.selectedContext.selectedDocuments[0];
+    assert.equal(doc.filename,'conversation.md');
+    assert.equal(Buffer.from(doc.data,'base64').toString(), markdown);
+  } finally { await f.close(); }
+});

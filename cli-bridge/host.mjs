@@ -4717,8 +4717,12 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       const load = async () => {
         const source = file ?? (engine === 'codex-desktop' ? stored?.transcriptPath : undefined);
         let rows;
-        if (source) rows = logRows(decodeSession(source), handoff.files, source.endsWith('.json'));
-        else if (STORES[engine]?.handoffRows) rows = await STORES[engine].handoffRows(id, handoff.files);
+        let workspace = cwd ?? stored?.cwd;
+        if (source) {
+          const transcript = decodeSession(source);
+          if (!workspace && handoff.format === 'local') workspace = sessionCwd(source, transcript);
+          rows = logRows(transcript, handoff.files, source.endsWith('.json'));
+        } else if (STORES[engine]?.handoffRows) rows = await STORES[engine].handoffRows(id, handoff.files);
         else rows = (activeHistory()?.messages ?? await STORES[engine]?.transcript(id, true, true))
           ?.map(({role, text, kind, tool, occurredAt}) => ({ role, text, kind, tool, occurredAt }));
         if (!rows) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
@@ -4728,7 +4732,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         const tasks = engine === ENGINE ? Object.values(ledger.tasks).filter(t => t.nativeSessionId === id) : [];
         const deliveries = Object.values(ledger.files).filter(f => tasks.some(t => t.taskId === f.taskId))
           .map(f => fileExpired(f) ? { ...f, staged: undefined } : f);
-        return { rows, tasks, deliveries, uploads: ledger.materialUploads, artifactRoot: ART_DIR,
+        return { rows, cwd: workspace, tasks, deliveries, uploads: ledger.materialUploads, artifactRoot: ART_DIR,
           generatedDir: GENERATED_HARVEST_ENGINES.has(engine) ? join(homedir(), '.codex', 'generated_images', id) : undefined };
       };
       if (listing) {

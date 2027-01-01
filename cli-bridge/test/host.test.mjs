@@ -6,6 +6,7 @@
 // To check a packaged build, set PACKAGED_BOT_WORKER to its cli-bridge.mjs path
 // and use --test-name-pattern='Codex reports an inaccessible model'.
 import test from 'node:test';
+import { handoffEntries } from '../adapters/handoff-zip.mjs';
 import { fixtureDir, spawnFixture } from './fixture-resources.mjs';
 import assert from 'node:assert/strict';
 import { writeFileSync, appendFileSync, mkdirSync, existsSync, rmSync, readFileSync, readdirSync, chmodSync, copyFileSync, realpathSync } from 'node:fs';
@@ -3189,6 +3190,20 @@ test('ordinary handoff snapshots one session, survives live appends and launches
     assert.deepEqual(Object.keys(text.body.handoff), ['preview']);
     assert.match(text.body.handoff.preview, /done/);
     assert.doesNotMatch(text.body.handoff.preview, /private/);
+    const localFile = join(source.project, 'original.txt');
+    writeFileSync(localFile, 'unchanged');
+    appendFileSync(file, JSON.stringify({type:'attachment', attachment:{type:'file', content:{
+      file:{filePath:localFile, content:'unchanged', startLine:1, numLines:1, totalLines:1}
+    }}}) + '\n');
+    const all = url.replace('Count=20', 'Count=all');
+    const plain = await source.call(all + '0&handoffFormat=md');
+    assert.equal(plain.body.handoff.preview, 'conversation.md');
+    const entries = handoffEntries(Buffer.from(plain.body.handoff.dataBase64, 'base64'));
+    assert.deepEqual(entries.map(([name]) => name), ['conversation.md']);
+    assert.match(entries[0][1].toString(), /original user turn[\s\S]*done/);
+    const local = await source.call(all + '1&handoffFormat=local');
+    assert.equal(local.body.handoff.format, 'local');
+    assert.ok(Buffer.from(local.body.handoff.dataBase64, 'base64').includes(pathToFileURL(realpathSync(localFile)).href));
     const first = (await source.call(url + '1')).body.handoff;
     append('assistant', 'late');
     const tail = '&handoffIndex=1&handoffRef=' + first.sha256;

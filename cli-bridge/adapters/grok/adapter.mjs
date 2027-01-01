@@ -166,13 +166,21 @@ export function grokHandoff(materials) {
     if (!stat.isFile() || stat.size !== item.sizeBytes || (size += stat.size) > maxBytes) throw Error('INVALID_MATERIAL');
     const bytes = readFileSync(item.path);
     if (createHash('sha256').update(bytes).digest('hex') !== item.sha256) throw Error('INVALID_MATERIAL');
+    let markdown = false;
     for (const [name, data] of handoffEntries(bytes)) {
       const mimeType = mediaType(data);
       const pdf = data.subarray(0, 5).toString('ascii') === '%PDF-';
       if (name === 'conversation.md' && (data.includes(0) || !Buffer.from(data.toString('utf8')).equals(data))) {
         throw Error('INVALID_MATERIAL');
       }
-      if (mimeType) {
+      // Markdown handoffs are documents, not inline instructions. The old
+      // format keeps its original delivery path for existing clients.
+      if (name === 'conversation.md') markdown = data.subarray(0, 32).toString().startsWith('<!-- xagt-handoff:2 -->');
+      if (markdown) {
+        if (mimeType) images.push({mimeType, data: data.toString('base64')});
+        else documents.push({filename: name, mimeType: name === 'conversation.md' ? 'text/markdown' :
+          pdf ? 'application/pdf' : 'application/octet-stream', data: data.toString('base64')});
+      } else if (mimeType) {
         files.push({name, image: images.length + 1});
         images.push({mimeType, data: data.toString('base64')});
       } else if (!pdf && !data.includes(0) && Buffer.from(data.toString('utf8')).equals(data)) {
