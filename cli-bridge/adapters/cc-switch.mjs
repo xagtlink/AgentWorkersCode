@@ -333,7 +333,7 @@ export function ccDesktopCatalog() {
     for (const [, route] of Object.entries(routes).sort(([a], [b]) => priority(a) - priority(b))) {
       const model = text(route?.model);
       if (!validModel(model) || models.some(entry => entry.modelRef === model)) continue;
-      models.push({ modelRef: model, displayName: model, imageInput: false,
+      models.push({ modelRef: model, displayName: model, imageInput: true,
         efforts: ['low', 'medium', 'high', 'xhigh', 'max'] });
     }
     if (!models.length) return undefined;

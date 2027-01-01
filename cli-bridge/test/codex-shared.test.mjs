@@ -146,7 +146,7 @@ test('shared desktop admission and receipts', { skip: !windows && process.platfo
   await t.test('one native submission with model, effort and attachment, no wake or fallback', async () => {
     const preload = windows ? ['--import', fixture.href] : [];
     const { stdout } = await run(process.execPath, [...preload, wrapper, '--session', 'A', '--prompt', 'test',
-      '--model', 'changed', '--effort', 'high', '--image', '/image.png', '--codex', '/missing'],
+      '--model', 'changed', '--effort', 'high', '--image', '/image.png', '--audio', '/note.wav', '--audio-model', 'changed', '--codex', '/missing'],
       { cwd: root, env: { HOME: root, USERPROFILE: root, CODEX_HOME: root,
         CODEX_FIXTURE_PIPE_ID: process.env.CODEX_FIXTURE_PIPE_ID }, timeout: 5000 });
     const rows = stdout.trim().split('\n').map(line => JSON.parse(line));
@@ -155,6 +155,7 @@ test('shared desktop admission and receipts', { skip: !windows && process.platfo
     const writes = calls.filter(c => c.method === 'turn/start' && c.params.clientUserMessageId);
     assert.equal(writes.length, 1);
     const { model, effort, input } = writes[0].params;
+    assert.deepEqual(input[2], {type:'localAudio', path:'/note.wav'});
     assert.deepEqual([model, effort, input[1].path], ['changed', 'high', '/image.png']);
   });
   app.close();

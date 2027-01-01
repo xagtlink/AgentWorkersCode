@@ -106,7 +106,7 @@ export async function listSessions() {
 export async function modelCatalog() {
   const value = await rpc('ListModels', {});
   return (value.models ?? []).filter(model => typeof model.modelId === 'string' && model.modelId.length)
-    .map(model => ({ modelRef: model.modelId, displayName: model.displayName || model.modelId, imageInput: false }));
+    .map(model => ({ modelRef: model.modelId, displayName: model.displayName || model.modelId, imageInput: true }));
 }
 
 // ConversationState stores ordered turn and step blob references. Read the
