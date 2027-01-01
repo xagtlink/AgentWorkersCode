@@ -5722,6 +5722,30 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       t.privateWorkspace = true;
     }
     t.pinnedCwd = realpathSync(spawnCwd(t));
+    // A workspace-only agent cannot read the host upload store. Materialize
+    // the sealed snapshot inside this new, task-owned directory before the
+    // artifact baseline is taken. Never rebind a reusable upload or write
+    // into an existing project, and never grant access to the upload store.
+    if (t.privateWorkspace && t.accessMode === 'workspace' && !engine.handoff && mats.some(u => u.handoffDir)) {
+      const root = join(t.pinnedCwd, 'materials');
+      mkdirSync(root, { mode: 0o700 });
+      try {
+        const folders = new Map();
+        for (const [i, upload] of mats.entries()) {
+          if (!upload.handoffDir) continue;
+          if (!folders.has(upload)) {
+            const bytes = readFileSync(upload.path);
+            if (bytes.length !== upload.sizeBytes || hashBytes(bytes) !== upload.sha256)
+              fail('MATERIAL_UPLOAD_UNCONFIRMED', 409);
+            folders.set(upload, unpack(bytes, root));
+          }
+          mats[i] = { ...upload, handoffDir: folders.get(upload) };
+        }
+      } catch (error) {
+        rmSync(root, { recursive: true, force: true });
+        throw error;
+      }
+    }
     // The phone can reopen a shared session through a fresh task. Restore
     // only our own binding for the same native session and canonical root.
     if (ENGINE === 'grok') {
