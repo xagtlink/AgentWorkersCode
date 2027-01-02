@@ -1035,3 +1035,81 @@ test('image harvesting and oversized transcripts keep the dedicated worker path'
     assert.ok(transcript.data.items.some(row=>row.text.includes(p.name+' sample 0')));
   }
 });
+
+const macPageTest = process.platform === 'darwin' ? test : test.skip;
+
+async function pageRequest(...projects) {
+  const grants = await Promise.all(projects.map(async project =>
+    (await project.call('identity',{'x-worker-project-pages':'1'})).data));
+  const {pool,nativeStore} = grants[0].historyBatch;
+  return {schemaVersion:'worker-project-pages/1',pool,nativeStore,items:grants.map(({storeId,historyBatch}) =>
+    ({storeId,projectId:historyBatch.projectId,ticket:historyBatch.ticket}))};
+}
+
+for (const engine of ['codex','claude']) {
+  macPageTest(engine+' one pool read preserves each project page, task and subsequent transcript', async t => {
+    const {projects:[primary,left,right],children} = await parkedProjects(t,engine);
+    assert.equal((await primary.call('identity',{'x-worker-project-pages':'1'})).data.historyBatch,undefined);
+    assert.equal((await left.call('identity')).data.historyBatch,undefined);
+    const body = await pageRequest(left,right);
+    const response = await left.call('history-pages',{},body);
+    assert.equal(response.status,200);
+    assert.deepEqual(children,['history-reader']);
+    assert.equal((await left.call('history-pages',{},body)).status,409);
+    assert.equal(JSON.stringify(response.data).includes('ticket'),false);
+    const search = await left.call('history-pages',{}, {...await pageRequest(left,right), q:'right sample 0'});
+    assert.deepEqual(search.data.items.map(row=>row.page.items.length),[0,1]);
+    assert.equal((await right.call('history/sessions/'+right.ids[0]+'?'+right.query)).status,200);
+    assert.deepEqual(children,['history-reader']);
+    for (const [i,p] of [left,right].entries()) {
+      assert.equal(p.slot.status,'sleeping');
+      assert.equal(p.stamp(),p.initial);
+      const {page} = response.data.items[i];
+      assert.deepEqual(page.items.map(row=>row.id).sort(),[...p.ids].sort());
+      assert.deepEqual(page,(await p.page('&limit=20')).data);
+    }
+  });
+}
+
+macPageTest('project tickets pin the anchor, ledger and project, and respect reservations and retirement', async t => {
+  const {projects:[primary,left,right],children} = await parkedProjects(t,'codex');
+  assert.equal((await primary.call('history-pages',{},await pageRequest(left,right))).status,409);
+  for (const key of ['ticket','storeId','projectId']) {
+    const body = await pageRequest(left,right);
+    body.items[1][key] = body.items[0][key];
+    assert.equal((await left.call('history-pages',{},body)).status,409);
+  }
+  assert.deepEqual(children,[]);
+  const held = await pageRequest(left,right);
+  const lease = {operationId:'batch-pause'};
+  await right.call('update-reservation',{},lease);
+  const result = await left.call('history-pages',{},held);
+  assert.equal(result.data.items[0].page.items.length,2);
+  assert.equal(result.data.items[1].page,undefined);
+  await right.call('update-reservation/release',{},lease);
+  const removed = await pageRequest(left,right);
+  assert.ok(await right.slot.retire());
+  assert.equal((await left.call('history-pages',{},removed)).data.items[1].page,undefined);
+  assert.deepEqual(children,['history-reader']);
+});
+
+test('disabled pools never issue project read tickets', async t => {
+  const {projects:[,left]} = await parkedProjects(t,'codex',{idleHistory:false});
+  assert.equal((await left.call('identity',{'x-worker-project-pages':'1'})).data.historyBatch,undefined);
+});
+
+macPageTest('batched directory filtering follows canonical subdirectories and excludes escaping links', async t => {
+  const {symlinkSync} = await import('node:fs');
+  const {randomUUID} = await import('node:crypto');
+  const {projects:[,left,right]} = await parkedProjects(t,'codex');
+  const sub = join(left.options.project,'sub');
+  mkdirSync(sub);
+  const alias = join(right.options.project,'alias');
+  symlinkSync(sub,alias,'junction');
+  const id = randomUUID();
+  writeFileSync(join(left.options.cwd,'.codex','sessions','rollout-'+id+'.jsonl'),
+    codexRollout(id,alias,'codex_cli_rs','linked workspace'));
+  const body = {...await pageRequest(left,right),q:'linked workspace'};
+  const {data} = await left.call('history-pages',{},body);
+  assert.deepEqual(data.items.map(row=>row.page.items.map(item=>item.id)),[[id],[]]);
+});

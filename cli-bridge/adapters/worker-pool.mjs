@@ -27,6 +27,7 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
   const listings = idleHistory
     ? (await import('./idle-history.mjs')).idleListings({attachHistory, onChild, idleMs, maxStarting})
     : undefined;
+  const projectPages = listings && process.platform === 'darwin';
   const historyRequests = new Map();
   const pending = [];
   // A background scan across hundreds of projects should not accumulate
@@ -37,7 +38,9 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
   const server = createServer((req, res) => {
     const slot = slots.get(req.headers.authorization);
     if (!slot) return send(res, 401, {code:'LOCAL_AUTH_REQUIRED'});
-    slot.handle(req, res).catch(() => send(res, 503, {code:'LOCAL_SOURCE_UNAVAILABLE'}));
+    const work = projectPages && req.method === 'POST' && req.url === '/local/v1/history-pages'
+      ? listings.batch(slot, req, res, send) : slot.handle(req, res);
+    work.catch(() => send(res, 503, {code:'LOCAL_SOURCE_UNAVAILABLE'}));
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -189,6 +192,33 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
         realpathSync(state) === location && !existsSync(join(state, '..', 'adapters'));
     }
 
+    const readerConfig = () => listings.config({script, version:stamp(script), engine, cwd, env, fingerprint}, state);
+    function remember(page) {
+      listed = {until:Date.now()+Math.min(idleMs,15000), ids:new Set(page.items.map(item => item.id))};
+    }
+    function historyTicket() {
+      const binding = listing, revision = parkedSignature, storeId = manifest[0].storeId;
+      if (!supportsListing || !binding?.nativeStore || !canList(binding, revision)) return;
+      // Keep unusually large task histories off the shared IPC reader.
+      if (statSync(ledger).size > 8 * 1024 * 1024) return;
+      const current = () => {
+        try {
+          checkPath();
+          return canList(binding, revision) && manifest[0].storeId === storeId;
+        } catch { return false; }
+      };
+      return listings.issue(slot, {...binding, storeId}, () => {
+        if (!current()) return;
+        const config = readerConfig();
+        users++;
+        return {key:config.key, config, release() { users--; }, accept(page) {
+          if (!current()) return false;
+          remember(page);
+          return true;
+        }};
+      });
+    }
+
     async function handle(req, res) {
       const path = req.url;
       if (!/^\/(local|worker-host)\/v1\//.test(path)) return send(res, 404, {code:'NOT_FOUND'});
@@ -204,6 +234,10 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
         if (index === 0 && manifest[0].inboxRevision &&
             (child || ready || sleeping || recovering || parkedSignature !== signature())) {
           return send(res,200,{...manifest[0],inboxRevision:undefined});
+        }
+        if (projectPages && index === 0 && req.headers['x-worker-project-pages'] === '1') {
+          const historyBatch = historyTicket();
+          if (historyBatch) return send(res,200,{...manifest[0],historyBatch});
         }
         return send(res,200,manifest[index]);
       }
@@ -239,14 +273,12 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
             return send(res,409,{code:'LOCAL_SOURCE_IDENTITY_CHANGED'});
           checkPath();
           const binding = listing, revision = parkedSignature, storeId = manifest[0].storeId;
-          const result = await listings.read({script, version:stamp(script), engine, cwd, env, fingerprint},
+          const result = await listings.read(readerConfig(),
             {...binding, storeId}, (page ?? new URL(path, url)).search, sessionId);
           if (res.destroyed || req.aborted) return;
           if (result && canList(binding, revision) && manifest[0].storeId === storeId) {
             checkPath();
-            if (page && result.status === 200) {
-              listed = {until:Date.now()+Math.min(idleMs,15000), ids:new Set(result.body.items.map(item => item.id))};
-            }
+            if (page && result.status === 200) remember(result.body);
             return send(res, result.status, result.body);
           }
         }
