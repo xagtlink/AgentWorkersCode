@@ -4976,7 +4976,16 @@ function historyFor({ledger, state, project, registeredId, isolated, compact, pa
   }
 
   async function list(query) {
-    const inWorkspace = cwd => inProject(cwd, project);
+    // Windows canonicalization can dominate a scan across many repeated
+    // foreign directories. Memoize only misses for this page. Never reuse a
+    // positive directory check, even for another row in the same response.
+    const missed = process.platform === 'win32' && fileListing ? new Set() : null;
+    const inWorkspace = cwd => {
+      if (missed?.has(cwd)) return false;
+      if (inProject(cwd, project)) return true;
+      if (missed && missed.size < 1024 && cwd?.length <= 1024) missed.add(cwd);
+      return false;
+    };
     const paged = query.has('limit');
     const limit = Number(query.get('limit') ?? 40);
     const selected = query.get('engine');

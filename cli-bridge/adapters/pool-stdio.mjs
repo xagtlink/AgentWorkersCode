@@ -5,7 +5,7 @@ import { createWorkerPool } from './worker-pool.mjs';
 import { fileURLToPath } from 'node:url';
 import { mkdirSync } from 'node:fs';
 
-const pool = await createWorkerPool();
+const pool = await createWorkerPool({idleHistory:process.platform === 'win32'});
 const slots = new Map();
 const script = fileURLToPath(new URL('../cli-bridge.mjs',import.meta.url));
 async function apply({id, key, lease, add}) {

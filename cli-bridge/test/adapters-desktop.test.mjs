@@ -618,7 +618,7 @@ test('stdio supervisor isolates stores, respects a held lease and refuses a chan
   const root = realpathSync(fixtureDir(join(tmpdir(),'pool-stdio-')));
   const adapters = join(root,'adapters');
   mkdirSync(adapters);
-  for (const name of ['pool-stdio.mjs','worker-pool.mjs','history-cache.mjs'])
+  for (const name of ['pool-stdio.mjs','worker-pool.mjs','history-cache.mjs','idle-history.mjs'])
     copyFileSync(join(ADAPTERS,name),join(adapters,name));
   // Import the fixture host with its real adapter tree.
   writeFileSync(join(root,'cli-bridge.mjs'), 'import '+JSON.stringify(pathToFileURL(HOST).href));
@@ -896,7 +896,8 @@ async function parkedProjects(t, engine, {idleHistory=true, idleMs, onChild}={})
       if (engine === 'codex') writeFileSync(join(directory,'rollout-'+id+'.jsonl'), codexRollout(id,project,'codex_cli_rs',text));
       else writeFileSync(join(directory,id+'.jsonl'), claudeTranscript(id,project,'sdk-cli',text));
     }
-    const options = {script:HOST,engine,project,state,cwd:home,
+    // Windows ManagedAgents uses the actual project as each worker's cwd.
+    const options = {script:HOST,engine,project,state,cwd:process.platform === 'win32' ? project : home,
       args:['serve','--engine',engine,'--state',state,'--project',project,'--project-id',name,
         '--executable',process.execPath,...(name==='default'?['--phone-default','1']:[])],
       env:{HOME:home,USERPROFILE:home,PATH:home,WORKER_LOCAL_TOKEN:token}};
@@ -1010,7 +1011,7 @@ test('image harvesting and oversized transcripts keep the dedicated worker path'
   await Promise.all([primary.page(),left.page(),right.page()]);
   assert.equal(left.slot.status,'sleeping');
   assert.equal(right.slot.status,'sleeping');
-  const root = join(left.options.cwd,'.codex');
+  const root = join(left.options.env.HOME,'.codex');
   mkdirSync(join(root,'generated_images',left.ids[0]),{recursive:true});
   const {appendFileSync} = await import('node:fs');
   appendFileSync(join(root,'sessions','rollout-'+right.ids[0]+'.jsonl'),' '.repeat(8*1024*1024));
