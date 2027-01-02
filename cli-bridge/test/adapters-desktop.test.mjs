@@ -877,9 +877,11 @@ async function parkedProjects(t, engine, {idleHistory=true, idleMs, onChild}={})
   const directory = engine === 'codex' ? join(home,'.codex','sessions') : join(home,'.claude','projects','-test');
   mkdirSync(directory, {recursive:true});
   const children = [], projects = [];
+  let onStart;
   const pool = await createWorkerPool({idleHistory, idleMs, onChild(child) {
     trackFixtureChild(child);
     children.push(child.spawnargs[2]);
+    if (child.spawnargs[2] === 'serve') onStart?.();
     onChild?.(child);
   }});
   t.after(() => pool.close());
@@ -914,22 +916,33 @@ async function parkedProjects(t, engine, {idleHistory=true, idleMs, onChild}={})
     projects.push({name,ids,query,page,call,slot,ledger,options,stamp,initial:stamp()});
   }
   children.length = 0;
-  return {pool, projects, children};
+  // Reused loopback sockets can reorder concurrent fetches. Establish which
+  // cold project is in the foreground before sending overlapping requests.
+  async function overlap(foreground, others, suffix = '') {
+    const started = Promise.withResolvers();
+    onStart = started.resolve;
+    const first = foreground.page(suffix);
+    await Promise.race([started.promise, first]);
+    onStart = undefined;
+    assert.equal(foreground.slot.status, 'starting');
+    return Promise.all([first, ...others()]);
+  }
+  return {pool, projects, children, overlap};
 }
 
 for (const engine of ['codex','claude']) {
   test(engine+' concurrent parked lists match live pagination, scope, task bindings and search', async t => {
-    const {pool, projects:[primary,left,right], children} = await parkedProjects(t,engine);
+    const {pool, projects:[primary,left,right], children, overlap} = await parkedProjects(t,engine);
     // Re-register from disk, without starting an execution process.
     assert.ok(await left.slot.retire());
     left.slot = await pool.add(left.options);
-    const first = await Promise.all([primary.page('&memberHistory=1'),left.page('&limit=1'),right.page('&limit=1')]);
+    const first = await overlap(primary,()=>[left.page('&limit=1'),right.page('&limit=1')],'&memberHistory=1');
     assert.equal(first[0].status,200);
     assert.deepEqual(children.sort(), ['history-reader','serve']);
     assert.equal(primary.slot.status,'running');
     const [l,r] = first.slice(1);
     assert.ok(await primary.slot.park(true));
-    const pages = await Promise.all([primary.page(),left.page('&limit=1&cursor='+l.data.pages[0].cursor),
+    const pages = await overlap(primary,()=>[left.page('&limit=1&cursor='+l.data.pages[0].cursor),
       right.page('&limit=1&cursor='+r.data.pages[0].cursor),left.page('&limit=1&cursor='+r.data.pages[0].cursor),
       right.page('&q=sample+0'),left.page('&q=right')]);
     assert.equal(pages[3].status,400);
@@ -937,7 +950,7 @@ for (const engine of ['codex','claude']) {
     assert.deepEqual(pages[4].data.items.map(row=>row.id),[right.ids[0]]);
     assert.deepEqual(pages[5].data.items,[]);
     assert.ok(await primary.slot.park(true));
-    await Promise.all([primary.page(),left.page('&limit=20'),right.page('&limit=20')]);
+    await overlap(primary,()=>[left.page('&limit=20'),right.page('&limit=20')]);
     for (const [i,p] of [left,right].entries()) {
       const rows = [...first[i+1].data.items,...pages[i+1].data.items];
       assert.deepEqual(rows.map(row=>row.id).sort(),[...p.ids].sort());
@@ -967,7 +980,7 @@ for (const engine of ['codex','claude']) {
 }
 
 test('pool refuses unauthorized, reserved and replaced stores and falls back on a failed reader', async t => {
-  const {projects:[primary,left,right], children} = await parkedProjects(t,'codex',{onChild(child) {
+  const {projects:[primary,left,right], children, overlap} = await parkedProjects(t,'codex',{onChild(child) {
     if (child.spawnargs[2]==='history-reader') child.kill();
   }});
   assert.equal((await left.page('',{authorization:'Bearer unknown'})).status,401);
@@ -979,7 +992,7 @@ test('pool refuses unauthorized, reserved and replaced stores and falls back on 
   assert.deepEqual(children,[]);
   const replacement = JSON.stringify({storeId:'other', tasks:{}});
   writeFileSync(right.ledger,replacement);
-  const results = await Promise.all([primary.page(),left.page(),right.page()]);
+  const results = await overlap(primary,()=>[left.page(),right.page()]);
   assert.deepEqual(results.map(r=>r.status),[200,200,503]);
   assert.deepEqual(results[1].data.items.map(row=>row.id).sort(),[...left.ids].sort());
   assert.equal(readFileSync(right.ledger,'utf8'), replacement);
@@ -990,25 +1003,25 @@ test('pool refuses unauthorized, reserved and replaced stores and falls back on 
 test('single, owner, and desktop reads stay warm and the shared reader exits when idle', async t => {
   const {once} = await import('node:events');
   let exit;
-  const {projects:[primary,left,right], children} = await parkedProjects(t,'codex',{idleMs:100,onChild(child) {
+  const {projects:[primary,left,right], children, overlap} = await parkedProjects(t,'codex',{idleMs:100,onChild(child) {
     if (child.spawnargs[2]==='history-reader') exit = once(child,'exit',{signal:AbortSignal.timeout(3000)});
   }});
   assert.equal((await left.page()).status,200);
   assert.deepEqual(children,['serve']);
   assert.ok(await left.slot.park(true));
-  await Promise.all([right.page(),primary.page('&memberHistory=1'),left.call('history?linkQuery=1&limit=10')]);
+  await overlap(right,()=>[primary.page('&memberHistory=1'),left.call('history?linkQuery=1&limit=10')]);
   assert.deepEqual(children,['serve','serve','serve','serve']);
   assert.ok(await right.slot.park(true));
   assert.ok(await left.slot.park(true));
-  await Promise.all([left.page(),right.page()]);
+  await overlap(left,()=>[right.page()]);
   assert.ok(exit);
   await exit;
   assert.equal(right.slot.status,'sleeping');
 });
 
 test('image harvesting and oversized transcripts keep the dedicated worker path', async t => {
-  const {projects:[primary,left,right]} = await parkedProjects(t,'codex');
-  await Promise.all([primary.page(),left.page(),right.page()]);
+  const {projects:[primary,left,right], overlap} = await parkedProjects(t,'codex');
+  await overlap(primary,()=>[left.page(),right.page()]);
   assert.equal(left.slot.status,'sleeping');
   assert.equal(right.slot.status,'sleeping');
   const root = join(left.options.env.HOME,'.codex');
