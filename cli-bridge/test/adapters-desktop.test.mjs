@@ -770,3 +770,157 @@ test('pooled Codex workspaces share native slices, never workspace filters or a 
   assert.deepEqual(await read[0]('&q=project+0'),[ids[0]]);
   assert.equal(batches.length,2);
 });
+
+
+async function parkedProjects(t, engine, {idleHistory=true, idleMs, onChild}={}) {
+  const {randomUUID} = await import('node:crypto');
+  const {realpathSync, statSync} = await import('node:fs');
+  const {createWorkerPool} = await import('../adapters/worker-pool.mjs');
+  const home = realpathSync(fixtureDir(join(tmpdir(), 'cb-parked-')));
+  const directory = engine === 'codex' ? join(home,'.codex','sessions') : join(home,'.claude','projects','-test');
+  mkdirSync(directory, {recursive:true});
+  const children = [], projects = [];
+  const pool = await createWorkerPool({idleHistory, idleMs, onChild(child) {
+    trackFixtureChild(child);
+    children.push(child.spawnargs[2]);
+    onChild?.(child);
+  }});
+  t.after(() => pool.close());
+  for (const name of ['default','left','right']) {
+    const state = join(home,'workers',name), project = join(home,name);
+    const token = randomUUID(), storeId = randomUUID(), ids = [randomUUID(),randomUUID()];
+    const ledger = join(state,'ledger.json');
+    for (const dir of [project,state]) mkdirSync(dir,{recursive:true});
+    const task = {taskId:'created-'+name, projectId:name, nativeSessionId:ids[0], engineId:engine,
+      state:'SUCCEEDED', quiescent:true, sharedSession:true, createdAt:new Date().toISOString(), cwd:project};
+    writeFileSync(ledger, JSON.stringify({storeId,tasks:{[task.taskId]:task}}));
+    for (const [i,id] of [...ids,randomUUID()].entries()) {
+      const text = i === 2 ? 'You are answering a side question about hidden' : name+' sample '+i;
+      if (engine === 'codex') writeFileSync(join(directory,'rollout-'+id+'.jsonl'), codexRollout(id,project,'codex_cli_rs',text));
+      else writeFileSync(join(directory,id+'.jsonl'), claudeTranscript(id,project,'sdk-cli',text));
+    }
+    const options = {script:HOST,engine,project,state,cwd:home,
+      args:['serve','--engine',engine,'--state',state,'--project',project,'--project-id',name,
+        '--executable',process.execPath,...(name==='default'?['--phone-default','1']:[])],
+      env:{HOME:home,USERPROFILE:home,PATH:home,WORKER_LOCAL_TOKEN:token}};
+    const slot = await pool.add(options);
+    const stamp = () => statSync(ledger,{bigint:true}).ctimeNs;
+    const call = async (path, headers={}, body) => {
+      const res = await fetch(pool.url+'/local/v1/'+path, {
+        method:body?'POST':'GET', body:body && JSON.stringify(body),
+        headers:{authorization:'Bearer '+token,'x-worker-local-store':storeId,...headers}});
+      return {status:res.status, data:await res.json()};
+    };
+    const query = 'engine='+engine+'&projectId='+name;
+    const page = (suffix='',headers) => call('history?'+query+suffix,headers);
+    projects.push({name,ids,query,page,call,slot,ledger,options,stamp,initial:stamp()});
+  }
+  children.length = 0;
+  return {pool, projects, children};
+}
+
+for (const engine of ['codex','claude']) {
+  test(engine+' concurrent parked lists match live pagination, scope, task bindings and search', async t => {
+    const {pool, projects:[primary,left,right], children} = await parkedProjects(t,engine);
+    // Re-register from disk, without starting an execution process.
+    assert.ok(await left.slot.retire());
+    left.slot = await pool.add(left.options);
+    const first = await Promise.all([primary.page('&memberHistory=1'),left.page('&limit=1'),right.page('&limit=1')]);
+    assert.equal(first[0].status,200);
+    assert.deepEqual(children.sort(), ['history-reader','serve']);
+    assert.equal(primary.slot.status,'running');
+    const [l,r] = first.slice(1);
+    assert.ok(await primary.slot.park(true));
+    const pages = await Promise.all([primary.page(),left.page('&limit=1&cursor='+l.data.pages[0].cursor),
+      right.page('&limit=1&cursor='+r.data.pages[0].cursor),left.page('&limit=1&cursor='+r.data.pages[0].cursor),
+      right.page('&q=sample+0'),left.page('&q=right')]);
+    assert.equal(pages[3].status,400);
+    assert.equal(pages[3].data.code,'INVALID_REQUEST');
+    assert.deepEqual(pages[4].data.items.map(row=>row.id),[right.ids[0]]);
+    assert.deepEqual(pages[5].data.items,[]);
+    assert.ok(await primary.slot.park(true));
+    await Promise.all([primary.page(),left.page('&limit=20'),right.page('&limit=20')]);
+    for (const [i,p] of [left,right].entries()) {
+      const rows = [...first[i+1].data.items,...pages[i+1].data.items];
+      assert.deepEqual(rows.map(row=>row.id).sort(),[...p.ids].sort());
+      assert.equal(rows.find(row=>row.id===p.ids[0]).originTaskId,'created-'+p.name);
+      assert.equal(rows.find(row=>row.id===p.ids[1]).taskId,undefined);
+      assert.equal(p.stamp(),p.initial);
+      assert.equal(p.slot.status,'sleeping');
+      const path = 'history/sessions/'+p.ids[0]+'?'+p.query;
+      const open = path+'&display=control&turnStatus=1&memberHistory=1';
+      const transcript = await p.call(open);
+      const older = await p.call(path+'&before=2');
+      assert.equal(transcript.status,200);
+      assert.ok(transcript.data.items.some(row=>row.text.includes(p.name+' sample 0')));
+      assert.equal(transcript.data.historyTurn.task,'created-'+p.name);
+      assert.equal(p.slot.status,'sleeping');
+      assert.equal(p.stamp(),p.initial);
+      // Live reads always wake the dedicated worker, even for a listed row.
+      assert.equal((await p.call(path+'&after=0')).status,200);
+      assert.equal(p.slot.status,'running');
+      assert.deepEqual(await p.call(open),transcript);
+      assert.deepEqual(await p.call(path+'&before=2'),older);
+      assert.deepEqual(await p.page('&limit=1'),first[i+1]);
+      assert.deepEqual(await p.page('&limit=1&cursor='+first[i+1].data.pages[0].cursor),pages[i+1]);
+    }
+    assert.equal(children.filter(cmd=>cmd==='history-reader').length,1);
+  });
+}
+
+test('pool refuses unauthorized, reserved and replaced stores and falls back on a failed reader', async t => {
+  const {projects:[primary,left,right], children} = await parkedProjects(t,'codex',{onChild(child) {
+    if (child.spawnargs[2]==='history-reader') child.kill();
+  }});
+  assert.equal((await left.page('',{authorization:'Bearer unknown'})).status,401);
+  assert.equal((await left.page('',{'x-worker-local-store':'other'})).status,409);
+  const lease = {operationId:'park-test'};
+  assert.equal((await left.call('update-reservation',{},lease)).data.state,'held');
+  assert.equal((await left.page()).data.code,'UPDATE_RESERVED');
+  assert.equal((await left.call('update-reservation/release',{},lease)).data.state,'released');
+  assert.deepEqual(children,[]);
+  const replacement = JSON.stringify({storeId:'other', tasks:{}});
+  writeFileSync(right.ledger,replacement);
+  const results = await Promise.all([primary.page(),left.page(),right.page()]);
+  assert.deepEqual(results.map(r=>r.status),[200,200,503]);
+  assert.deepEqual(results[1].data.items.map(row=>row.id).sort(),[...left.ids].sort());
+  assert.equal(readFileSync(right.ledger,'utf8'), replacement);
+  assert.ok(children.includes('history-reader'));
+  assert.equal(left.slot.status,'running');
+});
+
+test('single, owner, and desktop reads stay warm and the shared reader exits when idle', async t => {
+  const {once} = await import('node:events');
+  let exit;
+  const {projects:[primary,left,right], children} = await parkedProjects(t,'codex',{idleMs:100,onChild(child) {
+    if (child.spawnargs[2]==='history-reader') exit = once(child,'exit',{signal:AbortSignal.timeout(3000)});
+  }});
+  assert.equal((await left.page()).status,200);
+  assert.deepEqual(children,['serve']);
+  assert.ok(await left.slot.park(true));
+  await Promise.all([right.page(),primary.page('&memberHistory=1'),left.call('history?linkQuery=1&limit=10')]);
+  assert.deepEqual(children,['serve','serve','serve','serve']);
+  assert.ok(await right.slot.park(true));
+  assert.ok(await left.slot.park(true));
+  await Promise.all([left.page(),right.page()]);
+  assert.ok(exit);
+  await exit;
+  assert.equal(right.slot.status,'sleeping');
+});
+
+test('image harvesting and oversized transcripts keep the dedicated worker path', async t => {
+  const {projects:[primary,left,right]} = await parkedProjects(t,'codex');
+  await Promise.all([primary.page(),left.page(),right.page()]);
+  assert.equal(left.slot.status,'sleeping');
+  assert.equal(right.slot.status,'sleeping');
+  const root = join(left.options.cwd,'.codex');
+  mkdirSync(join(root,'generated_images',left.ids[0]),{recursive:true});
+  const {appendFileSync} = await import('node:fs');
+  appendFileSync(join(root,'sessions','rollout-'+right.ids[0]+'.jsonl'),' '.repeat(8*1024*1024));
+  for (const p of [left,right]) {
+    const transcript = await p.call('history/sessions/'+p.ids[0]+'?'+p.query);
+    assert.equal(transcript.status,200);
+    assert.equal(p.slot.status,'running');
+    assert.ok(transcript.data.items.some(row=>row.text.includes(p.name+' sample 0')));
+  }
+});
