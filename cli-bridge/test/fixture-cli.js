@@ -189,6 +189,10 @@ if (conf.desktopReply) {
   emit({ type: 'queued' });
   emit({ type: 'delta', text: conf.desktopReply });
   emit({ type: 'result', subtype: 'success', session_id: sid, result: conf.desktopReply });
+  if (conf.exitGate) {
+    setInterval(() => { if (!existsSync(conf.exitGate)) process.exit(0); }, 25);
+    return;
+  }
   process.exit(0);
 }
 const done = () => {

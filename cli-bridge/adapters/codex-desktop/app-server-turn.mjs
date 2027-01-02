@@ -93,7 +93,9 @@ for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
 }
 
 async function openServer() {
-  const child = spawn(codex, ['app-server'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  // Do not pass the adapter's stderr handle to long-lived server descendants.
+  const child = spawn(codex, ['app-server'], { stdio: ['pipe', 'pipe', 'pipe'] });
+  child.stderr.pipe(process.stderr, { end: false });
   child.on('error', (e) => done('error', `codex app-server 启动失败：${e.message}`));
   child.on('exit', (code) => { if (active === child) done('error', `codex app-server 中途退出（code ${code}）`); });
 

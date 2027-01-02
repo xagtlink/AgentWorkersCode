@@ -1633,6 +1633,36 @@ test('codex-desktop phone re-adoption binds files to the new task only', async (
   } finally { h.close(); }
 });
 
+test('codex-desktop releases a completed turn when a descendant holds the adapter pipes', async () => {
+  const h = await serve({}, null, 'codex-desktop');
+  try {
+    const exitGate = join(h.state, 'exit-gate');
+    writeFileSync(exitGate, 'hold');
+    h.setConf({ desktopReply: 'finished', pipeHoldMs: 5000, exitGate });
+    const run = await h.launch('complete with inherited pipes');
+    assert.equal(run.status, 200, run.text);
+    const id = run.body.taskId;
+    await wait(async () => (await h.facts(id)).output === 'finished');
+    assert.equal((await h.facts(id)).quiescent, false);
+    assert.equal((await h.call('/local/v1/update-reservation', { operationId: 'still-running' })).body.state, 'busy');
+    rmSync(exitGate);
+    await wait(async () => (await h.facts(id)).quiescent, 60, 25);
+    const facts = await h.facts(id);
+    assert.equal(facts.state, 'SUCCEEDED');
+    const update = { operationId: 'desktop-update' };
+    assert.equal((await h.call('/local/v1/update-reservation', update)).body.state, 'held');
+    assert.equal((await h.call('/local/v1/update-reservation/release', update)).body.state, 'released');
+    h.setConf({ desktopReply: 'next', sessionId: facts.nativeSessionId });
+    const next = await h.call(`/local/v1/tasks/${id}/messages`, {
+      requestKey: 'next-turn', kind: 'NATIVE_FOLLOW_UP', content: 'another turn', ...pins(facts),
+    });
+    assert.equal(next.status, 200, next.text);
+    await h.quiescent(id);
+    assert.equal((await h.facts(id)).output, 'next');
+  } finally { h.close(); }
+});
+
+
 test('codex-desktop follow-up keeps its execution unknown when only queued', async () => {
   const h = await serve({}, null, 'codex-desktop');
   try {
