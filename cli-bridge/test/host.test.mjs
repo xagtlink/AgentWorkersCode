@@ -664,17 +664,27 @@ test('shared Codex history stays in the registered workspace and supports increm
         one:{nativeSessionId:outside, engineId:'codex', taskId:'original', projectId:'other'},
         two:{nativeSessionId:outside, engineId:'codex', taskId:'later', projectId:'other', adoption:{sessionId:outside},
           createdAt:'2025-04-01T10:00:00Z',sharedSession:true,state:'RUNNING'},
+        unrelated:{nativeSessionId:outside,engineId:'codex',taskId:'unrelated',projectId:'other',
+          nativeStore:'b'.repeat(64),createdAt:'2030-01-01T00:00:00Z',sharedSession:true,state:'CANCELLED'},
         stale:{nativeSessionId:outside,engineId:'codex',taskId:'stale',projectId:'other',adoption:{sessionId:outside},
           createdAt:'2025-03-01T10:00:00Z',sharedSession:true},
       }}));
-      const cross = (await h.call('/local/v1/history?' + query + '&memberHistory=1')).body.items.find(row=>row.id===outside);
+      const old = (await h.call('/local/v1/history?' + query + '&memberHistory=1')).body.items.find(row=>row.id===outside);
+      assert.equal(old.nativeStore,undefined);
+      const cross = (await h.call('/local/v1/history?' + query + '&memberHistory=1&historyLocator=1')).body.items.find(row=>row.id===outside);
       assert.deepEqual(cross.historyOrigin,{store:'second',project:'other',task:'original'});
+      assert.match(cross.nativeStore,/^[a-f0-9]{64}$/);
+      assert.equal(cross.nativeReadable,false);
       const turn = {store:'second',project:'other',task:'later'};
       assert.equal(cross.runState,'RUNNING');
       assert.equal(cross.live,true);
       assert.equal(cross.historyTurn,undefined);
       const transcript = '/local/v1/history/sessions/' + outside + '?' + query + '&hostSession=1';
-      assert.deepEqual((await h.call(transcript + '&memberHistory=1')).body.historyTurn,turn);
+      assert.deepEqual((await h.call(transcript + '&memberHistory=1&nativeStore='+cross.nativeStore)).body.historyTurn,turn);
+      const drift = await h.call(transcript + '&nativeStore=' + 'a'.repeat(64));
+      assert.equal(drift.status,409);
+      assert.equal(drift.body.code,'LOCAL_SOURCE_IDENTITY_CHANGED');
+      assert.equal((await h.call(transcript.replace('&hostSession=1','') + '&nativeStore='+cross.nativeStore)).status,409);
       assert.equal((await h.call(transcript)).body.historyTurn,undefined);
       assert.equal(cross.source,'phone');
       assert.equal(cross.taskId,undefined);
