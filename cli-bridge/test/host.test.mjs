@@ -249,6 +249,41 @@ const writeClaudeSession = (home, uuid, cwd) => {
     JSON.stringify({ type: 'user', cwd, message: { role: 'user', content: [{ type: 'text', text: 'original user turn' }] } }) + '\n'
     + JSON.stringify({ type: 'assistant', cwd, message: { role: 'assistant', content: [{ type: 'text', text: 'original assistant turn' }] } }) + '\n');
 };
+test('Mac peer control checks the paused turn and original directory across restarts',
+  { skip: process.platform !== 'darwin' }, async () => {
+    const h = await serve();
+    try {
+      const hold = join(h.state, 'hold'), sid = randomUUID();
+      writeFileSync(hold, '');
+      writeClaudeSession(h.home, sid, h.project);
+      h.setConf({ hold, sessionId: sid });
+      const launch = await h.launch('shared', { sharedSession: true });
+      assert.equal(launch.status, 200, launch.text);
+      const id = launch.body.taskId, path = '/local/v1/tasks/' + id;
+      await wait(async () => (await h.facts(id)).nativeSessionId === sid);
+      const facts = await h.facts(id);
+      assert.equal(facts.memberControl, undefined);
+      assert.equal((await h.call(path + '?memberInputs=1')).body.memberControl, 'member-turn/1');
+      const command = (intent, extra = {}) => h.call(path + '/commands', {
+        requestKey: randomUUID(), ...pins(facts), intent, memberControl: 'member-turn/1', ...extra,
+      });
+      assert.equal((await command('PAUSE', { targetCommandId: 'stale' })).status, 409);
+      assert.equal((await command('PAUSE')).status, 200);
+      await h.quiescent(id);
+      await h.restart();
+      assert.equal((await command('RESUME', { nativeTurnId: 'stale' })).status, 409);
+      writeClaudeSession(h.home, sid, h.home);
+      const moved = await command('RESUME');
+      assert.equal(moved.status, 409, moved.text);
+      assert.match(moved.text, /WORKSPACE_CHANGED/);
+      writeClaudeSession(h.home, sid, h.project);
+      const resumed = await command('RESUME');
+      assert.equal(resumed.status, 200, resumed.text);
+      assert.equal((await command('RESUME')).status, 409);
+      assert.equal((await command('PAUSE')).status, 409);
+    } finally { h.close(); }
+  });
+
 const writeCodexSession = (home, uuid) => {
   const dir = join(home, '.codex', 'sessions');
   mkdirSync(dir, { recursive: true });
