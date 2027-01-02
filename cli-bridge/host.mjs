@@ -4689,6 +4689,20 @@ function pendingTurnInput(t, q) {
     && (q.expiresAt ?? q.toolReview?.expiresAt ?? Infinity) > Date.now();
 }
 
+// A peer phone can act only on the latest shared CLI turn. Do the sibling
+// lookup only when there is a pending card, and repeat it at dispatch.
+function memberInputs(t) {
+  if (process.platform !== 'darwin' || !['codex','claude'].includes(ENGINE) ||
+      !t.sharedSession || t.isBranch || t.botMcp || t.botExecution || !t.nativeSessionId ||
+      t.additionalWorkspaces?.length || !t.currentCommandId || !t.generation) return [];
+  const cards = Object.values(t.inputRequests ?? {}).filter(q => pendingTurnInput(t,q) &&
+    q.nativeSessionId === t.nativeSessionId && !q.toolReview &&
+    ['confirm','input','editor','select','item/requestApproval'].includes(q.method));
+  if (!cards.length) return [];
+  const ref = phoneSessionOrigins(ledger,STATE_DIR).turns.get(t.nativeSessionId)?.ref;
+  return ref?.store === ledger.storeId && ref.project === PROJECT_ID && ref.task === t.taskId ? cards : [];
+}
+
 function workbenchRequests(t, includeExternal = false) {
   const rows = Object.values(t?.inputRequests ?? {}).filter(q => pendingTurnInput(t, q)
     && (includeExternal || !(t.botExecution && q.toolReview)));
@@ -6102,7 +6116,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     if (method === 'GET' && rest.length === 2) {
       const model = t.nativeSessionId
         ? historyModelFacts(t.engineId, t.nativeSessionId, await modelSessionFile(t.engineId, t.nativeSessionId)) : {};
-      return { ...facts(t), ...model, ...(managed ? { inboxRevision } : {}) };
+      return { ...facts(t), ...model, ...(managed ? { inboxRevision } : {}),
+        ...(query.get('memberInputs') === '1' ? {memberInputs:memberInputs(t)} : {}) };
     }
     if (method === 'GET' && rest.length === 3) {
       if (sub === 'output') {
@@ -6554,6 +6569,12 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         };
       }
       if (!pendingTurnInput(t, q)) fail('NATIVE_INPUT_EXPIRED', 409);
+      if (body.memberInput === true) {
+        if (body.generation !== t.generation || body.nativeSessionId !== t.nativeSessionId ||
+            (body.nativeTurnId ?? null) !== (t.nativeTurnId ?? null) || body.targetCommandId !== t.currentCommandId)
+          fail('NATIVE_TARGET_CHANGED', 409);
+        if (!memberInputs(t).includes(q)) fail('NATIVE_INPUT_EXPIRED', 409);
+      }
       if (body.botReview && (!t.botExecution || !q.toolReview || !['phone','controller'].includes(body.botReview.actor)
           || body.generation !== t.generation || body.nativeSessionId !== t.nativeSessionId
           || body.nativeTurnId !== t.nativeTurnId || body.targetCommandId !== t.currentCommandId)) fail('NATIVE_TARGET_CHANGED', 409);
