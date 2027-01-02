@@ -2501,6 +2501,16 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
   // still follows, so the round lands as an honest FAILED verdict.
   child.on('error', (e) => { stderr += `${e.message ?? e}\n`; });
   child.stderr.on('data', (d) => { lastActivity = Date.now(); stderr += d; if (stderr.length > 8192) stderr = stderr.slice(-8192); });
+  // A descendant can keep stdio open past adapter exit. A complete desktop
+  // success row and clean exit (in either order) let us close our pipe ends.
+  // Keep the single close handler and the normal fence for all other turns.
+  const releaseCompletedDesktop = () => {
+    if (child.exitCode !== 0 || !ownsTurn() || !t.desktopDelivery ||
+        t.state !== 'RUNNING' || t.stalled || t.pendingVerdict !== 'SUCCEEDED') return;
+    child.stdout.destroy();
+    child.stderr.destroy();
+  };
+  if (t.desktopDelivery) child.once('exit', releaseCompletedDesktop);
   let buf = '';
   child.stdout.setEncoding('utf8').on('data', (d) => {
     lastActivity = Date.now();
@@ -2528,6 +2538,7 @@ const dispatch = (t, instruction, requestKey, displayText, materials = [], route
       if (verdict) t.pendingVerdict = verdict;
       t.updatedAt = now();
     }
+    if (t.desktopDelivery) releaseCompletedDesktop();
     if (buf.length > (1 << 20)) buf = buf.slice(-(1 << 20));
   });
   child.on('close', (code) => {
