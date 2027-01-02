@@ -1459,11 +1459,26 @@ function sessionDirectoryAllowed(cwd, hostSession, project = PROJECT_DIR, isolat
 
 function inRegisteredProject(cwd) { return inProject(cwd, PROJECT_DIR); }
 
-function inProject(cwd, project) {
+function withinProject(root, directory) {
+  const path = relative(root, directory);
+  return path !== '..' && !path.startsWith('..' + sep) && !isAbsolute(path);
+}
+
+function inProject(cwd, project, directories) {
   if (!cwd || !project || !isAbsolute(cwd)) return false;
   try {
-    const path = relative(realpathSync(project), realpathSync(cwd));
-    return path !== '..' && !path.startsWith('..' + sep) && !isAbsolute(path);
+    // A batch has already checked that each registered root is canonical.
+    // Reuse a resolved candidate only to skip unrelated roots. Recheck both
+    // real paths for every positive match, including symlinks and subfolders.
+    if (directories) {
+      let candidate = directories.get(cwd);
+      if (!candidate) {
+        candidate = realpathSync(cwd);
+        if (directories.size < 1024) directories.set(cwd, candidate);
+      }
+      if (!withinProject(project, candidate)) return false;
+    }
+    return withinProject(realpathSync(project), realpathSync(cwd));
   } catch { return false; }
 }
 
@@ -1739,21 +1754,65 @@ if (cmd === 'history-reader') {
   // IPC only. Never enter serve initialization (recovery, writes, terminals,
   // credentials or HTTP). The parent supplies a previously parked binding.
   if (!pooledHistory || !fileListing || STATE_DIR || PROJECT_DIR || TOKEN) process.exit(2);
+  // All projects in a batch start at the same native head. Give each
+  // projection its own iterator, sharing one lazy read per candidate slice.
+  async function projectPages(bindings, term) {
+    const store = nativeHistoryStore(ENGINE);
+    const claimed = fileClaimsFor(ENGINE, true);
+    if (!store || !claimed.scope || bindings.some(b => b.nativeStore !== store || b.isolated)) return;
+    const source = historySlices(ENGINE, undefined, claimed, store);
+    let index = -1, pending;
+    // The projections below consume synchronously between slices. A slow
+    // projection must never skip a slice if this changes in the future.
+    async function* slices() {
+      for (let i = 0; ; i++) {
+        if (i < index) throw Error('RETRY_HISTORY');
+        if (i > index) { index = i; pending = source.next(); }
+        const step = await pending;
+        if (step.done) return;
+        yield step.value;
+      }
+    }
+    const batch = {slices, ledgers:new Map(), directories:new Map()};
+    let remaining = 900000;
+    const pages = await Promise.all(bindings.map(async binding => {
+      try {
+        const reader = parkedReader(binding);
+        if (!reader) return;
+        const params = new URLSearchParams({engine:ENGINE, projectId:binding.registeredId, limit:'20'});
+        if (term) params.set('q', term);
+        const page = await reader.list(params, batch);
+        const bytes = Buffer.byteLength(JSON.stringify(page));
+        if (bytes <= remaining) {
+          remaining -= bytes;
+          return page;
+        }
+      } catch { return undefined; }
+    }));
+    if (nativeHistoryStore(ENGINE) === store) return pages;
+  }
+  function parkedReader(binding) {
+    const {state, project, storeId} = binding;
+    const ledger = JSON.parse(readFileSync(join(state, 'ledger.json'), 'utf8'));
+    if (!binding.isolated && ledger.storeId === storeId && realpathSync(project) === project &&
+        Object.values(ledger.tasks).every(canParkTask)) return historyFor({...binding, ledger, parked:true});
+  }
   const channel = 'parked-history/1';
   process.on('message', async msg => {
     if (msg?.channel !== channel) return;
     const {id, binding, search, sessionId} = msg;
     let result;
     try {
-      const {state, project, storeId} = binding;
-      const query = new URLSearchParams(search);
-      const ledger = JSON.parse(readFileSync(join(state, 'ledger.json'), 'utf8'));
-      if (!binding.isolated && query.has('projectId') && ledger.storeId === storeId &&
-          realpathSync(project) === project && Object.values(ledger.tasks).every(canParkTask)) {
-        const reader = historyFor({...binding, ledger, parked:true});
-        const body = sessionId ? await reader.session(sessionId, query)
-          : !query.has('memberHistory') && await reader.list(query);
-        if (body) result = {status:200, body};
+      if (Array.isArray(binding)) {
+        result = await projectPages(binding, search);
+      } else {
+        const query = new URLSearchParams(search);
+        const reader = parkedReader(binding);
+        if (reader && query.has('projectId')) {
+          const body = sessionId ? await reader.session(sessionId, query)
+            : !query.has('memberHistory') && await reader.list(query);
+          if (body) result = {status:200, body};
+        }
       }
     } catch (error) {
       if (error.status === 400 && error.code === 'INVALID_REQUEST') result = {status:400, body:{code:error.code}};
@@ -4249,7 +4308,7 @@ const preflight = () => {
 
 // Keep only index metadata, including the short handoff title, never transcripts or permissions.
 // A ledger replacement or in-place update invalidates the affected worker.
-function phoneSessionOrigins(ledger, state) {
+function phoneSessionOrigins(ledger, state, batch) {
   const nativeStore = nativeHistoryStore(ENGINE);
   const phoneIds = new Set(), desktopPhoneIds = new Set();
   const creators = new Map(), turns = new Map(), handoffs = new Map();
@@ -4282,11 +4341,19 @@ function phoneSessionOrigins(ledger, state) {
   };
   add(extract(ledger));
   const parent = dirname(state), current = join(state, 'ledger.json');
+  // Snapshot sibling metadata once per directory for this request. The
+  // local ledger still takes precedence independently in each projection.
+  const prior = batch?.ledgers.get(parent);
+  if (prior) {
+    for (const [path,rows] of prior) if (path !== current) add(rows);
+    return { phoneIds, desktopPhoneIds, creators, turns, handoffs, nativeStore };
+  }
+  const snapshot = batch && new Map();
   const seen = new Set();
   try {
     for (const worker of readdirSync(parent)) {
       const path = join(parent, worker, 'ledger.json');
-      if (path === current) continue;
+      if (path === current) { snapshot?.set(path,extract(ledger)); continue; }
       try {
         const st = statSync(path, { bigint: true });
         const version = [st.dev, st.ino, st.ctimeNs, st.mtimeNs, st.size].join(':');
@@ -4296,10 +4363,12 @@ function phoneSessionOrigins(ledger, state) {
           siblingOrigins.set(path, record);
         }
         seen.add(path);
+        snapshot?.set(path,record.rows);
         add(record.rows);
       } catch { /* Not a readable worker ledger. */ }
     }
   } catch { /* Workers parent unavailable. */ }
+  batch?.ledgers.set(parent,snapshot);
   for (const path of siblingOrigins.keys()) if (!seen.has(path)) siblingOrigins.delete(path);
   return { phoneIds, desktopPhoneIds, creators, turns, handoffs, nativeStore };
 }
@@ -4975,14 +5044,14 @@ function historyFor({ledger, state, project, registeredId, isolated, compact, pa
     };
   }
 
-  async function list(query) {
+  async function list(query, batch) {
     // Windows canonicalization can dominate a scan across many repeated
     // foreign directories. Memoize only misses for this page. Never reuse a
     // positive directory check, even for another row in the same response.
     const missed = process.platform === 'win32' && fileListing ? new Set() : null;
     const inWorkspace = cwd => {
       if (missed?.has(cwd)) return false;
-      if (inProject(cwd, project)) return true;
+      if (inProject(cwd, project, batch?.directories)) return true;
       if (missed && missed.size < 1024 && cwd?.length <= 1024) missed.add(cwd);
       return false;
     };
@@ -5012,7 +5081,7 @@ function historyFor({ledger, state, project, registeredId, isolated, compact, pa
       .some(value => value.toLowerCase().includes(needle));
     const items = [];
     const pages = [];
-    const origins = phoneSessionOrigins(ledger, state);
+    const origins = phoneSessionOrigins(ledger, state, batch);
     // Only the authenticated gateway can request this projection. Include
     // provenance, never a sibling task binding or its file capabilities.
     const memberHistory = shared && query.get('memberHistory') === '1';
@@ -5077,13 +5146,13 @@ function historyFor({ledger, state, project, registeredId, isolated, compact, pa
         }
       } else {
         const share = shared && pooledHistory && (engine === 'codex' || engine === 'claude');
-        const claimed = fileClaimsFor(engine, share);
+        const claimed = batch ? null : fileClaimsFor(engine, share);
         const ownerOf = await historyOwnerLookup(engine);
-        const store = claimed.scope && origins.nativeStore;
+        const store = claimed?.scope && origins.nativeStore;
         const seen = new Set();
         const eligible = id => !seen.has(id) && (shared || !phoneIds.has(id)) &&
           (engine !== 'claude' || !desktopPhoneIds.has(id));
-        const reader = historySlices(engine, before, claimed, store, eligible);
+        const reader = batch ? batch.slices() : historySlices(engine, before, claimed, store, eligible);
         for await (const slice of reader) {
           for (const row of slice) {
             const { file, id, at, cwd, title, desktop } = row;
@@ -6612,7 +6681,8 @@ const listener = http.createServer((req, res) => {
     PORT = listener.address().port;
     process.on('disconnect', () => process.exit(0));
     const listing = fileListing && opt['idle-history'] === '1' && !existsSync(join(STATE_DIR, '..', 'adapters'))
-      ? {version:1, state:STATE_DIR, project:PROJECT_DIR, registeredId:PROJECT_ID, isolated:isolatedPhoneWorkspace, compact:!!compactionBinary}
+      ? {version:1, state:STATE_DIR, project:PROJECT_DIR, registeredId:PROJECT_ID, isolated:isolatedPhoneWorkspace, compact:!!compactionBinary,
+        ...(process.platform === 'darwin' ? {nativeStore:nativeHistoryStore(ENGINE)} : {})}
       : undefined;
     process.send({ ready: true, port: PORT, storeId: ledger.storeId, bootId: BOOT_ID, listing });
     return;
