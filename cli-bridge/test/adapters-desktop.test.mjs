@@ -737,7 +737,7 @@ test('pooled Codex workspaces share native slices, never workspace filters or a 
   const pool = await createWorkerPool({onChild(child) {
     trackFixtureChild(child);
     child.on('message', msg => {
-      if (msg?.channel === 'native-history/1' && msg.done) batches.push(msg.value);
+      if (msg?.channel === 'native-history/1' && msg.done && msg.value?.rows) batches.push(msg.value);
     });
   }});
   t.after(() => pool.close());
@@ -769,6 +769,103 @@ test('pooled Codex workspaces share native slices, never workspace filters or a 
   assert.deepEqual(await read[1]('&q=project+0'),[]);
   assert.deepEqual(await read[0]('&q=project+0'),[ids[0]]);
   assert.equal(batches.length,2);
+});
+
+test('Windows badges outlive file slices, expire and recover when a producer exits', async t => {
+  const {historyBroker, windowsBadges} = await import('../adapters/history-cache.mjs');
+  const {EventEmitter} = await import('node:events');
+  t.mock.timers.enable({apis:['Date'],now:1000});
+  const attach = historyBroker();
+  function worker() {
+    const child = new EventEmitter(), messages = [];
+    child.connected = true;
+    child.send = msg => messages.push(msg);
+    attach(child);
+    let next = 0;
+    return {
+      child, messages,
+      ask(key = windowsBadges) {
+        const msg = {channel:'native-history/1', key, id:String(++next)};
+        child.emit('message', msg);
+        return value => child.emit('message', {...msg,done:true,value});
+      },
+    };
+  }
+  const left = worker(), right = worker();
+  const finish = left.ask();
+  assert.ok(left.messages.pop().produce);
+  right.ask();
+  assert.equal(right.messages.length,0);
+  const value = ['a'.repeat(64)];
+  finish(value);
+  assert.deepEqual(right.messages.pop().value,value);
+  for (let i=0; i<130; i++) left.ask(i.toString(16).padStart(64,'0'))({rows:[]});
+  t.mock.timers.tick(7999);
+  right.ask();
+  assert.deepEqual(right.messages.pop().value,value);
+  t.mock.timers.tick(1);
+  left.ask();
+  assert.ok(left.messages.pop().produce);
+  right.ask();
+  left.child.emit('exit');
+  assert.equal(right.messages.pop().value,undefined);
+  right.ask()([]);
+  assert.ok(right.messages.pop().produce);
+});
+
+test('Windows pooled lists share only badge hashes and distinguish resumed, interactive and exec processes',
+  {skip:process.platform !== 'win32'}, async t => {
+  const {copyFileSync, realpathSync, utimesSync} = await import('node:fs');
+  const {randomUUID} = await import('node:crypto');
+  const {createWorkerPool} = await import('../adapters/worker-pool.mjs');
+  const {windowsBadges} = await import('../adapters/history-cache.mjs');
+  const home = realpathSync(fixtureDir(join(tmpdir(),'cb-badges-')));
+  const sessions = join(home, '.codex', 'sessions');
+  mkdirSync(sessions, {recursive:true});
+  // A copy of Node with a recognized image name. No installed vendor CLI.
+  const exe = join(home, 'codex-fixture.exe');
+  copyFileSync(process.execPath, exe);
+  const probes = [];
+  const pool = await createWorkerPool({onChild(child) {
+    trackFixtureChild(child);
+    child.on('message', msg => {
+      if (msg?.key === windowsBadges && msg.done) probes.push(msg.value);
+    });
+  }});
+  t.after(() => pool.close());
+  const read = [];
+  for (const name of ['resume','fresh workspace']) {
+    const project = join(home, name), state = join(home, 'states', name);
+    for (const dir of [state,project]) mkdirSync(dir,{recursive:true});
+    const ids = [randomUUID(),randomUUID()];
+    for (const [i,id] of ids.entries()) {
+      const file = join(sessions, 'rollout-'+id+'.jsonl');
+      writeFileSync(file,codexRollout(id,project,'codex_cli_rs','row '+i));
+      utimesSync(file,1700000000-i,1700000000-i);
+    }
+    const token = randomUUID();
+    await pool.add({engine:'codex', project, state, cwd:project, script:HOST,
+      args:['serve','--engine','codex','--state',state,'--project',project,'--executable',process.execPath],
+      env:{HOME:home,USERPROFILE:home,SystemRoot:process.env.SystemRoot,PATH:process.env.PATH,WORKER_LOCAL_TOKEN:token}});
+    const hold = (...args) => spawnFixture(exe,['-e','setTimeout(()=>{},60000)','--',...args],
+      {cwd:home,stdio:'ignore',windowsHide:true});
+    if (name === 'resume') {
+      hold('resume',ids[1]);
+      hold('exec','resume',ids[0]);
+    } else hold('-C',project);
+    read.push(async () => {
+      const res = await fetch(pool.url+'/local/v1/history?engine=codex&projectId=workspace&limit=20',
+        {headers:{authorization:'Bearer '+token}});
+      assert.equal(res.status,200);
+      const {items} = await res.json();
+      assert.deepEqual(items.map(row=>row.id),ids);
+      assert.deepEqual(items.map(row=>row.live),name==='resume' ? [false,true] : [true,false]);
+    });
+  }
+  await Promise.all(read.map(fn=>fn()));
+  await read[0]();
+  assert.equal(probes.length,1);
+  assert.ok(probes[0].length >= 2 && probes[0].every(hash=>/^[a-f0-9]{64}$/.test(hash)));
 });
 
 

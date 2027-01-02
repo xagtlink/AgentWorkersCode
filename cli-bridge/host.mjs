@@ -42,11 +42,11 @@ import http from 'node:http';
 import { opendir, lstat, realpath } from 'node:fs/promises';
 import { handoffPage, handoffQuery, logRows, materialRequest, queryMaterials } from './adapters/session-handoff.mjs';
 import { handoffType, unpack } from './adapters/handoff-zip.mjs';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { compactClaude } from './adapters/claude-compact.mjs';
 import { compactContext } from './adapters/codex/compact.mjs';
 import { sessionContext } from './adapters/context-usage.mjs';
-import { historyReader } from './adapters/history-cache.mjs';
+import { historyReader, windowsBadges } from './adapters/history-cache.mjs';
 import { randomUUID, createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync, renameSync, existsSync, readdirSync, lstatSync, realpathSync, openSync, readSync, closeSync, rmSync, copyFileSync, appendFileSync, statSync, createReadStream } from 'node:fs';
 import { join, resolve, relative, isAbsolute, sep, dirname, basename } from 'node:path';
@@ -1483,6 +1483,9 @@ const winLiveCliProcesses = (checkWriter = false) => {
     if (checkWriter) fail('MODEL_OVERRIDE_REQUIRES_IDLE',409);
     return [];
   }
+  return parseWindowsOwners(rows, checkWriter);
+};
+function parseWindowsOwners(rows, checkWriter) {
   const out = [];
   for (const p of Array.isArray(rows) ? rows : [rows]) {
     const name = String(p?.Name ?? ''), args = String(p?.CommandLine ?? '');
@@ -1495,7 +1498,56 @@ const winLiveCliProcesses = (checkWriter = false) => {
     out.push({ pid: Number(p.ProcessId), engine: proc.engine, sessionId, cwd: m?.[1] ?? m?.[2] ?? '' });
   }
   return out;
-};
+}
+
+// List badges only. Never use another worker's PID or its cached observation
+// to signal a process, authorize a write or decide whether a writer is idle.
+const badgeHash = (engine, field, value) => hashBytes(JSON.stringify([engine, field, value]));
+async function scanWindowsBadges() {
+  const shell = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const script = '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); '
+    + 'Get-CimInstance Win32_Process -ErrorAction Stop -Property Name,CommandLine '
+    + `-Filter "Name LIKE 'codex%' OR Name LIKE 'claude%' OR Name LIKE 'gemini%'" |`
+    + ' Select-Object Name,CommandLine | ConvertTo-Json -Compress';
+  return new Promise(resolve => {
+    execFile(shell, ['-NoProfile', '-NonInteractive', '-Command', script],
+      { encoding:'utf8', timeout:8000, windowsHide:true }, (error, stdout) => {
+        if (error || !stdout.trim()) return resolve([]);
+        try {
+          // Do not put raw paths, command lines, PIDs or session IDs on IPC.
+          const owners = parseWindowsOwners(JSON.parse(stdout), false);
+          resolve(owners.flatMap(({engine, sessionId, cwd}) =>
+            sessionId ? [badgeHash(engine, 'id', sessionId)] : cwd ? [badgeHash(engine, 'cwd', cwd)] : []));
+        } catch { resolve([]); }
+      });
+  });
+}
+
+async function historyOwnerLookup(engine) {
+  let badges;
+  const idOwners = new Map(), anonByCwd = new Map();
+  if (process.platform === 'win32' && pooledHistory && process.env.SystemRoot &&
+      ['codex','claude','gemini'].includes(engine)) {
+    badges = new Set(await pooledHistory(windowsBadges, scanWindowsBadges));
+  } else {
+    for (const o of liveCliProcesses()) {
+      if (o.engine !== engine) continue;
+      if (o.sessionId) { if (!idOwners.has(o.sessionId)) idOwners.set(o.sessionId, o); }
+      else if (o.cwd && !anonByCwd.has(o.cwd)) anonByCwd.set(o.cwd, o);
+    }
+  }
+  // An explicit resume id wins. A fresh CLI claims only the newest
+  // visible session in its working directory, independently on each list.
+  const claimed = new Set();
+  return (id, cwd) => {
+    if (badges?.has(badgeHash(engine, 'id', id))) return {};
+    if (idOwners.has(id)) return idOwners.get(id);
+    if (!cwd || claimed.has(cwd)) return null;
+    const owner = badges?.has(badgeHash(engine, 'cwd', cwd)) ? {} : anonByCwd.get(cwd);
+    if (owner) claimed.add(cwd);
+    return owner ?? null;
+  };
+}
 /** Short-TTL memo — the Windows CIM scan costs seconds and every engine's
  * /history asks for it; live badges tolerate a few seconds of staleness. */
 let liveProcsCache = { at: 0, key: '', rows: [] };
@@ -5017,17 +5069,7 @@ function historyFor({ledger, state, project, registeredId, isolated, compact, pa
       } else {
         const share = shared && pooledHistory && (engine === 'codex' || engine === 'claude');
         const claimed = fileClaimsFor(engine, share);
-        const liveOwners = liveCliProcesses().filter(p => p.engine === ENGINE);
-        // Two-tier liveness: owners exposing a session id mark exactly that
-        // session; id-less owners (fresh interactive runs) mark only the
-        // newest session file in their cwd — not every session that happens
-        // to share the directory.
-        const idOwners = new Map(), anonByCwd = new Map();
-        for (const o of liveOwners) {
-          if (o.sessionId) { if (!idOwners.has(o.sessionId)) idOwners.set(o.sessionId, o); }
-          else if (o.cwd && !anonByCwd.has(o.cwd)) anonByCwd.set(o.cwd, o);
-        }
-        const claimedCwds = new Map();
+        const ownerOf = await historyOwnerLookup(engine);
         const store = claimed.scope && origins.nativeStore;
         const seen = new Set();
         const eligible = id => !seen.has(id) && (shared || !phoneIds.has(id)) &&
@@ -5041,10 +5083,7 @@ function historyFor({ledger, state, project, registeredId, isolated, compact, pa
             try {
               if (!include(id, cwd)) continue;
               const source = phoneIds.has(id) ? 'phone' : desktop ? 'desktop' : 'cli';
-              let owner = idOwners.get(id) ?? null;
-              if (!owner && cwd && anonByCwd.has(cwd) && !claimedCwds.has(cwd)) {
-                owner = anonByCwd.get(cwd); claimedCwds.set(cwd, owner);
-              }
+              const owner = ownerOf(id, cwd);
               const item = { id, title, at: new Date(at).toISOString(), engine, source, cwd,
                 live: owner !== null,
                 ...(owner?.stopped ? { paused: true } : {}),
