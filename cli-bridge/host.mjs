@@ -79,6 +79,7 @@ const pooledHistory = managed && opt['history-cache'] === '1' ? historyReader() 
 let PORT = Number(opt.port ?? 0);
 const PROJECT_DIR = opt.project ? resolve(opt.project) : '';
 const PROJECT_ID = opt['project-id'] ?? 'workspace';
+const isolatedPhoneWorkspace = opt['phone-default'] === '1';
 const TOKEN = process.env.WORKER_LOCAL_TOKEN ?? '';
 const MAIL_SESSION = process.env.PAC_MEMBER_SESSION_FILE;
 const MEMBER_API = (process.env.PAC_MEMBER_API ?? '').replace(/\/+$/, '');
@@ -935,6 +936,22 @@ const sessionHead = async (file) => {
   } catch { return ''; }
 };
 
+/** First-words marker of our detached side-question turns — used to filter
+ * their session debris out of /local/v1/history. */
+const SIDE_QUESTION_MARK = 'You are answering a side question';
+// The one-time [Phone tools] note rides inside the spawned instruction —
+// the vendor file records it verbatim, so strip it anywhere the raw text
+// is surfaced (transcript rows AND derived titles).
+const stripPhoneTools = (text) => text.replace(/\n\n\[Phone tools\][\s\S]*$/, '');
+
+const fileSessionTitle = (file, firstText) => {
+  try {
+    const custom = JSON.parse(readFileSync(join(dirname(file), basename(file, '.jsonl'), 'custom-title.json'), 'utf8'));
+    if (typeof custom?.customTitle === 'string' && custom.customTitle) return custom.customTitle.slice(0, 512);
+  } catch { /* No user title. */ }
+  return firstText ? stripPhoneTools(firstText).slice(0, 80) : '';
+};
+
 /** First user message text in a decoded jsonl transcript — the same
  * predicate the history listing applies via transcriptMessages().find(),
  * but stops at the first hit instead of parsing every line of the file. */
@@ -1078,6 +1095,7 @@ const historyFiles = (engine, root) => {
   return out;
 };
 
+const hashBytes = (b) => createHash('sha256').update(b).digest('hex');
 /** Where each engine keeps its on-disk sessions. Gemini mirrors codex here —
  * its `chats/` trees live under tmp and carry no user prompts in filenames. */
 const SESSION_ROOTS = {
@@ -1146,15 +1164,19 @@ const sessionID = (file) => (basename(file).match(
   /([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/i
 ) ?? [])[1] ?? basename(file);
 const validSessionID = (id) => typeof id === 'string' && /^[0-9A-Za-z][0-9A-Za-z._-]{5,127}$/.test(id);
-const vendorFile = (engine, id) => {
+const vendorFile = (engine, id, parked = false) => {
   const root = SESSION_ROOTS[engine]?.();
   const claimed = fileClaimsFor(engine);
-  return root ? historyFiles(engine, root).find(file =>
-    sessionID(file) === id && lstatSync(file, { throwIfNoEntry: false })?.isFile()
-    // A file claimed by another adapter's surface is not ours to read or
-    // resume — route the request to the claiming engine's bridge.
-    && !claimed(id, decodeSession(file))
-  ) : undefined;
+  return root ? historyFiles(engine, root).find(file => {
+    if (sessionID(file) !== id) return false;
+    const stat = lstatSync(file, { throwIfNoEntry: false });
+    if (!stat?.isFile()) return false;
+    // A large decode belongs on the dedicated worker. Never skip ahead to
+    // another file with the same session id when deciding to fall back.
+    if (parked && (file.endsWith('.zst') || stat.size > 8 * 1024 * 1024)) fail('DEDICATED_READER_REQUIRED', 503);
+    // A file claimed by another adapter's surface is not ours to read or resume.
+    return !claimed(id, decodeSession(file));
+  }) : undefined;
 };
 // Cache only model facts. Polling and list refreshes can read the same native
 // transcript many times between turns.
@@ -1420,25 +1442,27 @@ const filesMcpSupported = ['codex', 'claude', 'codex-desktop', 'claude-desktop']
 
 // The gateway marks authenticated host continuations only. The directory
 // must come from the native record, never a phone path or the bridge default.
-function sessionDirectoryAllowed(cwd, hostSession) {
-  if (!hostSession) return inRegisteredProject(cwd);
+function sessionDirectoryAllowed(cwd, hostSession, project = PROJECT_DIR, isolated = isolatedPhoneWorkspace) {
+  if (!hostSession) return inProject(cwd, project);
   try {
     if (!cwd || !isAbsolute(cwd) || !statSync(cwd).isDirectory()) return false;
-    if (!isolatedPhoneWorkspace && process.platform !== 'win32') return true;
+    if (!isolated && process.platform !== 'win32') return true;
     // A host continuation can leave the default project, but cannot enter
     // another phone's reserved Sessions tree, including through a junction.
     const parent = join(homedir(), 'XAGT');
     if (!existsSync(parent)) return true;
     const [root] = relative(realpathSync(parent), realpathSync(cwd)).split(sep);
-    return !/^Sessions-[0-9a-f]{20}$/i.test(root) || (isolatedPhoneWorkspace && inRegisteredProject(cwd));
+    return !/^Sessions-[0-9a-f]{20}$/i.test(root) || (isolated && inProject(cwd, project));
   }
   catch { return false; }
 }
 
-function inRegisteredProject(cwd) {
-  if (!cwd || !PROJECT_DIR || !isAbsolute(cwd)) return false;
+function inRegisteredProject(cwd) { return inProject(cwd, PROJECT_DIR); }
+
+function inProject(cwd, project) {
+  if (!cwd || !project || !isAbsolute(cwd)) return false;
   try {
-    const path = relative(realpathSync(PROJECT_DIR), realpathSync(cwd));
+    const path = relative(realpathSync(project), realpathSync(cwd));
     return path !== '..' && !path.startsWith('..' + sep) && !isAbsolute(path);
   } catch { return false; }
 }
@@ -1645,6 +1669,50 @@ const injectTui = (name, text) => {
 // consults them — a directory scan with no side effects beyond registration.
 await loadAdapters();
 if (ENGINES[ENGINE]?.sharedSessions === true) sharedSessionsSupported = true;
+
+// Empty phone drafts have no process to recover. Use the same narrow
+// exception during startup and update admission.
+const idleDraft = t => t.draft === true && t.quiescent === true &&
+  t.state === 'PREPARING' && t.launchState === 'PREPARING' &&
+  typeof t.instruction === 'string' && !t.instruction.trim();
+
+const canParkTask = task => task.quiescent === true &&
+  (TERMINAL.has(task.state) || task.state === 'PAUSED' || idleDraft(task));
+
+// Shared only within a single engine and workers directory.
+const siblingOrigins = new Map();
+const live = new Map(); // taskId -> ChildProcess
+const fileListing = (ENGINE === 'codex' || ENGINE === 'claude') && !STORES[ENGINE];
+if (cmd === 'history-reader') {
+  // IPC only. Never enter serve initialization (recovery, writes, terminals,
+  // credentials or HTTP). The parent supplies a previously parked binding.
+  if (!pooledHistory || !fileListing || STATE_DIR || PROJECT_DIR || TOKEN) process.exit(2);
+  const channel = 'parked-history/1';
+  process.on('message', async msg => {
+    if (msg?.channel !== channel) return;
+    const {id, binding, search, sessionId} = msg;
+    let result;
+    try {
+      const {state, project, storeId} = binding;
+      const query = new URLSearchParams(search);
+      const ledger = JSON.parse(readFileSync(join(state, 'ledger.json'), 'utf8'));
+      if (!binding.isolated && query.has('projectId') && ledger.storeId === storeId &&
+          realpathSync(project) === project && Object.values(ledger.tasks).every(canParkTask)) {
+        const reader = historyFor({...binding, ledger, parked:true});
+        const body = sessionId ? await reader.session(sessionId, query)
+          : !query.has('memberHistory') && await reader.list(query);
+        if (body) result = {status:200, body};
+      }
+    } catch (error) {
+      if (error.status === 400 && error.code === 'INVALID_REQUEST') result = {status:400, body:{code:error.code}};
+      // Missing or changed state and reader failures require the regular bridge.
+    }
+    if (process.connected) process.send({channel, id, result}, () => {});
+  });
+  process.send({channel, ready:true});
+  await new Promise(resolve => process.once('disconnect', resolve));
+  process.exit(0);
+}
 
 // `detect` reports what each loaded adapter can see on this machine — resolved
 // binary for spawn engines, existing data dirs for stores. Hosts consume the
@@ -1953,12 +2021,6 @@ const save = () => {
   if (managed) inboxRevision = randomUUID();
 };
 
-// Empty phone drafts have no process to recover. Use the same narrow
-// exception during startup and update admission.
-const idleDraft = t => t.draft === true && t.quiescent === true &&
-  t.state === 'PREPARING' && t.launchState === 'PREPARING' &&
-  typeof t.instruction === 'string' && !t.instruction.trim();
-
 // A task left RUNNING by a dead process is unrecoverable — mark it so the
 // phone sees a terminal verdict instead of a frozen spinner. PAUSED rows are
 // the exception: pause means "the CLI session file survives, resume later" —
@@ -1987,7 +2049,6 @@ for (const rows of Object.values(ledger.sessionQuestions)) {
 }
 save();
 
-const live = new Map(); // taskId -> ChildProcess
 const acpActivity = new WeakMap(); // task -> row most recently updated by ACP
 let liveSeqCounter = 0; // bumped on every live-tail mutation; transcript polls echo it
 const now = () => new Date().toISOString();
@@ -2265,7 +2326,6 @@ const childEnv = (t) => {
 };
 // A task/adopted session's recorded cwd may have been deleted since — spawn
 // with a missing cwd fails ENOENT and looks like "engine unavailable".
-const isolatedPhoneWorkspace = opt['phone-default'] === '1';
 function spawnCwd(t) {
   const cwd = t.cwd || PROJECT_DIR;
   try {
@@ -2324,19 +2384,6 @@ function questionDirectory(body, previous, id, source) {
 // Headless models happily "ask" the user in plain chat text — the card
 // channel never fires — unless the instruction names the MCP tool. The flag
 // rides the ledger so a bridge restart doesn't re-announce mid-session.
-// The one-time [Phone tools] note rides inside the spawned instruction —
-// the vendor file records it verbatim, so strip it anywhere the raw text
-// is surfaced (transcript rows AND derived titles).
-const stripPhoneTools = (text) => text.replace(/\n\n\[Phone tools\][\s\S]*$/, '');
-
-const fileSessionTitle = (file, firstText) => {
-  try {
-    const custom = JSON.parse(readFileSync(join(dirname(file), basename(file, '.jsonl'), 'custom-title.json'), 'utf8'));
-    if (typeof custom?.customTitle === 'string' && custom.customTitle) return custom.customTitle.slice(0, 512);
-  } catch { /* No user title. */ }
-  return firstText ? stripPhoneTools(firstText).slice(0, 80) : '';
-};
-
 // The claude wording follows the approval lane: on the protocol lane the
 // native AskUserQuestion card is ours (permission_prompt forwards it to the
 // phone) so nothing is banned; off that lane headless AUQ fires into a void
@@ -2708,10 +2755,6 @@ const pauseTask = (t) => {
 
 const liveQuestions = new Map(); // questionId -> stop this attempt
 
-/** First-words marker of our detached side-question turns — used to filter
- * their session debris out of /local/v1/history. */
-const SIDE_QUESTION_MARK = 'You are answering a side question';
-
 // A thread belongs to exactly one source collection. Capture the source only on
 // the first turn; later turns add that thread's own exchanges to the prompt.
 const questionClock = new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23' });
@@ -3050,8 +3093,6 @@ const inventory = (cwd=PROJECT_DIR) => {
   try { walk(root, 0); } catch {}
   return map;
 };
-
-const hashBytes = (b) => createHash('sha256').update(b).digest('hex');
 
 // ---- task event feed (worker-events/1) --------------------------------------
 /** Append a worker-events/1 item to the task's retained event window. The
@@ -4154,14 +4195,9 @@ const preflight = () => {
   };
 };
 
-// Workspace candidates for the phone's session-create picker: the bridge
-// project first, then every workspace a ledger session was pinned to,
-// newest first. Deduped absolute dirs; a stale entry that vanished from
-// disk still lists (history honesty) but fails cwd validation at create.
 // Keep only index metadata, including the short handoff title, never transcripts or permissions.
 // A ledger replacement or in-place update invalidates the affected worker.
-const siblingOrigins = new Map();
-const phoneSessionOrigins = () => {
+function phoneSessionOrigins(ledger, state) {
   const nativeStore = nativeHistoryStore(ENGINE);
   const phoneIds = new Set(), desktopPhoneIds = new Set();
   const creators = new Map(), turns = new Map(), handoffs = new Map();
@@ -4193,12 +4229,12 @@ const phoneSessionOrigins = () => {
     }
   };
   add(extract(ledger));
-  const parent = dirname(STATE_DIR);
+  const parent = dirname(state), current = join(state, 'ledger.json');
   const seen = new Set();
   try {
     for (const worker of readdirSync(parent)) {
       const path = join(parent, worker, 'ledger.json');
-      if (path === LEDGER) continue;
+      if (path === current) continue;
       try {
         const st = statSync(path, { bigint: true });
         const version = [st.dev, st.ino, st.ctimeNs, st.mtimeNs, st.size].join(':');
@@ -4214,8 +4250,12 @@ const phoneSessionOrigins = () => {
   } catch { /* Workers parent unavailable. */ }
   for (const path of siblingOrigins.keys()) if (!seen.has(path)) siblingOrigins.delete(path);
   return { phoneIds, desktopPhoneIds, creators, turns, handoffs, nativeStore };
-};
+}
 
+// Workspace candidates for the phone's session-create picker: the bridge
+// project first, then every workspace a ledger session was pinned to,
+// newest first. Deduped absolute dirs; a stale entry that vanished from
+// disk still lists (history honesty) but fails cwd validation at create.
 const projects = () => {
   const seen = new Set();
   const out = [];
@@ -4272,8 +4312,8 @@ function reserveUpdate(path, body) {
     updateReservation = undefined;
     return { ...response, state: 'released' };
   }
-  const occupied = inFlight > 1 || live.size > 0 || liveQuestions.size > 0 || activeCompactions.size > 0 || terminals.busy() || Object.values(ledger.tasks).some(task =>
-    task.quiescent !== true || (!TERMINAL.has(task.state) && task.state !== 'PAUSED' && !idleDraft(task)));
+  const occupied = inFlight > 1 || live.size > 0 || liveQuestions.size > 0 || activeCompactions.size > 0 || terminals.busy() ||
+    !Object.values(ledger.tasks).every(canParkTask);
   if (occupied) {
     updateReservation = undefined;
     return { ...response, state: 'busy' };
@@ -4535,6 +4575,534 @@ function workbenchRequests(t, includeExternal = false) {
   return direct.length ? direct : rows.slice(0, 1);
 }
 
+// Both live workers and the pool's read-only child use the same page projection.
+// All workspace and task bindings are per request, including during async head reads.
+function historyFor({ledger, state, project, registeredId, isolated, compact, parked = false}) {
+  async function session(id, query, req) {
+    const engine = query.get('engine') ?? ENGINE;
+    // Only plain, project-local reads may run outside the serving worker.
+    // Unknown capabilities, live polls and side effects always go to serve.
+    if (parked && (!validSessionID(id) || engine !== ENGINE || query.get('projectId') !== registeredId ||
+        [...query.keys()].some(k => !['engine','projectId','hostSession','limit','before','display','memberHistory','turnStatus'].includes(k)) ||
+        (engine === 'codex' && existsSync(join(homedir(), '.codex', 'generated_images', id))))) return;
+    const running = () => parked ? null : liveTaskForSession(id);
+    const hostSession = query.get('hostSession') === '1';
+    const projectId = query.get('projectId');
+    const nativeStore = query.get('nativeStore');
+    if (nativeStore !== null) {
+      if (!hostSession || !projectId || nativeStore !== nativeHistoryStore(engine))
+        fail('LOCAL_SOURCE_IDENTITY_CHANGED', 409);
+      query.delete('nativeStore');
+    }
+    const after = query.has('after') ? Number(query.get('after')) : undefined;
+    // SQLite stores are shared local data — any bridge may serve a read;
+    // only the store's own bridge REPORTS them (see /local/v1/history).
+    if (!validSessionID(id) || !(engine === ENGINE || STORES[engine])
+        || projectId !== null && (!sharedSessionsSupported || projectId !== registeredId || engine !== ENGINE)) {
+      fail('INVALID_REQUEST', 400);
+    }
+    const limit = Number(query.get('limit') ?? 15);
+    const before = query.has('before') ? Number(query.get('before')) : undefined;
+    const wait = query.has('wait') ? Number(query.get('wait')) : undefined;
+    const liveSeq = query.has('liveSeq') ? Number(query.get('liveSeq')) : undefined;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 20
+        || before !== undefined && (!Number.isSafeInteger(before) || before < 1)
+        || after !== undefined && (projectId === null || before !== undefined || !Number.isSafeInteger(after) || after < 0)
+        || wait !== undefined && (after === undefined || !Number.isSafeInteger(wait) || wait < 1 || wait > 8)
+        || liveSeq !== undefined && (!Number.isSafeInteger(liveSeq) || liveSeq < 0)) fail('INVALID_REQUEST', 400);
+    const mobileDesktop = projectId !== null && engine === 'codex-desktop' && query.get('display') === 'control';
+    const reviewTurn = query.get('reviewTurn'), imageRef = query.get('imageRef'), imageIndex = query.get('imageIndex');
+    const textRef = query.get('textRef'), textIndex = query.get('textIndex');
+    if (textRef !== null || textIndex !== null) {
+      const keys = [...query.keys()];
+      if (!query.has('engine') || !/^(?:live|[1-9]\d{0,14})\.[a-f0-9]{64}$/.test(textRef ?? '')
+          || !/^(?:0|[1-9]\d?)$/.test(textIndex ?? '') || Number(textIndex) > 42
+          || new Set(keys).size !== keys.length || (query.has('display') && !mobileDesktop)
+          || keys.some(k => !['engine', 'projectId', 'hostSession', 'display', 'textRef', 'textIndex', 'linkQuery'].includes(k))) {
+        fail('INVALID_REQUEST', 400);
+      }
+    }
+    const variant = query.get('imageVariant');
+    if (variant !== null && (variant !== 'thumbnail' || imageIndex !== '0' || !imageRef ||
+        query.getAll('imageVariant').length !== 1)) fail('INVALID_REQUEST', 400);
+    const detail = reviewTurn !== null || imageRef !== null || imageIndex !== null;
+    if (detail && (!mobileDesktop || before !== undefined || after !== undefined || wait !== undefined
+        || (reviewTurn !== null && (!/^[\w.-]{1,128}$/.test(reviewTurn) || imageRef !== null || imageIndex !== null))
+        || (reviewTurn === null && (!/^[a-f0-9]{64}$/.test(imageRef ?? '') || !/^(?:0|[1-9]\d?)$/.test(imageIndex ?? ''))))) {
+      fail('INVALID_REQUEST', 400);
+    }
+    if (engine === 'grok' && !ENGINES[engine]?.available?.()) fail('DESKTOP_APP_NOT_RUNNING', 503);
+    const activeHistory = () => {
+      const task = engine === ENGINE && ENGINES[engine]?.liveHistory && running();
+      return task ? ENGINES[engine].liveHistory(task) : undefined;
+    };
+    const stored = activeHistory()?.row ?? await STORES[engine]?.row(id);
+    const claudeDesktop = engine === 'claude-desktop';
+    let file = !STORES[engine] ? vendorFile(engine, id, parked) :
+      mobileDesktop || claudeDesktop ? stored?.transcriptPath : undefined;
+    if (!file && !stored) fail('SESSION_NOT_FOUND', 404);
+    // Store adapters carry cwd on the session row itself; file engines read
+    // it out of the transcript. A missing cwd fails the project check.
+    let cwd;
+    if (projectId !== null) {
+      cwd = stored?.cwd ?? (file ? sessionCwd(file) : undefined);
+      if (parked && !inProject(cwd, project)) return;
+      if (!sessionDirectoryAllowed(cwd, hostSession, project, isolated)) fail('SESSION_NOT_FOUND', 404);
+      if (!parked) rememberMentionRoot(id, cwd);
+    }
+    // A readable archive need not have a working directory any more. Explain
+    // a failed host continuation without exposing its path or inventing a cwd.
+    let unavailable;
+    if (projectId === null && engine === 'codex' && file && before === undefined) {
+      const original = sessionCwd(file, await sessionHead(file));
+      if (original && isAbsolute(original)) {
+        try {
+          if (!statSync(original).isDirectory()) unavailable = 'WORKSPACE_UNAVAILABLE';
+        } catch { unavailable = 'WORKSPACE_UNAVAILABLE'; }
+      }
+    }
+    const envelope = { schemaVersion: 'worker-vendor-transcript/1', sessionId: id, engine,
+      ...(nativeStore ? {nativeStore} : {}),
+      ...(unavailable ? { continuationUnavailable: unavailable } : {}),
+      ...(projectId !== null ? { projectId, ...(compact ? { contextCompaction: true } : {}) } : {}),
+      ...(mobileDesktop ? { projection: desktopProjection } : {}) };
+    if (query.has('extensionsOnly')) {
+      if (projectId === null || !query.has('engine') || query.get('extensionsOnly') !== '1' ||
+          [...query.keys()].some(k => !['engine', 'projectId', 'extensionsOnly', 'hostSession'].includes(k))) fail('INVALID_REQUEST', 400);
+      if (!['codex', 'codex-desktop', 'claude', 'claude-desktop'].includes(engine)) fail('UNSUPPORTED_ENGINE', 422);
+      return { ...envelope, items: [], extensionsOnly: true, ...sessionExtensions(engine, cwd, homedir()) };
+    }
+    if (query.has('contextOnly')) {
+      if (projectId === null || query.get('contextOnly') !== '1' ||
+          [...query.keys()].some(k => !['engine', 'projectId', 'contextOnly', 'hostSession'].includes(k))) fail('INVALID_REQUEST', 400);
+      const usage = sessionContext(file ?? stored?.transcriptPath, engine, decodeSession);
+      return { ...envelope, items: [], contextOnly: true, ...(usage ? { contextUsage: usage } : {}) };
+    }
+    const listing = materialRequest(query, fail);
+    const handoff = listing ? { files: true } : handoffQuery(query, fail);
+    if (handoff) {
+      const load = async () => {
+        const source = file ?? (engine === 'codex-desktop' ? stored?.transcriptPath : undefined);
+        let rows;
+        let workspace = cwd ?? stored?.cwd;
+        if (source) {
+          const transcript = decodeSession(source);
+          if (!workspace && handoff.format === 'local') workspace = sessionCwd(source, transcript);
+          rows = logRows(transcript, handoff.files, source.endsWith('.json'));
+        } else if (STORES[engine]?.handoffRows) rows = await STORES[engine].handoffRows(id, handoff.files);
+        else rows = (activeHistory()?.messages ?? await STORES[engine]?.transcript(id, true, true))
+          ?.map(({role, text, kind, tool, occurredAt}) => ({ role, text, kind, tool, occurredAt }));
+        if (!rows) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
+        const tail = engine === ENGINE ? liveTail(id) : undefined;
+        if (tail?.kind === 'live' && tail.text && rows.at(-1)?.text !== tail.text) rows.push({ ...tail, role: 'assistant' });
+        if (!handoff.files) return { rows };
+        const tasks = engine === ENGINE ? Object.values(ledger.tasks).filter(t => t.nativeSessionId === id) : [];
+        const deliveries = Object.values(ledger.files).filter(f => tasks.some(t => t.taskId === f.taskId))
+          .map(f => fileExpired(f) ? { ...f, staged: undefined } : f);
+        return { rows, cwd: workspace, tasks, deliveries, uploads: ledger.materialUploads, artifactRoot: ART_DIR,
+          generatedDir: GENERATED_HARVEST_ENGINES.has(engine) ? join(homedir(), '.codex', 'generated_images', id) : undefined };
+      };
+      if (listing) {
+        const data = await load();
+        const visible = listing.chunk ? [] : file ? transcriptMessages(file, undefined, false, true)
+          : activeHistory()?.messages ?? await STORES[engine]?.transcript(id, false, true);
+        return { ...envelope, items: [], materials: queryMaterials(data, visible ?? [], listing.offset, listing.chunk, fail) };
+      }
+      const page = await handoffPage(handoff, envelope, load, fail);
+      return { ...envelope, items: [], handoff: page };
+    }
+    const readMobile = () => {
+      if (!file) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
+      return readDesktopTranscript(file, cwd, imageRef);
+    };
+    let mobile;
+    if (mobileDesktop) {
+      try { mobile = await readMobile(); }
+      catch (err) {
+        if (err.message === 'DESKTOP_TIMELINE_TOO_LARGE' || err.code === 'ERR_BUFFER_TOO_LARGE') fail('DESKTOP_TIMELINE_TOO_LARGE', 422);
+        fail('LOCAL_SOURCE_UNAVAILABLE', 503);
+      }
+    }
+    if (detail) {
+      if (reviewTurn !== null) {
+        const review = desktopReview(mobile, reviewTurn);
+        if (!review) fail('DESKTOP_REVIEW_UNAVAILABLE', 404);
+        return { ...envelope, items: [], review };
+      }
+      const source = mobile.images.get(imageRef);
+      if (variant && source) {
+        const result = await thumbnail(state, source);
+        if (!result) fail('DESKTOP_IMAGE_UNAVAILABLE', 404);
+        return { ...envelope, items: [], image: {
+          ...desktopImage(mobile, imageRef, 0, result),
+          variant: result === source ? 'original' : 'thumbnail', sourceSHA256: source.digest,
+        } };
+      }
+      const image = desktopImage(mobile, imageRef, Number(imageIndex));
+      if (!image) fail('DESKTOP_IMAGE_UNAVAILABLE', 404);
+      return { ...envelope, items: [], image };
+    }
+    if (!parked) sweepSessionImages(engine, id);
+    const rich = projectId !== null && query.get('display') === 'workbench';
+    const storeMessages = () => activeHistory()?.messages ?? STORES[engine].transcript(id, false, true);
+    let messages = mobile?.rows ?? (file ? transcriptMessages(file, undefined, rich, true) :
+      claudeDesktop ? [] : await storeMessages());
+    if (!messages) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
+    // A spawned session's delta-grown tail rides outside the numeric file
+    // ids — the client echoes its `seq` as liveSeq so it polls only for
+    // change, and the sealed text is dropped once the file catches up.
+    let tail = parked ? null : liveTail(id);
+    const dedupeTail = () => {
+      const last = messages.at(-1);
+      if (tail?.callId) {
+        if (messages.some(m => m.callId === tail.callId)) tail = null;
+        return;
+      }
+      if (tail && last?.text === tail.text && last.kind === (tail.kind === 'live' ? undefined : tail.kind)) tail = null;
+    };
+    dedupeTail();
+    // Re-read the same projection under the normal session checks. An ordinal
+    // alone is unsafe after a log rewrite or a streaming update.
+    const maxTextBytes = 4 * 1024 * 1024;
+    const plainReply = row => (row?.role === 'assistant' ||
+      (query.get('linkQuery') === '1' && projectId === null && row?.role === 'user')) && (!row.kind || row.kind === 'message' || row.kind === 'live');
+    if (textRef !== null) {
+      const [ordinal, sha256] = textRef.split('.');
+      const row = ordinal === 'live' ? (tail?.kind === 'live' ? { ...tail, role: 'assistant' } : null)
+                                     : messages[Number(ordinal) - 1];
+      if (!plainReply(row)) fail('TRANSCRIPT_TEXT_CHANGED', 409);
+      const text = stripPhoneTools(row.text);
+      if (Buffer.byteLength(text) > maxTextBytes || hashBytes(text) !== sha256) fail('TRANSCRIPT_TEXT_CHANGED', 409);
+      const bytes = Buffer.from(text), index = Number(textIndex), size = 96 * 1024;
+      const offset = index * size;
+      if (offset >= bytes.length) fail('INVALID_REQUEST', 400);
+      return { ...envelope, items: [], textPart: { ref: textRef, index, bytes: bytes.length, sha256,
+        mediaType: 'text/plain', hasMore: offset + size < bytes.length,
+        data: bytes.subarray(offset, offset + size).toString('base64') } };
+    }
+    const observer = before === undefined && (!claudeDesktop || stored?.desktopTurnOpen) &&
+      !running() && STORES[engine]?.desktopApproval;
+    // Long-poll: `after=N&wait=S` holds the reply until the vendor file grows
+    // past N, the live tail advances past liveSeq, or S seconds elapse.
+    // Stat-poll at 200ms rather than fs.watch — watch misses the atomic
+    // rewrites some CLIs do. Clients re-issue on return, so idle cost is one
+    // request per S seconds, not fixed polling.
+    const tailStale = () => !tail || tail.seq <= (liveSeq ?? 0);
+    if (wait !== undefined && (file || ENGINES[engine]?.nativeTransport || claudeDesktop && running())
+        && messages.length <= after && (!mobileDesktop || messages.length === after) && tailStale()) {
+      const until = Date.now() + (observer ? Math.min(2, wait) : wait) * 1000;
+      const wasRunning = (mobileDesktop || !!activeHistory()) && running() !== null;
+      const wasFinished = mobile?.turnFinished;
+      let stamp; try { stamp = statSync(file); } catch { stamp = undefined; }
+      while (Date.now() < until && !req.destroyed) {
+        await new Promise((resolve) => setTimeout(resolve, ENGINES[engine]?.nativeTransport ? 750 : 200));
+        if (ENGINES[engine]?.nativeTransport) messages = await storeMessages() ?? messages;
+        if (!file && claudeDesktop) file = await STORES[engine].sessionFile?.(id);
+        if (file) {
+          try {
+            const now = statSync(file);
+            if (now.mtimeMs !== stamp?.mtimeMs || now.size !== stamp?.size) {
+              stamp = now;
+              if (mobileDesktop) {
+                mobile = await readMobile();
+                messages = mobile.rows;
+              } else {
+                const fresh = transcriptMessages(file, undefined, rich, true);
+                if (fresh.length > messages.length) messages = fresh;
+              }
+            }
+          } catch { stamp = undefined; }
+        }
+        tail = liveTail(id);
+        dedupeTail();
+        // Completion often adds no visible row. Wake the reader on a
+        // state transition even if its numeric cursor has not advanced.
+        if ((wasRunning && !running()) || (!wasFinished && mobile?.turnFinished)) break;
+        if ((mobileDesktop ? messages.length !== after : messages.length > after) || !tailStale()) break;
+        if (!ENGINES[engine]?.nativeTransport && !stamp && !tail && !running()) break;
+      }
+    }
+    if (mobileDesktop && !sessionDirectoryAllowed(cwd, hostSession, project, isolated)) fail('SESSION_NOT_FOUND', 404);
+    const reset = mobileDesktop && after !== undefined && after > messages.length;
+    const cursor = reset ? undefined : after;
+    const end = Math.min(messages.length, cursor !== undefined ? cursor + limit : before === undefined ? messages.length : before - 1);
+    let start = cursor === undefined ? Math.max(0, end - limit) : Math.min(cursor, end);
+    if (mobileDesktop && cursor === undefined) {
+      // The phone reads a conversation plus its evidence. Command-heavy turns
+      // should not fill a history page before the reader reaches the dialogue.
+      // Keep event ordinals and apply the existing response byte limit below.
+      const floor = Math.max(0, end - 256);
+      let conversationMessages = 0;
+      start = end;
+      while (start > floor && conversationMessages < limit) {
+        const event = messages[--start];
+        if ((event.role === 'user' || event.role === 'assistant') && !event.kind && event.text.trim()) {
+          conversationMessages++;
+        }
+      }
+    }
+    function richText(text) {
+      // Bound the encoded wire payload even for control characters, preserving
+      // Unicode scalars and the vendor's original whitespace.
+      let bytes = 0, end = 0;
+      for (const char of text) {
+        bytes += char.charCodeAt(0) < 32 ? 6 : char === '"' || char === '\\' ? 2 : Buffer.byteLength(char);
+        if (bytes > 48000) break;
+        end += char.length;
+      }
+      return text.slice(0,end);
+    }
+    function preview(m, id) {
+      const body = stripPhoneTools(m.text);
+      let text = rich || mobileDesktop ? richText(body) : body.slice(0, m.kind === 'thinking' ? 1200 : 4000);
+      if (text.length < body.length && /[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
+      const truncated = text.length < body.length;
+      return { text, truncated, ...(truncated && !rich && plainReply(m) && Buffer.byteLength(body) <= maxTextBytes
+        ? { textRef: id + '.' + hashBytes(body) } : {}) };
+    }
+    const visible = messages.slice(start,end).map((m,index) => {
+      const id = String(start + index + 1);
+      return { id, role:m.role, ...preview(m, id),
+        ...(m.kind ? {kind:m.kind} : {}), ...(m.tool ? {tool:m.tool} : {}), ...(m.error ? {error:true} : {}),
+        ...(typeof m.occurredAt === 'string' ? {occurredAt:m.occurredAt} : {}),
+        ...(mobileDesktop && typeof m.turnStartedAt === 'string' ? {turnStartedAt:m.turnStartedAt} : {}),
+        ...(mobileDesktop && m.userImages ? {userImages:m.userImages} : {}),
+        ...(mobileDesktop && m.imageVersions ? {imageVersions:m.imageVersions} : {}),
+        ...(mobileDesktop && m.final ? {final:true} : {}),
+        ...(mobileDesktop && m.kind === 'command' ? {action:m.action, status:m.status, exitCode:m.exitCode,
+          commandName:m.commandName, commandArguments:m.commandArguments} : {}),
+        ...(mobileDesktop && m.kind === 'edit' ? {turnId:m.turnId, editPaths:m.editPaths, editPartial:m.editPartial} : {}),
+        ...(mobileDesktop && m.kind === 'image_view' ? {turnId:m.turnId, imageRef:m.imageRef} : {}),
+        ...(mobileDesktop && m.review ? {turnId:m.turnId, review:m.review} : {}),
+        ...(rich && m.reviewTurnId ? {reviewTurnId:m.reviewTurnId} : {}) };
+    });
+    if (rich || mobileDesktop) {
+      let bytes = 0, count = 0;
+      for (const item of cursor === undefined ? [...visible].reverse() : visible) {
+        bytes += Buffer.byteLength(JSON.stringify(item));
+        if (bytes > 185000 && count > 0) break;
+        count++;
+      }
+      if (cursor === undefined) { start += visible.length - count; visible.splice(0,visible.length-count); }
+      else visible.length = count;
+    }
+    // File recency is only a fallback for silent gaps. An explicit
+    // completion never overrides a running child or an unfinished tail.
+    let live = running() !== null || tail?.done === false;
+    if (!live && file && !mobile?.turnFinished) {
+      try { live = Date.now() - statSync(file).mtimeMs < 15000; } catch { /* no presence hint */ }
+    }
+    const turn = projectId !== null && query.get('memberHistory') === '1' && before === undefined
+      ? phoneSessionOrigins(ledger, state).turns.get(id) : undefined;
+    if (turn?.state === 'RUNNING' || turn?.state === 'PREPARING') live = true;
+    if (turn?.state === 'CANCELLED' && !running()) live = false;
+    let desktopWait;
+    if (observer && !running()) {
+      try {
+        const signal = await observer(id, stored);
+        if (signal && !running()) desktopWait = { engine, sessionId: id, ...signal };
+      } catch { /* optional desktop signal */ }
+    }
+    return {
+      ...envelope, ...(reset ? { reset: true } : {}),
+      ...(turn ? { historyTurn: turn.ref } : {}),
+      ...(desktopWait ? { desktopWait } : {}),
+      ...(desktopWait?.kind === 'approval' ? {
+        desktopApproval: [engine === 'claude-desktop' ? 'Claude' : 'Codex', desktopWait.detail].filter(Boolean).join(' · '),
+      } : {}),
+      ...(query.get('turnStatus') === '1' && ['codex-desktop','codex'].includes(engine) && before === undefined
+        ? { turnStatus: turnStatus(file ?? stored?.transcriptPath, id) } : {}),
+      ...(live ? { live: true } : {}),
+      ...(before === undefined ? historyModelFacts(engine, id, file ?? stored?.transcriptPath ?? await STORES[engine]?.sessionFile?.(id)) : {}),
+      items: [...visible,
+      ...(tail ? [{ id: 'live', role: tail.kind === 'thinking' ? 'thinking' : 'assistant',
+                    ...preview({ ...tail, role: 'assistant' }, 'live'),
+                    ...(tail.tool ? { tool: tail.tool } : {}), ...(tail.error ? { error: true } : {}),
+                    kind: tail.kind ?? 'live', seq: tail.seq, done: tail.done }] : [])],
+      ...(start > 0 && cursor === undefined ? { before: String(start + 1) } : {}),
+    };
+  }
+
+  async function list(query) {
+    const inWorkspace = cwd => inProject(cwd, project);
+    const paged = query.has('limit');
+    const limit = Number(query.get('limit') ?? 40);
+    const selected = query.get('engine');
+    const projectId = query.get('projectId');
+    const shared = projectId !== null;
+    // Each bridge reports only its own session surface — file-store engines
+    // their session roots, sqlite-store engines their db. Reporting a shared
+    // store from every bridge would duplicate rows on the phone.
+    const engines = Object.hasOwn(SESSION_ROOTS, ENGINE) || STORES[ENGINE] ? [ENGINE] : [];
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50
+        || selected && !engines.includes(selected)
+        || shared && (!sharedSessionsSupported || projectId !== registeredId || selected !== ENGINE)) fail('INVALID_REQUEST', 400);
+    const needle = (query.get('q') ?? '').trim().toLowerCase();
+    const cursor = query.get('cursor');
+    let before;
+    if (cursor) {
+      try { before = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')); }
+      catch { fail('INVALID_REQUEST', 400); }
+      if (!selected || !before || before.engine !== selected || before.q !== needle
+          || (before.projectId ?? null) !== projectId
+          || !validSessionID(before.id) || !['number', 'string'].includes(typeof before.at)) fail('INVALID_REQUEST', 400);
+    }
+    const matches = (record) => !needle || [record.title, record.cwd, record.id]
+      .some(value => value.toLowerCase().includes(needle));
+    const items = [];
+    const pages = [];
+    const origins = phoneSessionOrigins(ledger, state);
+    // Only the authenticated gateway can request this projection. Include
+    // provenance, never a sibling task binding or its file capabilities.
+    const memberHistory = shared && query.get('memberHistory') === '1';
+    // The vendor may have indexed the first line of our injected context.
+    // Resolve it before search. A renamed thread keeps its custom title.
+    const applyHandoff = item => {
+      const handoff = origins.handoffs.get(item.id);
+      if (!handoff) return;
+      if (handoff.handoffFrom) item.handoffFrom = handoff.handoffFrom;
+      const injected = handoff.handoffFrom
+        ? 'You are taking over a conversation previously held with '
+        : 'This is an independent branch.';
+      if (!item.title || item.title.startsWith(injected)) item.title = handoff.title;
+    };
+    const include = (id, cwd) => !shared || inWorkspace(cwd) ||
+      (memberHistory && origins.creators.has(id));
+    for (const engine of selected ? [selected] : engines) {
+      if (engine === 'grok' && !ENGINES[engine]?.available?.()) {
+        if (selected || engines.length === 1) fail('DESKTOP_APP_NOT_RUNNING', 503);
+        continue;
+      }
+      const pageLimit = !paged && STORES[engine] ? 30 : limit;
+      const records = [];
+      // own: vendor session id → this bridge's taskId — history rows carry
+      // it so the phone can fetch task facts (model/授权模式) for the info
+      // sheet without guessing which task owns the session. Store-based
+      // engines need it too: without taskId the phone can't bind the session
+      // to a task ref, so staged deliverables and input cards never surface.
+      const own = new Map(), created = new Map();
+      for (const task of Object.values(ledger.tasks)) {
+        const id = task.nativeSessionId;
+        if (!id || (task.nativeStore && task.nativeStore !== origins.nativeStore)) continue;
+        own.set(id, task.taskId);
+        // A continuation binds a new task but must not replace the origin.
+        if (id !== task.adoption?.sessionId && !created.has(id)) created.set(id, task.taskId);
+      }
+      // The current task is a binding for files and input cards. A resume
+      // points at an existing session and cannot change where it was created.
+      const { phoneIds, desktopPhoneIds } = origins;
+      if (STORES[engine]) {
+        // Store adapters may be async (head-read scans) — await accepts
+        // both promises and plain values from sync adapters.
+        // Leave enough slots for the mobile-created rows we omit from the
+        // unscoped desktop directory so they cannot consume a whole page.
+        const scanLimit = pageLimit + 1 + (shared ? 0 : phoneIds.size);
+        const query = { before, acceptCwd: shared && !memberHistory ? inWorkspace : undefined };
+        let found = await STORES[engine].sessions({ ...query, limit: needle ? undefined : scanLimit });
+        // Older store adapters apply their limit across all projects. Keep the
+        // lookahead row for the project cursor even when other projects fill the page.
+        if (shared && !needle && found.length === scanLimit
+            && found.some(row => !inWorkspace(row.cwd))) {
+          found = await STORES[engine].sessions(query);
+        }
+        for (const { rawAt, transcriptPath, ...item } of found) {
+          // Same project gate as the file branch — store rows carry cwd.
+          if (!include(item.id, item.cwd)) continue;
+          if (!shared && phoneIds.has(item.id)) continue;
+          applyHandoff(item);
+          if (matches(item)) records.push({ item: { ...item, engine, source: phoneIds.has(item.id) ? 'phone' : engine,
+            ...(own.has(item.id) ? { taskId: own.get(item.id) } : {}) }, at: rawAt, file: transcriptPath });
+          if (records.length > pageLimit) break;
+        }
+      } else {
+        const share = shared && pooledHistory && (engine === 'codex' || engine === 'claude');
+        const claimed = fileClaimsFor(engine, share);
+        const liveOwners = liveCliProcesses().filter(p => p.engine === ENGINE);
+        // Two-tier liveness: owners exposing a session id mark exactly that
+        // session; id-less owners (fresh interactive runs) mark only the
+        // newest session file in their cwd — not every session that happens
+        // to share the directory.
+        const idOwners = new Map(), anonByCwd = new Map();
+        for (const o of liveOwners) {
+          if (o.sessionId) { if (!idOwners.has(o.sessionId)) idOwners.set(o.sessionId, o); }
+          else if (o.cwd && !anonByCwd.has(o.cwd)) anonByCwd.set(o.cwd, o);
+        }
+        const claimedCwds = new Map();
+        const store = claimed.scope && origins.nativeStore;
+        const seen = new Set();
+        const eligible = id => !seen.has(id) && (shared || !phoneIds.has(id)) &&
+          (engine !== 'claude' || !desktopPhoneIds.has(id));
+        const reader = historySlices(engine, before, claimed, store, eligible);
+        for await (const slice of reader) {
+          for (const row of slice) {
+            const { file, id, at, cwd, title, desktop } = row;
+            if (!eligible(id)) continue;
+            seen.add(id);
+            try {
+              if (!include(id, cwd)) continue;
+              const source = phoneIds.has(id) ? 'phone' : desktop ? 'desktop' : 'cli';
+              let owner = idOwners.get(id) ?? null;
+              if (!owner && cwd && anonByCwd.has(cwd) && !claimedCwds.has(cwd)) {
+                owner = anonByCwd.get(cwd); claimedCwds.set(cwd, owner);
+              }
+              const item = { id, title, at: new Date(at).toISOString(), engine, source, cwd,
+                live: owner !== null,
+                ...(owner?.stopped ? { paused: true } : {}),
+                ...(own.has(id) ? { taskId: own.get(id) } : {}) };
+              applyHandoff(item);
+              if (matches(item)) records.push({ item, at, file });
+            } catch { /* A missing or unreadable transcript may disappear during a scan. */ }
+            if (records.length > pageLimit) break;
+          }
+          if (records.length > pageLimit) break;
+        }
+      }
+      const nativeStore = memberHistory && query.get('historyLocator') === '1' &&
+        !STORES[engine] && origins.nativeStore;
+      const visible = records.slice(0, pageLimit);
+      const last = visible.at(-1);
+      items.push(...visible.map(({ item, file }) => {
+        const managed = item.taskId && ledger.tasks[item.taskId];
+        const latest = shared && item.source === 'phone' && origins.turns.get(item.id);
+        const peerState = latest && latest.ref.store !== ledger.storeId ? latest.state : undefined;
+        const pin = query.get('providerBindings')==='1' && shared && managed?.workbenchProvider;
+        // Revision only for file-backed histories. Never reuse a database preview
+        // as proof that its underlying transcript has not changed.
+        if (!shared && query.get('linkQuery') === '1') {
+          let revision;
+          if (file && !item.live) {
+            try {
+              const s = statSync(file, { bigint: true });
+              revision = hashBytes([s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':'));
+            } catch { /* re-read without cache */ }
+          }
+          return { ...item, ...(revision ? {revision} : {}), ...(managed ? {runState:managed.state} : {}) };
+        }
+        return { ...item, ...historyModelFacts(engine, item.id, file, true),
+          ...(peerState ? { live: ['PREPARING','RUNNING'].includes(peerState) } : {}),
+          ...(memberHistory && origins.creators.has(item.id) ? { historyOrigin: origins.creators.get(item.id),
+            ...(nativeStore ? { nativeStore, nativeReadable: !['RUNNING','PREPARING'].includes(peerState) &&
+              sessionDirectoryAllowed(item.cwd, true, project, isolated) } : {}) } : {}),
+          ...(shared && item.source === 'phone' && created.has(item.id) ? {originTaskId:created.get(item.id)} : {}),
+          ...(managed?.additionalWorkspaces ? {additionalWorkspaces:managed.additionalWorkspaces} : {}),
+          ...(pin ? {providerBinding:{ref:pin.ref,revision:pin.revision,model:managed.model,effort:managed.effort}} : {}),
+          ...(peerState ? { runState: peerState } :
+            managed ? { runState: workbenchRequests(managed, true).length ? 'WAITING_INPUT' : managed.state } : {}) };
+      }));
+      pages.push({ engine, ...(records.length > pageLimit && last ? {
+        cursor: Buffer.from(JSON.stringify({ engine, q: needle, ...(shared ? { projectId } : {}), at: last.at, id: last.item.id })).toString('base64url'),
+      } : {}) });
+    }
+    return { schemaVersion: paged ? 'worker-local-history/2' : 'worker-local-history/1',
+      engineId: ENGINE, items, ...(shared ? { projectId } : {}), ...(paged ? { pages } : {}) };
+  }
+
+  return {session, list};
+}
+
+const servingHistory = historyFor({ledger, state:STATE_DIR, project:PROJECT_DIR, registeredId:PROJECT_ID,
+  isolated:isolatedPhoneWorkspace, compact:!!(compactionBinary || grokCompaction)});
+
 const routes = async (method, seg, taskId, body, query, req, desktopResponse = false) => {
   if (ENGINE.startsWith('acp-') && ENGINES[ENGINE]?.refreshModels &&
       (seg.includes('task-preflights') || seg.includes('workbench') || body?.model !== undefined)) {
@@ -4702,342 +5270,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
     : null].filter(Boolean) };
   }
   if (method === 'GET' && rest[0] === 'history' && rest[1] === 'sessions' && rest.length === 3) {
-    const id = rest[2];
-    const engine = query.get('engine') ?? ENGINE;
-    const hostSession = query.get('hostSession') === '1';
-    const projectId = query.get('projectId');
-    const nativeStore = query.get('nativeStore');
-    if (nativeStore !== null) {
-      if (!hostSession || !projectId || nativeStore !== nativeHistoryStore(engine))
-        fail('LOCAL_SOURCE_IDENTITY_CHANGED', 409);
-      query.delete('nativeStore');
-    }
-    const after = query.has('after') ? Number(query.get('after')) : undefined;
-    // SQLite stores are shared local data — any bridge may serve a read;
-    // only the store's own bridge REPORTS them (see /local/v1/history).
-    if (!validSessionID(id) || !(engine === ENGINE || STORES[engine])
-        || projectId !== null && (!sharedSessionsSupported || projectId !== PROJECT_ID || engine !== ENGINE)) {
-      fail('INVALID_REQUEST', 400);
-    }
-    const limit = Number(query.get('limit') ?? 15);
-    const before = query.has('before') ? Number(query.get('before')) : undefined;
-    const wait = query.has('wait') ? Number(query.get('wait')) : undefined;
-    const liveSeq = query.has('liveSeq') ? Number(query.get('liveSeq')) : undefined;
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 20
-        || before !== undefined && (!Number.isSafeInteger(before) || before < 1)
-        || after !== undefined && (projectId === null || before !== undefined || !Number.isSafeInteger(after) || after < 0)
-        || wait !== undefined && (after === undefined || !Number.isSafeInteger(wait) || wait < 1 || wait > 8)
-        || liveSeq !== undefined && (!Number.isSafeInteger(liveSeq) || liveSeq < 0)) fail('INVALID_REQUEST', 400);
-    const mobileDesktop = projectId !== null && engine === 'codex-desktop' && query.get('display') === 'control';
-    const reviewTurn = query.get('reviewTurn'), imageRef = query.get('imageRef'), imageIndex = query.get('imageIndex');
-    const textRef = query.get('textRef'), textIndex = query.get('textIndex');
-    if (textRef !== null || textIndex !== null) {
-      const keys = [...query.keys()];
-      if (!query.has('engine') || !/^(?:live|[1-9]\d{0,14})\.[a-f0-9]{64}$/.test(textRef ?? '')
-          || !/^(?:0|[1-9]\d?)$/.test(textIndex ?? '') || Number(textIndex) > 42
-          || new Set(keys).size !== keys.length || (query.has('display') && !mobileDesktop)
-          || keys.some(k => !['engine', 'projectId', 'hostSession', 'display', 'textRef', 'textIndex', 'linkQuery'].includes(k))) {
-        fail('INVALID_REQUEST', 400);
-      }
-    }
-    const variant = query.get('imageVariant');
-    if (variant !== null && (variant !== 'thumbnail' || imageIndex !== '0' || !imageRef ||
-        query.getAll('imageVariant').length !== 1)) fail('INVALID_REQUEST', 400);
-    const detail = reviewTurn !== null || imageRef !== null || imageIndex !== null;
-    if (detail && (!mobileDesktop || before !== undefined || after !== undefined || wait !== undefined
-        || (reviewTurn !== null && (!/^[\w.-]{1,128}$/.test(reviewTurn) || imageRef !== null || imageIndex !== null))
-        || (reviewTurn === null && (!/^[a-f0-9]{64}$/.test(imageRef ?? '') || !/^(?:0|[1-9]\d?)$/.test(imageIndex ?? ''))))) {
-      fail('INVALID_REQUEST', 400);
-    }
-    if (engine === 'grok' && !ENGINES[engine]?.available?.()) fail('DESKTOP_APP_NOT_RUNNING', 503);
-    const activeHistory = () => {
-      const task = engine === ENGINE && ENGINES[engine]?.liveHistory && liveTaskForSession(id);
-      return task ? ENGINES[engine].liveHistory(task) : undefined;
-    };
-    const stored = activeHistory()?.row ?? await STORES[engine]?.row(id);
-    const claudeDesktop = engine === 'claude-desktop';
-    let file = !STORES[engine] ? vendorFile(engine, id) :
-      mobileDesktop || claudeDesktop ? stored?.transcriptPath : undefined;
-    if (!file && !stored) fail('SESSION_NOT_FOUND', 404);
-    // Store adapters carry cwd on the session row itself; file engines read
-    // it out of the transcript. A missing cwd fails the project check.
-    let cwd;
-    if (projectId !== null) {
-      cwd = stored?.cwd ?? (file ? sessionCwd(file) : undefined);
-      if (!sessionDirectoryAllowed(cwd, hostSession)) fail('SESSION_NOT_FOUND', 404);
-      rememberMentionRoot(id, cwd);
-    }
-    // A readable archive need not have a working directory any more. Explain
-    // a failed host continuation without exposing its path or inventing a cwd.
-    let unavailable;
-    if (projectId === null && engine === 'codex' && file && before === undefined) {
-      const original = sessionCwd(file, await sessionHead(file));
-      if (original && isAbsolute(original)) {
-        try {
-          if (!statSync(original).isDirectory()) unavailable = 'WORKSPACE_UNAVAILABLE';
-        } catch { unavailable = 'WORKSPACE_UNAVAILABLE'; }
-      }
-    }
-    const envelope = { schemaVersion: 'worker-vendor-transcript/1', sessionId: id, engine,
-      ...(nativeStore ? {nativeStore} : {}),
-      ...(unavailable ? { continuationUnavailable: unavailable } : {}),
-      ...(projectId !== null ? { projectId, ...(compactionBinary || grokCompaction ? { contextCompaction: true } : {}) } : {}),
-      ...(mobileDesktop ? { projection: desktopProjection } : {}) };
-    if (query.has('extensionsOnly')) {
-      if (projectId === null || !query.has('engine') || query.get('extensionsOnly') !== '1' ||
-          [...query.keys()].some(k => !['engine', 'projectId', 'extensionsOnly', 'hostSession'].includes(k))) fail('INVALID_REQUEST', 400);
-      if (!['codex', 'codex-desktop', 'claude', 'claude-desktop'].includes(engine)) fail('UNSUPPORTED_ENGINE', 422);
-      return { ...envelope, items: [], extensionsOnly: true, ...sessionExtensions(engine, cwd, homedir()) };
-    }
-    if (query.has('contextOnly')) {
-      if (projectId === null || query.get('contextOnly') !== '1' ||
-          [...query.keys()].some(k => !['engine', 'projectId', 'contextOnly', 'hostSession'].includes(k))) fail('INVALID_REQUEST', 400);
-      const usage = sessionContext(file ?? stored?.transcriptPath, engine, decodeSession);
-      return { ...envelope, items: [], contextOnly: true, ...(usage ? { contextUsage: usage } : {}) };
-    }
-    const listing = materialRequest(query, fail);
-    const handoff = listing ? { files: true } : handoffQuery(query, fail);
-    if (handoff) {
-      const load = async () => {
-        const source = file ?? (engine === 'codex-desktop' ? stored?.transcriptPath : undefined);
-        let rows;
-        let workspace = cwd ?? stored?.cwd;
-        if (source) {
-          const transcript = decodeSession(source);
-          if (!workspace && handoff.format === 'local') workspace = sessionCwd(source, transcript);
-          rows = logRows(transcript, handoff.files, source.endsWith('.json'));
-        } else if (STORES[engine]?.handoffRows) rows = await STORES[engine].handoffRows(id, handoff.files);
-        else rows = (activeHistory()?.messages ?? await STORES[engine]?.transcript(id, true, true))
-          ?.map(({role, text, kind, tool, occurredAt}) => ({ role, text, kind, tool, occurredAt }));
-        if (!rows) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
-        const tail = engine === ENGINE ? liveTail(id) : undefined;
-        if (tail?.kind === 'live' && tail.text && rows.at(-1)?.text !== tail.text) rows.push({ ...tail, role: 'assistant' });
-        if (!handoff.files) return { rows };
-        const tasks = engine === ENGINE ? Object.values(ledger.tasks).filter(t => t.nativeSessionId === id) : [];
-        const deliveries = Object.values(ledger.files).filter(f => tasks.some(t => t.taskId === f.taskId))
-          .map(f => fileExpired(f) ? { ...f, staged: undefined } : f);
-        return { rows, cwd: workspace, tasks, deliveries, uploads: ledger.materialUploads, artifactRoot: ART_DIR,
-          generatedDir: GENERATED_HARVEST_ENGINES.has(engine) ? join(homedir(), '.codex', 'generated_images', id) : undefined };
-      };
-      if (listing) {
-        const data = await load();
-        const visible = listing.chunk ? [] : file ? transcriptMessages(file, undefined, false, true)
-          : activeHistory()?.messages ?? await STORES[engine]?.transcript(id, false, true);
-        return { ...envelope, items: [], materials: queryMaterials(data, visible ?? [], listing.offset, listing.chunk, fail) };
-      }
-      const page = await handoffPage(handoff, envelope, load, fail);
-      return { ...envelope, items: [], handoff: page };
-    }
-    const readMobile = () => {
-      if (!file) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
-      return readDesktopTranscript(file, cwd, imageRef);
-    };
-    let mobile;
-    if (mobileDesktop) {
-      try { mobile = await readMobile(); }
-      catch (err) {
-        if (err.message === 'DESKTOP_TIMELINE_TOO_LARGE' || err.code === 'ERR_BUFFER_TOO_LARGE') fail('DESKTOP_TIMELINE_TOO_LARGE', 422);
-        fail('LOCAL_SOURCE_UNAVAILABLE', 503);
-      }
-    }
-    if (detail) {
-      if (reviewTurn !== null) {
-        const review = desktopReview(mobile, reviewTurn);
-        if (!review) fail('DESKTOP_REVIEW_UNAVAILABLE', 404);
-        return { ...envelope, items: [], review };
-      }
-      const source = mobile.images.get(imageRef);
-      if (variant && source) {
-        const result = await thumbnail(STATE_DIR, source);
-        if (!result) fail('DESKTOP_IMAGE_UNAVAILABLE', 404);
-        return { ...envelope, items: [], image: {
-          ...desktopImage(mobile, imageRef, 0, result),
-          variant: result === source ? 'original' : 'thumbnail', sourceSHA256: source.digest,
-        } };
-      }
-      const image = desktopImage(mobile, imageRef, Number(imageIndex));
-      if (!image) fail('DESKTOP_IMAGE_UNAVAILABLE', 404);
-      return { ...envelope, items: [], image };
-    }
-    sweepSessionImages(engine, id);
-    const rich = projectId !== null && query.get('display') === 'workbench';
-    const storeMessages = () => activeHistory()?.messages ?? STORES[engine].transcript(id, false, true);
-    let messages = mobile?.rows ?? (file ? transcriptMessages(file, undefined, rich, true) :
-      claudeDesktop ? [] : await storeMessages());
-    if (!messages) fail('LOCAL_SOURCE_UNAVAILABLE', 503);
-    // A spawned session's delta-grown tail rides outside the numeric file
-    // ids — the client echoes its `seq` as liveSeq so it polls only for
-    // change, and the sealed text is dropped once the file catches up.
-    let tail = liveTail(id);
-    const dedupeTail = () => {
-      const last = messages.at(-1);
-      if (tail?.callId) {
-        if (messages.some(m => m.callId === tail.callId)) tail = null;
-        return;
-      }
-      if (tail && last?.text === tail.text && last.kind === (tail.kind === 'live' ? undefined : tail.kind)) tail = null;
-    };
-    dedupeTail();
-    // Re-read the same projection under the normal session checks. An ordinal
-    // alone is unsafe after a log rewrite or a streaming update.
-    const maxTextBytes = 4 * 1024 * 1024;
-    const plainReply = row => (row?.role === 'assistant' ||
-      (query.get('linkQuery') === '1' && projectId === null && row?.role === 'user')) && (!row.kind || row.kind === 'message' || row.kind === 'live');
-    if (textRef !== null) {
-      const [ordinal, sha256] = textRef.split('.');
-      const row = ordinal === 'live' ? (tail?.kind === 'live' ? { ...tail, role: 'assistant' } : null)
-                                     : messages[Number(ordinal) - 1];
-      if (!plainReply(row)) fail('TRANSCRIPT_TEXT_CHANGED', 409);
-      const text = stripPhoneTools(row.text);
-      if (Buffer.byteLength(text) > maxTextBytes || hashBytes(text) !== sha256) fail('TRANSCRIPT_TEXT_CHANGED', 409);
-      const bytes = Buffer.from(text), index = Number(textIndex), size = 96 * 1024;
-      const offset = index * size;
-      if (offset >= bytes.length) fail('INVALID_REQUEST', 400);
-      return { ...envelope, items: [], textPart: { ref: textRef, index, bytes: bytes.length, sha256,
-        mediaType: 'text/plain', hasMore: offset + size < bytes.length,
-        data: bytes.subarray(offset, offset + size).toString('base64') } };
-    }
-    const observer = before === undefined && (!claudeDesktop || stored?.desktopTurnOpen) &&
-      !liveTaskForSession(id) && STORES[engine]?.desktopApproval;
-    // Long-poll: `after=N&wait=S` holds the reply until the vendor file grows
-    // past N, the live tail advances past liveSeq, or S seconds elapse.
-    // Stat-poll at 200ms rather than fs.watch — watch misses the atomic
-    // rewrites some CLIs do. Clients re-issue on return, so idle cost is one
-    // request per S seconds, not fixed polling.
-    const tailStale = () => !tail || tail.seq <= (liveSeq ?? 0);
-    if (wait !== undefined && (file || ENGINES[engine]?.nativeTransport || claudeDesktop && liveTaskForSession(id))
-        && messages.length <= after && (!mobileDesktop || messages.length === after) && tailStale()) {
-      const until = Date.now() + (observer ? Math.min(2, wait) : wait) * 1000;
-      const wasRunning = (mobileDesktop || !!activeHistory()) && liveTaskForSession(id) !== null;
-      const wasFinished = mobile?.turnFinished;
-      let stamp; try { stamp = statSync(file); } catch { stamp = undefined; }
-      while (Date.now() < until && !req.destroyed) {
-        await new Promise((resolve) => setTimeout(resolve, ENGINES[engine]?.nativeTransport ? 750 : 200));
-        if (ENGINES[engine]?.nativeTransport) messages = await storeMessages() ?? messages;
-        if (!file && claudeDesktop) file = await STORES[engine].sessionFile?.(id);
-        if (file) {
-          try {
-            const now = statSync(file);
-            if (now.mtimeMs !== stamp?.mtimeMs || now.size !== stamp?.size) {
-              stamp = now;
-              if (mobileDesktop) {
-                mobile = await readMobile();
-                messages = mobile.rows;
-              } else {
-                const fresh = transcriptMessages(file, undefined, rich, true);
-                if (fresh.length > messages.length) messages = fresh;
-              }
-            }
-          } catch { stamp = undefined; }
-        }
-        tail = liveTail(id);
-        dedupeTail();
-        // Completion often adds no visible row. Wake the reader on a
-        // state transition even if its numeric cursor has not advanced.
-        if ((wasRunning && !liveTaskForSession(id)) || (!wasFinished && mobile?.turnFinished)) break;
-        if ((mobileDesktop ? messages.length !== after : messages.length > after) || !tailStale()) break;
-        if (!ENGINES[engine]?.nativeTransport && !stamp && !tail && !liveTaskForSession(id)) break;
-      }
-    }
-    if (mobileDesktop && !sessionDirectoryAllowed(cwd, hostSession)) fail('SESSION_NOT_FOUND', 404);
-    const reset = mobileDesktop && after !== undefined && after > messages.length;
-    const cursor = reset ? undefined : after;
-    const end = Math.min(messages.length, cursor !== undefined ? cursor + limit : before === undefined ? messages.length : before - 1);
-    let start = cursor === undefined ? Math.max(0, end - limit) : Math.min(cursor, end);
-    if (mobileDesktop && cursor === undefined) {
-      // The phone reads a conversation plus its evidence. Command-heavy turns
-      // should not fill a history page before the reader reaches the dialogue.
-      // Keep event ordinals and apply the existing response byte limit below.
-      const floor = Math.max(0, end - 256);
-      let conversationMessages = 0;
-      start = end;
-      while (start > floor && conversationMessages < limit) {
-        const event = messages[--start];
-        if ((event.role === 'user' || event.role === 'assistant') && !event.kind && event.text.trim()) {
-          conversationMessages++;
-        }
-      }
-    }
-    function richText(text) {
-      // Bound the encoded wire payload even for control characters, preserving
-      // Unicode scalars and the vendor's original whitespace.
-      let bytes = 0, end = 0;
-      for (const char of text) {
-        bytes += char.charCodeAt(0) < 32 ? 6 : char === '"' || char === '\\' ? 2 : Buffer.byteLength(char);
-        if (bytes > 48000) break;
-        end += char.length;
-      }
-      return text.slice(0,end);
-    }
-    function preview(m, id) {
-      const body = stripPhoneTools(m.text);
-      let text = rich || mobileDesktop ? richText(body) : body.slice(0, m.kind === 'thinking' ? 1200 : 4000);
-      if (text.length < body.length && /[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
-      const truncated = text.length < body.length;
-      return { text, truncated, ...(truncated && !rich && plainReply(m) && Buffer.byteLength(body) <= maxTextBytes
-        ? { textRef: id + '.' + hashBytes(body) } : {}) };
-    }
-    const visible = messages.slice(start,end).map((m,index) => {
-      const id = String(start + index + 1);
-      return { id, role:m.role, ...preview(m, id),
-        ...(m.kind ? {kind:m.kind} : {}), ...(m.tool ? {tool:m.tool} : {}), ...(m.error ? {error:true} : {}),
-        ...(typeof m.occurredAt === 'string' ? {occurredAt:m.occurredAt} : {}),
-        ...(mobileDesktop && typeof m.turnStartedAt === 'string' ? {turnStartedAt:m.turnStartedAt} : {}),
-        ...(mobileDesktop && m.userImages ? {userImages:m.userImages} : {}),
-        ...(mobileDesktop && m.imageVersions ? {imageVersions:m.imageVersions} : {}),
-        ...(mobileDesktop && m.final ? {final:true} : {}),
-        ...(mobileDesktop && m.kind === 'command' ? {action:m.action, status:m.status, exitCode:m.exitCode,
-          commandName:m.commandName, commandArguments:m.commandArguments} : {}),
-        ...(mobileDesktop && m.kind === 'edit' ? {turnId:m.turnId, editPaths:m.editPaths, editPartial:m.editPartial} : {}),
-        ...(mobileDesktop && m.kind === 'image_view' ? {turnId:m.turnId, imageRef:m.imageRef} : {}),
-        ...(mobileDesktop && m.review ? {turnId:m.turnId, review:m.review} : {}),
-        ...(rich && m.reviewTurnId ? {reviewTurnId:m.reviewTurnId} : {}) };
-    });
-    if (rich || mobileDesktop) {
-      let bytes = 0, count = 0;
-      for (const item of cursor === undefined ? [...visible].reverse() : visible) {
-        bytes += Buffer.byteLength(JSON.stringify(item));
-        if (bytes > 185000 && count > 0) break;
-        count++;
-      }
-      if (cursor === undefined) { start += visible.length - count; visible.splice(0,visible.length-count); }
-      else visible.length = count;
-    }
-    // File recency is only a fallback for silent gaps. An explicit
-    // completion never overrides a running child or an unfinished tail.
-    let live = liveTaskForSession(id) !== null || tail?.done === false;
-    if (!live && file && !mobile?.turnFinished) {
-      try { live = Date.now() - statSync(file).mtimeMs < 15000; } catch { /* no presence hint */ }
-    }
-    const turn = projectId !== null && query.get('memberHistory') === '1' && before === undefined
-      ? phoneSessionOrigins().turns.get(id) : undefined;
-    if (turn?.state === 'RUNNING' || turn?.state === 'PREPARING') live = true;
-    if (turn?.state === 'CANCELLED' && !liveTaskForSession(id)) live = false;
-    let desktopWait;
-    if (observer && !liveTaskForSession(id)) {
-      try {
-        const signal = await observer(id, stored);
-        if (signal && !liveTaskForSession(id)) desktopWait = { engine, sessionId: id, ...signal };
-      } catch { /* optional desktop signal */ }
-    }
-    return {
-      ...envelope, ...(reset ? { reset: true } : {}),
-      ...(turn ? { historyTurn: turn.ref } : {}),
-      ...(desktopWait ? { desktopWait } : {}),
-      ...(desktopWait?.kind === 'approval' ? {
-        desktopApproval: [engine === 'claude-desktop' ? 'Claude' : 'Codex', desktopWait.detail].filter(Boolean).join(' · '),
-      } : {}),
-      ...(query.get('turnStatus') === '1' && ['codex-desktop','codex'].includes(engine) && before === undefined
-        ? { turnStatus: turnStatus(file ?? stored?.transcriptPath, id) } : {}),
-      ...(live ? { live: true } : {}),
-      ...(before === undefined ? historyModelFacts(engine, id, file ?? stored?.transcriptPath ?? await STORES[engine]?.sessionFile?.(id)) : {}),
-      items: [...visible,
-      ...(tail ? [{ id: 'live', role: tail.kind === 'thinking' ? 'thinking' : 'assistant',
-                    ...preview({ ...tail, role: 'assistant' }, 'live'),
-                    ...(tail.tool ? { tool: tail.tool } : {}), ...(tail.error ? { error: true } : {}),
-                    kind: tail.kind ?? 'live', seq: tail.seq, done: tail.done }] : [])],
-      ...(start > 0 && cursor === undefined ? { before: String(start + 1) } : {}),
-    };
+    return servingHistory.session(rest[2], query, req);
   }
 
   // Operator control over a discovered session's live process — pause/resume
@@ -5069,176 +5302,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
   }
 
   if (method === 'GET' && rest[0] === 'history' && rest.length === 1) {
-    const paged = query.has('limit');
-    const limit = Number(query.get('limit') ?? 40);
-    const selected = query.get('engine');
-    const projectId = query.get('projectId');
-    const shared = projectId !== null;
-    // Each bridge reports only its own session surface — file-store engines
-    // their session roots, sqlite-store engines their db. Reporting a shared
-    // store from every bridge would duplicate rows on the phone.
-    const engines = Object.hasOwn(SESSION_ROOTS, ENGINE) || STORES[ENGINE] ? [ENGINE] : [];
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50
-        || selected && !engines.includes(selected)
-        || shared && (!sharedSessionsSupported || projectId !== PROJECT_ID || selected !== ENGINE)) fail('INVALID_REQUEST', 400);
-    const needle = (query.get('q') ?? '').trim().toLowerCase();
-    const cursor = query.get('cursor');
-    let before;
-    if (cursor) {
-      try { before = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')); }
-      catch { fail('INVALID_REQUEST', 400); }
-      if (!selected || !before || before.engine !== selected || before.q !== needle
-          || (before.projectId ?? null) !== projectId
-          || !validSessionID(before.id) || !['number', 'string'].includes(typeof before.at)) fail('INVALID_REQUEST', 400);
-    }
-    const matches = (record) => !needle || [record.title, record.cwd, record.id]
-      .some(value => value.toLowerCase().includes(needle));
-    const items = [];
-    const pages = [];
-    const origins = phoneSessionOrigins();
-    // Only the authenticated gateway can request this projection. Include
-    // provenance, never a sibling task binding or its file capabilities.
-    const memberHistory = shared && query.get('memberHistory') === '1';
-    // The vendor may have indexed the first line of our injected context.
-    // Resolve it before search. A renamed thread keeps its custom title.
-    const applyHandoff = item => {
-      const handoff = origins.handoffs.get(item.id);
-      if (!handoff) return;
-      if (handoff.handoffFrom) item.handoffFrom = handoff.handoffFrom;
-      const injected = handoff.handoffFrom
-        ? 'You are taking over a conversation previously held with '
-        : 'This is an independent branch.';
-      if (!item.title || item.title.startsWith(injected)) item.title = handoff.title;
-    };
-    const include = (id, cwd) => !shared || inRegisteredProject(cwd) ||
-      (memberHistory && origins.creators.has(id));
-    for (const engine of selected ? [selected] : engines) {
-      if (engine === 'grok' && !ENGINES[engine]?.available?.()) {
-        if (selected || engines.length === 1) fail('DESKTOP_APP_NOT_RUNNING', 503);
-        continue;
-      }
-      const pageLimit = !paged && STORES[engine] ? 30 : limit;
-      const records = [];
-      // own: vendor session id → this bridge's taskId — history rows carry
-      // it so the phone can fetch task facts (model/授权模式) for the info
-      // sheet without guessing which task owns the session. Store-based
-      // engines need it too: without taskId the phone can't bind the session
-      // to a task ref, so staged deliverables and input cards never surface.
-      const own = new Map(), created = new Map();
-      for (const task of Object.values(ledger.tasks)) {
-        const id = task.nativeSessionId;
-        if (!id || (task.nativeStore && task.nativeStore !== origins.nativeStore)) continue;
-        own.set(id, task.taskId);
-        // A continuation binds a new task but must not replace the origin.
-        if (id !== task.adoption?.sessionId && !created.has(id)) created.set(id, task.taskId);
-      }
-      // The current task is a binding for files and input cards. A resume
-      // points at an existing session and cannot change where it was created.
-      const { phoneIds, desktopPhoneIds } = origins;
-      if (STORES[engine]) {
-        // Store adapters may be async (head-read scans) — await accepts
-        // both promises and plain values from sync adapters.
-        // Leave enough slots for the mobile-created rows we omit from the
-        // unscoped desktop directory so they cannot consume a whole page.
-        const scanLimit = pageLimit + 1 + (shared ? 0 : phoneIds.size);
-        const query = { before, acceptCwd: shared && !memberHistory ? inRegisteredProject : undefined };
-        let found = await STORES[engine].sessions({ ...query, limit: needle ? undefined : scanLimit });
-        // Older store adapters apply their limit across all projects. Keep the
-        // lookahead row for the project cursor even when other projects fill the page.
-        if (shared && !needle && found.length === scanLimit
-            && found.some(row => !inRegisteredProject(row.cwd))) {
-          found = await STORES[engine].sessions(query);
-        }
-        for (const { rawAt, transcriptPath, ...item } of found) {
-          // Same project gate as the file branch — store rows carry cwd.
-          if (!include(item.id, item.cwd)) continue;
-          if (!shared && phoneIds.has(item.id)) continue;
-          applyHandoff(item);
-          if (matches(item)) records.push({ item: { ...item, engine, source: phoneIds.has(item.id) ? 'phone' : engine,
-            ...(own.has(item.id) ? { taskId: own.get(item.id) } : {}) }, at: rawAt, file: transcriptPath });
-          if (records.length > pageLimit) break;
-        }
-      } else {
-        const share = shared && pooledHistory && (engine === 'codex' || engine === 'claude');
-        const claimed = fileClaimsFor(engine, share);
-        const liveOwners = liveCliProcesses().filter(p => p.engine === ENGINE);
-        // Two-tier liveness: owners exposing a session id mark exactly that
-        // session; id-less owners (fresh interactive runs) mark only the
-        // newest session file in their cwd — not every session that happens
-        // to share the directory.
-        const idOwners = new Map(), anonByCwd = new Map();
-        for (const o of liveOwners) {
-          if (o.sessionId) { if (!idOwners.has(o.sessionId)) idOwners.set(o.sessionId, o); }
-          else if (o.cwd && !anonByCwd.has(o.cwd)) anonByCwd.set(o.cwd, o);
-        }
-        const claimedCwds = new Map();
-        const store = claimed.scope && origins.nativeStore;
-        const seen = new Set();
-        const eligible = id => !seen.has(id) && (shared || !phoneIds.has(id)) &&
-          (engine !== 'claude' || !desktopPhoneIds.has(id));
-        const reader = historySlices(engine, before, claimed, store, eligible);
-        for await (const slice of reader) {
-          for (const row of slice) {
-            const { file, id, at, cwd, title, desktop } = row;
-            if (!eligible(id)) continue;
-            seen.add(id);
-            try {
-              if (!include(id, cwd)) continue;
-              const source = phoneIds.has(id) ? 'phone' : desktop ? 'desktop' : 'cli';
-              let owner = idOwners.get(id) ?? null;
-              if (!owner && cwd && anonByCwd.has(cwd) && !claimedCwds.has(cwd)) {
-                owner = anonByCwd.get(cwd); claimedCwds.set(cwd, owner);
-              }
-              const item = { id, title, at: new Date(at).toISOString(), engine, source, cwd,
-                live: owner !== null,
-                ...(owner?.stopped ? { paused: true } : {}),
-                ...(own.has(id) ? { taskId: own.get(id) } : {}) };
-              applyHandoff(item);
-              if (matches(item)) records.push({ item, at, file });
-            } catch { /* A missing or unreadable transcript may disappear during a scan. */ }
-            if (records.length > pageLimit) break;
-          }
-          if (records.length > pageLimit) break;
-        }
-      }
-      const nativeStore = memberHistory && query.get('historyLocator') === '1' &&
-        !STORES[engine] && origins.nativeStore;
-      const visible = records.slice(0, pageLimit);
-      const last = visible.at(-1);
-      items.push(...visible.map(({ item, file }) => {
-        const managed = item.taskId && ledger.tasks[item.taskId];
-        const latest = shared && item.source === 'phone' && origins.turns.get(item.id);
-        const peerState = latest && latest.ref.store !== ledger.storeId ? latest.state : undefined;
-        const pin = query.get('providerBindings')==='1' && shared && managed?.workbenchProvider;
-        // Revision only for file-backed histories. Never reuse a database preview
-        // as proof that its underlying transcript has not changed.
-        if (!shared && query.get('linkQuery') === '1') {
-          let revision;
-          if (file && !item.live) {
-            try {
-              const s = statSync(file, { bigint: true });
-              revision = hashBytes([s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':'));
-            } catch { /* re-read without cache */ }
-          }
-          return { ...item, ...(revision ? {revision} : {}), ...(managed ? {runState:managed.state} : {}) };
-        }
-        return { ...item, ...historyModelFacts(engine, item.id, file, true),
-          ...(peerState ? { live: ['PREPARING','RUNNING'].includes(peerState) } : {}),
-          ...(memberHistory && origins.creators.has(item.id) ? { historyOrigin: origins.creators.get(item.id),
-            ...(nativeStore ? { nativeStore, nativeReadable: !['RUNNING','PREPARING'].includes(peerState) &&
-              sessionDirectoryAllowed(item.cwd, true) } : {}) } : {}),
-          ...(shared && item.source === 'phone' && created.has(item.id) ? {originTaskId:created.get(item.id)} : {}),
-          ...(managed?.additionalWorkspaces ? {additionalWorkspaces:managed.additionalWorkspaces} : {}),
-          ...(pin ? {providerBinding:{ref:pin.ref,revision:pin.revision,model:managed.model,effort:managed.effort}} : {}),
-          ...(peerState ? { runState: peerState } :
-            managed ? { runState: workbenchRequests(managed, true).length ? 'WAITING_INPUT' : managed.state } : {}) };
-      }));
-      pages.push({ engine, ...(records.length > pageLimit && last ? {
-        cursor: Buffer.from(JSON.stringify({ engine, q: needle, ...(shared ? { projectId } : {}), at: last.at, id: last.item.id })).toString('base64url'),
-      } : {}) });
-    }
-    return { schemaVersion: paged ? 'worker-local-history/2' : 'worker-local-history/1',
-      engineId: ENGINE, items, ...(shared ? { projectId } : {}), ...(paged ? { pages } : {}) };
+    return servingHistory.list(query);
   }
   // /local/v1/material-uploads — task-bound attachments (material-upload/1).
   // Begin creates a staged upload keyed by uploadKey; chunks must arrive in
@@ -6499,7 +6563,10 @@ const listener = http.createServer((req, res) => {
   if (managed) {
     PORT = listener.address().port;
     process.on('disconnect', () => process.exit(0));
-    process.send({ ready: true, port: PORT, storeId: ledger.storeId, bootId: BOOT_ID });
+    const listing = fileListing && opt['idle-history'] === '1' && !existsSync(join(STATE_DIR, '..', 'adapters'))
+      ? {version:1, state:STATE_DIR, project:PROJECT_DIR, registeredId:PROJECT_ID, isolated:isolatedPhoneWorkspace, compact:!!compactionBinary}
+      : undefined;
+    process.send({ ready: true, port: PORT, storeId: ledger.storeId, bootId: BOOT_ID, listing });
     return;
   }
   console.log(`cli-bridge ${ENGINE} store=${ledger.storeId} on 127.0.0.1:${PORT} project=${PROJECT_DIR}`);

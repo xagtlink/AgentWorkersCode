@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { join } from 'node:path';
-import { readFileSync, realpathSync, statSync, writeFileSync, renameSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync, renameSync } from 'node:fs';
 
 const catalog = ['/local/v1/identity', '/local/v1/projects', '/local/v1/engines'];
 const send = (res, status, data) => {
@@ -21,9 +21,13 @@ const stamp = file => {
   return [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs];
 };
 
-export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmReaders = 6, onChild = () => {} } = {}) {
+export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmReaders = 6, idleHistory = false, onChild = () => {} } = {}) {
   const slots = new Map();
   const attachHistory = historyBroker();
+  const listings = idleHistory
+    ? (await import('./idle-history.mjs')).idleListings({attachHistory, onChild, idleMs, maxStarting})
+    : undefined;
+  const historyRequests = new Map();
   const pending = [];
   // A background scan across hundreds of projects should not accumulate
   // hundreds of idle readers. Busy tasks and recently written slots are exempt.
@@ -49,6 +53,8 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
     let child, ready, sleeping, retired = false, users = 0, failures = 0, retryAfter = 0;
     let manifest, lastUse = 0, writtenUntil = 0, endpoint, boot, hold, recovering = false;
     const projectId = args.includes('--project-id') ? args[args.indexOf('--project-id')+1] : 'workspace';
+    const supportsListing = listings && (engine === 'codex' || engine === 'claude');
+    const phoneDefault = args.includes('--phone-default') && args[args.indexOf('--phone-default')+1] === '1';
     function reserved() {
       if (hold && hold.expiresAt <= Date.now()) hold = undefined;
       return !!hold;
@@ -78,7 +84,7 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
     }
     const ledger = join(state, 'ledger.json');
     const snapshot = join(state, 'idle-catalog.json');
-    let parkedSignature;
+    let parkedSignature, listing, listed;
     const signature = () => JSON.stringify([args, fingerprint, stamp(script), stamp(ledger),
       args.includes('--executable') ? stamp(args[args.indexOf('--executable')+1]) : null]);
     const checkPath = () => {
@@ -93,6 +99,7 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
           saved.catalog.every(x => x.storeId === saved.catalog[0].storeId)) {
         manifest = saved.catalog;
         parkedSignature = saved.signature;
+        listing = saved.listing;
       }
     } catch { /* First registration or a changed ledger needs a fresh probe. */ }
 
@@ -112,7 +119,8 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
         if (retired || closed || Date.now() < retryAfter) throw Error('NOT_READY');
         checkPath();
         const pin = manifest ? ['--expected-store', manifest[0].storeId] : [];
-        const owned = spawn(process.execPath, [script, ...args, ...pin, '--managed-ipc', '1', '--history-cache', '1', '--port', '0'],
+        const owned = spawn(process.execPath, [script, ...args, ...pin,
+          ...(supportsListing ? ['--idle-history','1'] : []), '--managed-ipc', '1', '--history-cache', '1', '--port', '0'],
           { cwd, env, windowsHide:true, stdio:['ignore','ignore','ignore','ipc'] });
         child = owned;
         attachHistory(owned);
@@ -144,6 +152,8 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
           if (child !== owned || !rows.every(x => x.storeId === msg.storeId && x.bootId === boot &&
               x.engine?.id === engine)) throw Error('IDENTITY_CHANGED');
           manifest = rows;
+          listing = msg.listing;
+          listed = undefined;
           recovering = false;
           // Expensive history and preflight requests must not pin a worker
           // simply because Link polls the catalog.
@@ -167,6 +177,16 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
       if (!ready && !child) ready = start().finally(() => { ready = undefined; });
       if (ready) await ready;
       if (!child || retired || !endpoint) throw Error('NOT_READY');
+    }
+
+    // A read may race a real wake, script upgrade or ledger replacement.
+    // Only return a result for the exact quiescent snapshot that requested it.
+    function canList(binding, revision) {
+      return !phoneDefault && binding?.version === 1 && binding.isolated === false &&
+        binding.state === state && binding.project === project &&
+        binding.registeredId === projectId && !closed && !retired && !child && !ready && !recovering && !sleeping &&
+        listing === binding && !reserved() && parkedSignature === revision && revision === signature() &&
+        realpathSync(state) === location && !existsSync(join(state, '..', 'adapters'));
     }
 
     async function handle(req, res) {
@@ -195,6 +215,13 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
         if (q.get('projectId') === projectId && q.get('engine') === engine)
           return send(res,200,{items:[]});
       }
+      // Keep the first/foreground worker warm for a subsequent transcript.
+      // Only overlapping project lists can use a shared reader. In particular
+      // the owner's default and unscoped desktop routes retain their warm path.
+      const page = supportsListing && req.method === 'GET' && /^\/local\/v1\/history\?/.test(path)
+        ? new URL(path, url) : undefined;
+      const concurrent = page ? historyRequests.get(engine) ?? 0 : 0;
+      if (page) historyRequests.set(engine, concurrent + 1);
       users++;
       try {
         if (sleeping) await sleeping;
@@ -202,6 +229,27 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
             ['/local/v1/update-reservation','/local/v1/update-reservation/release'].includes(path))
           return await reserve(path,req,res);
         if (reserved()) return send(res,409,{code:'UPDATE_RESERVED'});
+        // Do not move the cold start from the list to a tap on a recent row.
+        // Only reuse an existing reader for the last page of this binding.
+        const sessionId = supportsListing && listed?.until > Date.now() && req.method === 'GET'
+          ? /^\/local\/v1\/history\/sessions\/([0-9A-Za-z][0-9A-Za-z._-]{5,127})\?/.exec(path)?.[1] : undefined;
+        const sharedPage = page && concurrent && page.searchParams.has('projectId') && !page.searchParams.has('memberHistory');
+        if ((sharedPage || (sessionId && listed.ids.has(sessionId))) && manifest && canList(listing, parkedSignature)) {
+          if (expected !== undefined && expected !== manifest[0].storeId)
+            return send(res,409,{code:'LOCAL_SOURCE_IDENTITY_CHANGED'});
+          checkPath();
+          const binding = listing, revision = parkedSignature, storeId = manifest[0].storeId;
+          const result = await listings.read({script, version:stamp(script), engine, cwd, env, fingerprint},
+            {...binding, storeId}, (page ?? new URL(path, url)).search, sessionId);
+          if (res.destroyed || req.aborted) return;
+          if (result && canList(binding, revision) && manifest[0].storeId === storeId) {
+            checkPath();
+            if (page && result.status === 200) {
+              listed = {until:Date.now()+Math.min(idleMs,15000), ids:new Set(result.body.items.map(item => item.id))};
+            }
+            return send(res, result.status, result.body);
+          }
+        }
         await wake();
         if (res.destroyed || req.aborted) return;
         // Do not accept arbitrary proxy destinations or hop-by-hop headers.
@@ -220,6 +268,11 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
           req.pipe(upstream);
         });
       } finally {
+        if (page) {
+          const count = historyRequests.get(engine) - 1;
+          if (count) historyRequests.set(engine, count);
+          else historyRequests.delete(engine);
+        }
         users--;
         if (index < 0 && child && !path.startsWith('/local/v1/update-reservation') &&
             !(req.method === 'GET' && path.startsWith('/local/v1/workbench/attention?'))) {
@@ -277,7 +330,7 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
         try {
           const tmp = snapshot + '.' + randomUUID();
           parkedSignature = signature();
-          writeFileSync(tmp, JSON.stringify({signature:parkedSignature,catalog:manifest}), {mode:0o600});
+          writeFileSync(tmp, JSON.stringify({signature:parkedSignature,catalog:manifest,listing}), {mode:0o600});
           renameSync(tmp, snapshot);
         } catch { /* Invalid or missing cache will be probed on restart. */ }
         return true;
@@ -316,6 +369,7 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
   return {url, add, sweep, close() {
     closed = true;
     clearInterval(timer);
+    listings?.close();
     for (const slot of slots.values()) slot.close();
     server.close();
     server.closeAllConnections();
