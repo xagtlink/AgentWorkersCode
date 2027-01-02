@@ -3309,3 +3309,33 @@ test('Devin handoff reads only the selected chain, including an image-only messa
     assert.ok(zip.includes('current') && zip.includes('photo') && !zip.includes('abandoned'));
   } finally { h.close(); }
 });
+
+test('Mac peer cards are current shared inputs only and the first valid response wins',
+    {skip:process.platform !== 'darwin'}, async () => {
+  const h = await serve();
+  try {
+    const hold = join(h.state,'hold');
+    writeFileSync(hold,'');
+    h.setConf({hold});
+    const launch = await h.launch('shared input',{sharedSession:true});
+    assert.equal(launch.status,200,launch.text);
+    const id = launch.body.taskId, path = '/local/v1/tasks/'+id;
+    await wait(async () => (await h.facts(id)).nativeSessionId);
+    const current = await h.facts(id);
+    const cards = async () => (await h.call(path+'?memberInputs=1')).body.memberInputs;
+    const input = path+'/input-requests';
+    const raised = await h.call(input,{inputRequestId:'q1',method:'item/requestApproval',
+      title:'Continue?',options:['yes','no']});
+    assert.equal(raised.status,200,raised.text);
+    assert.equal((await h.facts(id)).memberInputs,undefined);
+    assert.deepEqual((await cards()).map(q=>q.inputRequestId),['q1']);
+    const send = (key,extra={}) => h.call(input+'/q1/responses',{
+      requestKey:key,memberInput:true,...pins(current),response:{decision:'yes'},...extra});
+    assert.equal((await send('stale',{targetCommandId:'old'})).body.code,'NATIVE_TARGET_CHANGED');
+    const replies = await Promise.all([send('first'),send('second')]);
+    assert.deepEqual(replies.map(r=>r.status).sort(),[200,409]);
+    assert.equal(replies.find(r=>r.status===409).body.code,'NATIVE_INPUT_EXPIRED');
+    assert.equal((await send(replies[0].status===200?'first':'second')).body.state,'ACKNOWLEDGED');
+    assert.deepEqual(await cards(),[]);
+  } finally { await h.close(); }
+});
