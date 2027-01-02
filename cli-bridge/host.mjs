@@ -4689,18 +4689,47 @@ function pendingTurnInput(t, q) {
     && (q.expiresAt ?? q.toolReview?.expiresAt ?? Infinity) > Date.now();
 }
 
-// A peer phone can act only on the latest shared CLI turn. Do the sibling
-// lookup only when there is a pending card, and repeat it at dispatch.
+// No sibling scan on an ordinary facts poll. Check the current session
+// owner again at the point of effect, including after a parked restart.
+function memberTask(t) {
+  return process.platform === 'darwin' && ['codex','claude'].includes(ENGINE) &&
+    t.sharedSession === true && !t.isBranch && !t.botMcp && !t.botExecution && !!t.nativeSessionId &&
+    !t.additionalWorkspaces?.length && !!t.currentCommandId && !!t.generation;
+}
+
+function currentMemberTask(t) {
+  const ref = phoneSessionOrigins(ledger,STATE_DIR).turns.get(t.nativeSessionId)?.ref;
+  return ref?.store === ledger.storeId && ref.project === PROJECT_ID && ref.task === t.taskId;
+}
+
+function guardMemberControl(t, action) {
+  if (!memberTask(t) || !t.nativeTurnId || !currentMemberTask(t)) fail('NATIVE_TARGET_CHANGED',409);
+  if (action === 'PAUSE') {
+    if (t.state !== 'RUNNING' || t.quiescent || !live.has(t.taskId)) fail('NATIVE_TARGET_CHANGED',409);
+    return;
+  }
+  if (!['RESUME','NATIVE_FOLLOW_UP'].includes(action) || t.state !== 'PAUSED' || !t.quiescent)
+    fail('NATIVE_TARGET_CHANGED',409);
+  const id = t.nativeSessionId;
+  if (activeCompactions.has(id) || liveTaskForSession(id) || ledger.workbenchHandoffs[id] ||
+      managedTui(id) || (ENGINE === 'codex' && externalSessionOwner(id,t.cwd ?? PROJECT_DIR)))
+    fail('SHARED_SESSION_BUSY',409);
+  const file = vendorFile(ENGINE,id);
+  if (!file || !t.nativeStore || t.nativeStore !== nativeHistoryStore(ENGINE)) fail('SESSION_NOT_FOUND',404);
+  const cwd = spawnCwd(t);
+  try {
+    const original = sessionCwd(file);
+    if (original && isAbsolute(original) && realpathSync(original) === realpathSync(cwd)) return;
+  } catch {}
+  fail('WORKSPACE_CHANGED',409);
+}
+
 function memberInputs(t) {
-  if (process.platform !== 'darwin' || !['codex','claude'].includes(ENGINE) ||
-      !t.sharedSession || t.isBranch || t.botMcp || t.botExecution || !t.nativeSessionId ||
-      t.additionalWorkspaces?.length || !t.currentCommandId || !t.generation) return [];
+  if (!memberTask(t)) return [];
   const cards = Object.values(t.inputRequests ?? {}).filter(q => pendingTurnInput(t,q) &&
     q.nativeSessionId === t.nativeSessionId && !q.toolReview &&
     ['confirm','input','editor','select','item/requestApproval'].includes(q.method));
-  if (!cards.length) return [];
-  const ref = phoneSessionOrigins(ledger,STATE_DIR).turns.get(t.nativeSessionId)?.ref;
-  return ref?.store === ledger.storeId && ref.project === PROJECT_ID && ref.task === t.taskId ? cards : [];
+  return cards.length && currentMemberTask(t) ? cards : [];
 }
 
 function workbenchRequests(t, includeExternal = false) {
@@ -6117,7 +6146,8 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       const model = t.nativeSessionId
         ? historyModelFacts(t.engineId, t.nativeSessionId, await modelSessionFile(t.engineId, t.nativeSessionId)) : {};
       return { ...facts(t), ...model, ...(managed ? { inboxRevision } : {}),
-        ...(query.get('memberInputs') === '1' ? {memberInputs:memberInputs(t)} : {}) };
+        ...(query.get('memberInputs') === '1' ? {memberInputs:memberInputs(t),
+          ...(memberTask(t) && t.nativeStore && t.nativeTurnId ? {memberControl:'member-turn/1'} : {})} : {}) };
     }
     if (method === 'GET' && rest.length === 3) {
       if (sub === 'output') {
@@ -6342,6 +6372,7 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
         const bv = body[bf] ?? null, tv = t[tf] ?? null;
         if (bv !== tv) fail('NATIVE_TARGET_CHANGED', 409);
       }
+      if (body.memberControl === 'member-turn/1') guardMemberControl(t,body.kind);
       if (live.has(t.taskId)) fail('TASK_BUSY', 409);
       if (t.nativeSessionId && activeCompactions.has(t.nativeSessionId)) fail('SHARED_SESSION_BUSY', 409);
       if (t.nativeSessionId && ledger.workbenchHandoffs[t.nativeSessionId]) fail('SESSION_HANDOFF_LOCKED', 409);
@@ -6473,10 +6504,13 @@ const routes = async (method, seg, taskId, body, query, req, desktopResponse = f
       }
       // Recheck the gateway's turn pins at the point of effect. A resume can
       // rotate the turn between its initial read and delivery of this command.
-      if ((intent === 'STOP' || intent === 'ACCESS_MODE') && ('generation' in body || 'targetCommandId' in body || 'nativeTurnId' in body || 'nativeSessionId' in body)
+      if ((intent === 'STOP' || intent === 'ACCESS_MODE' || body.memberControl === 'member-turn/1' ||
+          (process.platform === 'darwin' && t.sharedSession && ['codex','claude'].includes(ENGINE))) &&
+          (body.memberControl === 'member-turn/1' || 'generation' in body || 'targetCommandId' in body || 'nativeTurnId' in body || 'nativeSessionId' in body)
           && (body.generation !== t.generation || body.targetCommandId !== t.currentCommandId
               || (body.nativeTurnId ?? null) !== (t.nativeTurnId ?? null)
               || (body.nativeSessionId ?? null) !== (t.nativeSessionId ?? null))) fail('NATIVE_TARGET_CHANGED', 409);
+      if (body.memberControl === 'member-turn/1') guardMemberControl(t,intent);
       if (intent === 'PAUSE' && !live.has(t.taskId)) fail('NATIVE_ACTION_UNSUPPORTED', 409);
       // §2 PAUSED marks the request, not the exit — the old child must have
       // closed (out of `live`) before a follow-up round may dispatch, or its
