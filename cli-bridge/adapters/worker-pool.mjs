@@ -1,6 +1,7 @@
 // One loopback listener per Link. Each bearer names exactly one isolated ledger.
 // The listener owns discovery while the execution process sleeps. It never
 // retries forwarded writes: a lost response must be reconciled by requestKey.
+import { historyBroker } from './history-cache.mjs';
 import { createServer, request } from 'node:http';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -22,6 +23,7 @@ const stamp = file => {
 
 export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmReaders = 6, onChild = () => {} } = {}) {
   const slots = new Map();
+  const attachHistory = historyBroker();
   const pending = [];
   // A background scan across hundreds of projects should not accumulate
   // hundreds of idle readers. Busy tasks and recently written slots are exempt.
@@ -110,9 +112,10 @@ export async function createWorkerPool({ idleMs = 600000, maxStarting = 3, warmR
         if (retired || closed || Date.now() < retryAfter) throw Error('NOT_READY');
         checkPath();
         const pin = manifest ? ['--expected-store', manifest[0].storeId] : [];
-        const owned = spawn(process.execPath, [script, ...args, ...pin, '--managed-ipc', '1', '--port', '0'],
+        const owned = spawn(process.execPath, [script, ...args, ...pin, '--managed-ipc', '1', '--history-cache', '1', '--port', '0'],
           { cwd, env, windowsHide:true, stdio:['ignore','ignore','ignore','ipc'] });
         child = owned;
+        attachHistory(owned);
         const exited = new Promise(resolve => {
           function gone() {
             if (child === owned) {

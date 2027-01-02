@@ -618,7 +618,7 @@ test('stdio supervisor isolates stores, respects a held lease and refuses a chan
   const root = realpathSync(fixtureDir(join(tmpdir(),'pool-stdio-')));
   const adapters = join(root,'adapters');
   mkdirSync(adapters);
-  for (const name of ['pool-stdio.mjs','worker-pool.mjs'])
+  for (const name of ['pool-stdio.mjs','worker-pool.mjs','history-cache.mjs'])
     copyFileSync(join(ADAPTERS,name),join(adapters,name));
   // Import the fixture host with its real adapter tree.
   writeFileSync(join(root,'cli-bridge.mjs'), 'import '+JSON.stringify(pathToFileURL(HOST).href));
@@ -726,4 +726,47 @@ test('many read-only workspaces keep a bounded warm set and recover a crashed re
   await exited;
   assert.equal((await get(2)).items[0].title,'App 会话标题');
   assert.notEqual(latest,crashed);
+});
+
+test('pooled Codex workspaces share native slices, never workspace filters or a different store', async t => {
+  const {realpathSync} = await import('node:fs');
+  const {randomUUID} = await import('node:crypto');
+  const {createWorkerPool} = await import('../adapters/worker-pool.mjs');
+  const home = realpathSync(fixtureDir(join(tmpdir(),'cb-catalog-')));
+  const batches = [];
+  const pool = await createWorkerPool({onChild(child) {
+    trackFixtureChild(child);
+    child.on('message', msg => {
+      if (msg?.channel === 'native-history/1' && msg.done) batches.push(msg.value);
+    });
+  }});
+  t.after(() => pool.close());
+  const projects = ['left','right','other'].map(name => join(home,name));
+  const roots = ['common','common','different'].map(name => join(home,name));
+  const ids = projects.map(() => randomUUID());
+  const read = [];
+  for (let i=0; i<3; i++) {
+    const state = join(home,'workers',String(i));
+    const project = projects[i], root = roots[i];
+    const token = randomUUID();
+    for (const dir of [state,project,join(root,'sessions')]) mkdirSync(dir,{recursive:true});
+    writeFileSync(join(root,'sessions','rollout-'+ids[i]+'.jsonl'),
+      codexRollout(ids[i],project,'codex_cli_rs','project '+i));
+    await pool.add({engine:'codex', project, state, cwd:state, script:HOST,
+      args:['serve','--engine','codex','--state',state,'--project',project,'--executable',process.execPath],
+      env:{HOME:home,USERPROFILE:home,CODEX_HOME:root,PATH:home,WORKER_LOCAL_TOKEN:token}});
+    read.push(async suffix => {
+      const response = await fetch(pool.url+'/local/v1/history?engine=codex&projectId=workspace&limit=20'+suffix,
+        {headers:{authorization:'Bearer '+token}});
+      assert.equal(response.status,200);
+      return (await response.json()).items.map(row=>row.id);
+    });
+  }
+  assert.deepEqual(await Promise.all(read.map(fn=>fn(''))),ids.map(id=>[id]));
+  assert.equal(batches.length,2);
+  assert.deepEqual(batches.map(page=>page.rows.length).sort(),[1,2]);
+  assert.equal(JSON.stringify(batches).includes('ack project'),false);
+  assert.deepEqual(await read[1]('&q=project+0'),[]);
+  assert.deepEqual(await read[0]('&q=project+0'),[ids[0]]);
+  assert.equal(batches.length,2);
 });
