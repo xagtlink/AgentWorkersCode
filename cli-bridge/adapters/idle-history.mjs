@@ -6,6 +6,9 @@ import { dirname } from 'node:path';
 
 const channel = 'parked-history/1';
 const allowed = ['HOME','USERPROFILE','USER','LOGNAME','TMPDIR','LANG','LC_ALL','PATH','CODEX_HOME','CLAUDE_CONFIG_DIR'];
+// Match the serving worker's Claude catalog (including roaming metadata)
+// and locate the system PowerShell without inheriting provider credentials.
+if (process.platform === 'win32') allowed.push('APPDATA','LOCALAPPDATA','SystemRoot');
 
 export function idleListings({attachHistory, onChild, idleMs, maxStarting}) {
   const groups = new Map();
@@ -33,7 +36,10 @@ export function idleListings({attachHistory, onChild, idleMs, maxStarting}) {
       clearTimeout(timer);
       return new Promise(resolve => {
         const id = randomUUID();
-        const job = {resolve, message:{channel, id, binding, search, sessionId}, timeout:setTimeout(stop, 4000)};
+        // Cold Windows lists may be waiting for the same bounded CIM probe
+        // as the foreground worker. Don't kill its producer at four seconds.
+        const deadline = process.platform === 'win32' && !sessionId ? 9500 : 4000;
+        const job = {resolve, message:{channel, id, binding, search, sessionId}, timeout:setTimeout(stop, deadline)};
         jobs.set(id, job);
         if (ready) send(job);
       });
@@ -63,6 +69,10 @@ export function idleListings({attachHistory, onChild, idleMs, maxStarting}) {
   return {
     read({script, version, engine, cwd, env, fingerprint}, binding, search, sessionId) {
       const safe = Object.fromEntries(allowed.filter(k => env[k] !== undefined).map(k => [k, env[k]]));
+      // Windows launches each execution worker in its own project. Use the
+      // common state parent for the read-only child, never the first project.
+      // Projects remain pinned and checked independently on every request.
+      if (process.platform === 'win32') cwd = dirname(binding.state);
       const key = JSON.stringify([script, version, engine, cwd, dirname(binding.state), fingerprint, safe]);
       let group = groups.get(key);
       if (!group) {

@@ -618,7 +618,7 @@ test('stdio supervisor isolates stores, respects a held lease and refuses a chan
   const root = realpathSync(fixtureDir(join(tmpdir(),'pool-stdio-')));
   const adapters = join(root,'adapters');
   mkdirSync(adapters);
-  for (const name of ['pool-stdio.mjs','worker-pool.mjs','history-cache.mjs'])
+  for (const name of ['pool-stdio.mjs','worker-pool.mjs','history-cache.mjs','idle-history.mjs'])
     copyFileSync(join(ADAPTERS,name),join(adapters,name));
   // Import the fixture host with its real adapter tree.
   writeFileSync(join(root,'cli-bridge.mjs'), 'import '+JSON.stringify(pathToFileURL(HOST).href));
@@ -737,7 +737,7 @@ test('pooled Codex workspaces share native slices, never workspace filters or a 
   const pool = await createWorkerPool({onChild(child) {
     trackFixtureChild(child);
     child.on('message', msg => {
-      if (msg?.channel === 'native-history/1' && msg.done) batches.push(msg.value);
+      if (msg?.channel === 'native-history/1' && msg.done && msg.value?.rows) batches.push(msg.value);
     });
   }});
   t.after(() => pool.close());
@@ -771,6 +771,103 @@ test('pooled Codex workspaces share native slices, never workspace filters or a 
   assert.equal(batches.length,2);
 });
 
+test('Windows badges outlive file slices, expire and recover when a producer exits', async t => {
+  const {historyBroker, windowsBadges} = await import('../adapters/history-cache.mjs');
+  const {EventEmitter} = await import('node:events');
+  t.mock.timers.enable({apis:['Date'],now:1000});
+  const attach = historyBroker();
+  function worker() {
+    const child = new EventEmitter(), messages = [];
+    child.connected = true;
+    child.send = msg => messages.push(msg);
+    attach(child);
+    let next = 0;
+    return {
+      child, messages,
+      ask(key = windowsBadges) {
+        const msg = {channel:'native-history/1', key, id:String(++next)};
+        child.emit('message', msg);
+        return value => child.emit('message', {...msg,done:true,value});
+      },
+    };
+  }
+  const left = worker(), right = worker();
+  const finish = left.ask();
+  assert.ok(left.messages.pop().produce);
+  right.ask();
+  assert.equal(right.messages.length,0);
+  const value = ['a'.repeat(64)];
+  finish(value);
+  assert.deepEqual(right.messages.pop().value,value);
+  for (let i=0; i<130; i++) left.ask(i.toString(16).padStart(64,'0'))({rows:[]});
+  t.mock.timers.tick(7999);
+  right.ask();
+  assert.deepEqual(right.messages.pop().value,value);
+  t.mock.timers.tick(1);
+  left.ask();
+  assert.ok(left.messages.pop().produce);
+  right.ask();
+  left.child.emit('exit');
+  assert.equal(right.messages.pop().value,undefined);
+  right.ask()([]);
+  assert.ok(right.messages.pop().produce);
+});
+
+test('Windows pooled lists share only badge hashes and distinguish resumed, interactive and exec processes',
+  {skip:process.platform !== 'win32'}, async t => {
+  const {copyFileSync, realpathSync, utimesSync} = await import('node:fs');
+  const {randomUUID} = await import('node:crypto');
+  const {createWorkerPool} = await import('../adapters/worker-pool.mjs');
+  const {windowsBadges} = await import('../adapters/history-cache.mjs');
+  const home = realpathSync(fixtureDir(join(tmpdir(),'cb-badges-')));
+  const sessions = join(home, '.codex', 'sessions');
+  mkdirSync(sessions, {recursive:true});
+  // A copy of Node with a recognized image name. No installed vendor CLI.
+  const exe = join(home, 'codex-fixture.exe');
+  copyFileSync(process.execPath, exe);
+  const probes = [];
+  const pool = await createWorkerPool({onChild(child) {
+    trackFixtureChild(child);
+    child.on('message', msg => {
+      if (msg?.key === windowsBadges && msg.done) probes.push(msg.value);
+    });
+  }});
+  t.after(() => pool.close());
+  const read = [];
+  for (const name of ['resume','fresh workspace']) {
+    const project = join(home, name), state = join(home, 'states', name);
+    for (const dir of [state,project]) mkdirSync(dir,{recursive:true});
+    const ids = [randomUUID(),randomUUID()];
+    for (const [i,id] of ids.entries()) {
+      const file = join(sessions, 'rollout-'+id+'.jsonl');
+      writeFileSync(file,codexRollout(id,project,'codex_cli_rs','row '+i));
+      utimesSync(file,1700000000-i,1700000000-i);
+    }
+    const token = randomUUID();
+    await pool.add({engine:'codex', project, state, cwd:project, script:HOST,
+      args:['serve','--engine','codex','--state',state,'--project',project,'--executable',process.execPath],
+      env:{HOME:home,USERPROFILE:home,SystemRoot:process.env.SystemRoot,PATH:process.env.PATH,WORKER_LOCAL_TOKEN:token}});
+    const hold = (...args) => spawnFixture(exe,['-e','setTimeout(()=>{},60000)','--',...args],
+      {cwd:home,stdio:'ignore',windowsHide:true});
+    if (name === 'resume') {
+      hold('resume',ids[1]);
+      hold('exec','resume',ids[0]);
+    } else hold('-C',project);
+    read.push(async () => {
+      const res = await fetch(pool.url+'/local/v1/history?engine=codex&projectId=workspace&limit=20',
+        {headers:{authorization:'Bearer '+token}});
+      assert.equal(res.status,200);
+      const {items} = await res.json();
+      assert.deepEqual(items.map(row=>row.id),ids);
+      assert.deepEqual(items.map(row=>row.live),name==='resume' ? [false,true] : [true,false]);
+    });
+  }
+  await Promise.all(read.map(fn=>fn()));
+  await read[0]();
+  assert.equal(probes.length,1);
+  assert.ok(probes[0].length >= 2 && probes[0].every(hash=>/^[a-f0-9]{64}$/.test(hash)));
+});
+
 
 async function parkedProjects(t, engine, {idleHistory=true, idleMs, onChild}={}) {
   const {randomUUID} = await import('node:crypto');
@@ -780,9 +877,11 @@ async function parkedProjects(t, engine, {idleHistory=true, idleMs, onChild}={})
   const directory = engine === 'codex' ? join(home,'.codex','sessions') : join(home,'.claude','projects','-test');
   mkdirSync(directory, {recursive:true});
   const children = [], projects = [];
+  let onStart;
   const pool = await createWorkerPool({idleHistory, idleMs, onChild(child) {
     trackFixtureChild(child);
     children.push(child.spawnargs[2]);
+    if (child.spawnargs[2] === 'serve') onStart?.();
     onChild?.(child);
   }});
   t.after(() => pool.close());
@@ -799,7 +898,8 @@ async function parkedProjects(t, engine, {idleHistory=true, idleMs, onChild}={})
       if (engine === 'codex') writeFileSync(join(directory,'rollout-'+id+'.jsonl'), codexRollout(id,project,'codex_cli_rs',text));
       else writeFileSync(join(directory,id+'.jsonl'), claudeTranscript(id,project,'sdk-cli',text));
     }
-    const options = {script:HOST,engine,project,state,cwd:home,
+    // Windows ManagedAgents uses the actual project as each worker's cwd.
+    const options = {script:HOST,engine,project,state,cwd:process.platform === 'win32' ? project : home,
       args:['serve','--engine',engine,'--state',state,'--project',project,'--project-id',name,
         '--executable',process.execPath,...(name==='default'?['--phone-default','1']:[])],
       env:{HOME:home,USERPROFILE:home,PATH:home,WORKER_LOCAL_TOKEN:token}};
@@ -816,22 +916,33 @@ async function parkedProjects(t, engine, {idleHistory=true, idleMs, onChild}={})
     projects.push({name,ids,query,page,call,slot,ledger,options,stamp,initial:stamp()});
   }
   children.length = 0;
-  return {pool, projects, children};
+  // Reused loopback sockets can reorder concurrent fetches. Establish which
+  // cold project is in the foreground before sending overlapping requests.
+  async function overlap(foreground, others, suffix = '') {
+    const started = Promise.withResolvers();
+    onStart = started.resolve;
+    const first = foreground.page(suffix);
+    await Promise.race([started.promise, first]);
+    onStart = undefined;
+    assert.equal(foreground.slot.status, 'starting');
+    return Promise.all([first, ...others()]);
+  }
+  return {pool, projects, children, overlap};
 }
 
 for (const engine of ['codex','claude']) {
   test(engine+' concurrent parked lists match live pagination, scope, task bindings and search', async t => {
-    const {pool, projects:[primary,left,right], children} = await parkedProjects(t,engine);
+    const {pool, projects:[primary,left,right], children, overlap} = await parkedProjects(t,engine);
     // Re-register from disk, without starting an execution process.
     assert.ok(await left.slot.retire());
     left.slot = await pool.add(left.options);
-    const first = await Promise.all([primary.page('&memberHistory=1'),left.page('&limit=1'),right.page('&limit=1')]);
+    const first = await overlap(primary,()=>[left.page('&limit=1'),right.page('&limit=1')],'&memberHistory=1');
     assert.equal(first[0].status,200);
     assert.deepEqual(children.sort(), ['history-reader','serve']);
     assert.equal(primary.slot.status,'running');
     const [l,r] = first.slice(1);
     assert.ok(await primary.slot.park(true));
-    const pages = await Promise.all([primary.page(),left.page('&limit=1&cursor='+l.data.pages[0].cursor),
+    const pages = await overlap(primary,()=>[left.page('&limit=1&cursor='+l.data.pages[0].cursor),
       right.page('&limit=1&cursor='+r.data.pages[0].cursor),left.page('&limit=1&cursor='+r.data.pages[0].cursor),
       right.page('&q=sample+0'),left.page('&q=right')]);
     assert.equal(pages[3].status,400);
@@ -839,7 +950,7 @@ for (const engine of ['codex','claude']) {
     assert.deepEqual(pages[4].data.items.map(row=>row.id),[right.ids[0]]);
     assert.deepEqual(pages[5].data.items,[]);
     assert.ok(await primary.slot.park(true));
-    await Promise.all([primary.page(),left.page('&limit=20'),right.page('&limit=20')]);
+    await overlap(primary,()=>[left.page('&limit=20'),right.page('&limit=20')]);
     for (const [i,p] of [left,right].entries()) {
       const rows = [...first[i+1].data.items,...pages[i+1].data.items];
       assert.deepEqual(rows.map(row=>row.id).sort(),[...p.ids].sort());
@@ -869,7 +980,7 @@ for (const engine of ['codex','claude']) {
 }
 
 test('pool refuses unauthorized, reserved and replaced stores and falls back on a failed reader', async t => {
-  const {projects:[primary,left,right], children} = await parkedProjects(t,'codex',{onChild(child) {
+  const {projects:[primary,left,right], children, overlap} = await parkedProjects(t,'codex',{onChild(child) {
     if (child.spawnargs[2]==='history-reader') child.kill();
   }});
   assert.equal((await left.page('',{authorization:'Bearer unknown'})).status,401);
@@ -881,7 +992,7 @@ test('pool refuses unauthorized, reserved and replaced stores and falls back on 
   assert.deepEqual(children,[]);
   const replacement = JSON.stringify({storeId:'other', tasks:{}});
   writeFileSync(right.ledger,replacement);
-  const results = await Promise.all([primary.page(),left.page(),right.page()]);
+  const results = await overlap(primary,()=>[left.page(),right.page()]);
   assert.deepEqual(results.map(r=>r.status),[200,200,503]);
   assert.deepEqual(results[1].data.items.map(row=>row.id).sort(),[...left.ids].sort());
   assert.equal(readFileSync(right.ledger,'utf8'), replacement);
@@ -892,28 +1003,28 @@ test('pool refuses unauthorized, reserved and replaced stores and falls back on 
 test('single, owner, and desktop reads stay warm and the shared reader exits when idle', async t => {
   const {once} = await import('node:events');
   let exit;
-  const {projects:[primary,left,right], children} = await parkedProjects(t,'codex',{idleMs:100,onChild(child) {
+  const {projects:[primary,left,right], children, overlap} = await parkedProjects(t,'codex',{idleMs:100,onChild(child) {
     if (child.spawnargs[2]==='history-reader') exit = once(child,'exit',{signal:AbortSignal.timeout(3000)});
   }});
   assert.equal((await left.page()).status,200);
   assert.deepEqual(children,['serve']);
   assert.ok(await left.slot.park(true));
-  await Promise.all([right.page(),primary.page('&memberHistory=1'),left.call('history?linkQuery=1&limit=10')]);
+  await overlap(right,()=>[primary.page('&memberHistory=1'),left.call('history?linkQuery=1&limit=10')]);
   assert.deepEqual(children,['serve','serve','serve','serve']);
   assert.ok(await right.slot.park(true));
   assert.ok(await left.slot.park(true));
-  await Promise.all([left.page(),right.page()]);
+  await overlap(left,()=>[right.page()]);
   assert.ok(exit);
   await exit;
   assert.equal(right.slot.status,'sleeping');
 });
 
 test('image harvesting and oversized transcripts keep the dedicated worker path', async t => {
-  const {projects:[primary,left,right]} = await parkedProjects(t,'codex');
-  await Promise.all([primary.page(),left.page(),right.page()]);
+  const {projects:[primary,left,right], overlap} = await parkedProjects(t,'codex');
+  await overlap(primary,()=>[left.page(),right.page()]);
   assert.equal(left.slot.status,'sleeping');
   assert.equal(right.slot.status,'sleeping');
-  const root = join(left.options.cwd,'.codex');
+  const root = join(left.options.env.HOME,'.codex');
   mkdirSync(join(root,'generated_images',left.ids[0]),{recursive:true});
   const {appendFileSync} = await import('node:fs');
   appendFileSync(join(root,'sessions','rollout-'+right.ids[0]+'.jsonl'),' '.repeat(8*1024*1024));
